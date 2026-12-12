@@ -76,11 +76,19 @@ const useVoiceChangerClient = options => {
     settings.setIsOutputRecording?.(false);
   }, [voiceChangerClient, silenceRoutes, settings.setIsStarted, settings.setIsOutputRecording]);
   const failSession = ReactRuntime.useCallback(error => {
-    lastErrorRef.current = error.message ?? String(error);
+    const detail = error.message ?? String(error);
+    const guidance = {
+      NotAllowedError: "マイクのアクセス許可を確認してください。",
+      NotFoundError: "音声設定のデバイス一覧を更新し、入力を選び直してください。",
+      OverconstrainedError: "音声設定の入力デバイスを選び直してください。",
+      NotReadableError: "マイクの接続と他のアプリでの使用状況を確認してください。"
+    }[error.name];
+    lastErrorRef.current = guidance ? guidance + " " + detail : detail;
+    const interrupted = voiceChangerClient.isVoiceChanging;
     stopSession();
-    setClientAudioStatus({ phase: "failed", error: lastErrorRef.current });
+    setClientAudioStatus({ phase: "failed", interrupted, error: lastErrorRef.current });
     options.triggerToast("error", "音声処理を停止しました。" + lastErrorRef.current);
-  }, [stopSession, options.triggerToast]);
+  }, [stopSession, options.triggerToast, voiceChangerClient]);
   const reportRouteError = ReactRuntime.useCallback(error => {
     lastErrorRef.current = error.message ?? String(error);
     options.triggerToast("error", lastErrorRef.current);
@@ -193,7 +201,8 @@ const useVoiceChangerClient = options => {
       voiceChangerClient.setVoiceChangerExceptionListener({ onException: (code, message) => {
         if (!active) return;
         if (code === "LOCAL_VOICE_CHANGER_INTERFACE_RUN_ERROR") reloadLocalVoiceChangerInterfaceInfo?.();
-        failSession(new Error(message));
+        failSession(new Error(code === "AUDIO_TRANSPORT_ERROR"
+          ? message + " サーバーとモデルの状態を確認し、開始し直してください。" : message));
       } });
       await voiceChangerClient.updateNodeSetting({
         protocol: settings.protocol,
@@ -205,12 +214,14 @@ const useVoiceChangerClient = options => {
         localPassthrough: settings.isPassthrough === true,
         expectedSamplesPolicy: serverConfiguration.rvc_backend === "official" ? "variable" : "same"
       });
+      if (!active) return;
       await voiceChangerClient.updateWorkletSetting({
         realtimeOutputStatusEnabled: settings.realtimeOutputStatusEnabled,
         realtimeOutputStatusSendIntervalSec: settings.realtimeOutputStatusSendIntervalSec,
         isPassthroughEnabled: settings.isPassthrough,
         sendingChunkSec: currentSlotInfo?.chunk_sec ?? 0.2
       });
+      if (!active) return;
       await voiceChangerClient.updateClientSetting({
         audioInput: settings.inputAudio,
         inputGain: settings.nodeInputGain,
@@ -262,7 +273,22 @@ const useVoiceChangerClient = options => {
   }, [isClientInitialized, voiceChangerClient, settings.nodeInputGain, settings.nodeOutputGain, settings.nodeMonitorGain, failSession]);
 
   ReactRuntime.useEffect(() => {
+    if (!isClientInitialized || !desiredRunning || !options.ctx) return;
+    const context = options.ctx;
+    const changed = () => {
+      if (!voiceChangerClient.disposed && context.state !== "running") {
+        failSession(new Error("音声処理が中断されました。デバイスを確認して開始し直してください。"));
+      }
+    };
+    context.addEventListener?.("statechange", changed);
+    changed();
+    return () => context.removeEventListener?.("statechange", changed);
+  }, [options.ctx, desiredRunning, isClientInitialized, voiceChangerClient, failSession]);
+
+  ReactRuntime.useEffect(() => {
+    let revision = 0;
     const changed = async () => {
+      const current = ++revision;
       silenceRoutes();
       setDeviceRevision(value => value + 1);
       const generation = voiceChangerClient.generation;
@@ -270,21 +296,26 @@ const useVoiceChangerClient = options => {
       if (!voiceChangerClient.desiredRunning || typeof selected !== "string") return;
       try {
         const devices = await navigator.mediaDevices.enumerateDevices();
-        if (voiceChangerClient.disposed || generation !== voiceChangerClient.generation) return;
+        if (current !== revision || voiceChangerClient.disposed || generation !== voiceChangerClient.generation) return;
         if (!devices.some(device => device.kind === "audioinput" && device.deviceId === selected)) {
           failSession(new Error("選択した入力デバイスが見つかりません。接続を確認して開始し直してください。"));
         }
       } catch (error) {
-        if (!voiceChangerClient.disposed && generation === voiceChangerClient.generation) failSession(error);
+        if (current === revision && !voiceChangerClient.disposed && generation === voiceChangerClient.generation) failSession(error);
       }
     };
     navigator.mediaDevices.addEventListener?.("devicechange", changed);
-    return () => navigator.mediaDevices.removeEventListener?.("devicechange", changed);
+    return () => { revision++; navigator.mediaDevices.removeEventListener?.("devicechange", changed); };
   }, [voiceChangerClient, silenceRoutes, failSession]);
 
   const routeElement = (routerRef, elementId, deviceId, stream) => {
     const element = elementId == null ? null : document.getElementById(elementId);
-    if (!element) return;
+    if (!element) {
+      if (elementId && isClientInitialized && desiredRunning && deviceId && deviceId !== "none") {
+        failSession(new Error("再生先を準備できません。画面を再読み込みしてください。"));
+      }
+      return;
+    }
     if (routerRef.current?.element !== element) {
       routerRef.current?.clear();
       routerRef.current = new OutputDeviceRouter(element);
@@ -292,16 +323,49 @@ const useVoiceChangerClient = options => {
     const router = routerRef.current;
     let active = true;
     const generation = voiceChangerClient.generation;
-    if (isClientInitialized && desiredRunning) {
-      router.route(deviceId, stream, () => active && !voiceChangerClient.disposed && generation === voiceChangerClient.generation)
-        .catch(error => { if (active) reportRouteError(error); });
+    const current = () => active && !voiceChangerClient.disposed && generation === voiceChangerClient.generation;
+    const failed = message => {
+      if (!current()) return;
+      const label = routerRef === outputRouterRef ? "主出力" : "モニター";
+      router.clear();
+      router.state = { deviceId, active: false, error: label + " · " + message + " 音声設定で出力先を選び直してください。" };
+      const routes = [outputRouterRef, monitorRouterRef].map(ref => ref.current?.state)
+        .filter(state => state?.deviceId && state.deviceId !== "none");
+      if (routes.every(state => state.error)) failSession(new Error(routes.map(state => state.error).join(" ")));
+      else options.triggerToast("error", router.state.error);
+    };
+    const interrupted = () => {
+      if (router.state.active && (element.paused || element.error || element.ended)) failed("再生が中断されました。");
+    };
+    let timer;
+    if (isClientInitialized && desiredRunning && current()) {
+      element.addEventListener("pause", interrupted);
+      element.addEventListener("error", interrupted);
+      element.addEventListener("ended", interrupted);
+      if (deviceId && deviceId !== "none") timer = setTimeout(() => failed("接続がタイムアウトしました。"), 10000);
+      router.route(deviceId, stream, current).catch(error => failed(error.message)).finally(() => clearTimeout(timer));
     } else router.clear();
-    return () => { active = false; router.clear(); };
+    return () => {
+      active = false;
+      clearTimeout(timer);
+      element.removeEventListener("pause", interrupted);
+      element.removeEventListener("error", interrupted);
+      element.removeEventListener("ended", interrupted);
+      router.clear();
+    };
   };
   ReactRuntime.useEffect(() => routeElement(outputRouterRef, settings.outputAudioElementId, settings.outputAudio, voiceChangerClient.stream),
     [voiceChangerClient, isClientInitialized, desiredRunning, settings.outputAudioElementId, settings.outputAudio, deviceRevision, reportRouteError]);
   ReactRuntime.useEffect(() => routeElement(monitorRouterRef, settings.monitorAudioElementId, settings.monitorAudio, voiceChangerClient.monitorStream),
     [voiceChangerClient, isClientInitialized, desiredRunning, settings.monitorAudioElementId, settings.monitorAudio, deviceRevision, reportRouteError]);
+
+  ReactRuntime.useEffect(() => {
+    if (!desiredRunning || !isClientInitialized || voiceChangerClient.disposed) return;
+    const selected = [[settings.outputAudio, outputRouterRef], [settings.monitorAudio, monitorRouterRef]]
+      .filter(([id]) => id && id !== "none");
+    if (!selected.length) failSession(new Error("音声設定で主出力またはモニターを選び、開始し直してください。"));
+    else if (selected.every(([, ref]) => ref.current?.state.error)) failSession(new Error(selected[0][1].current.state.error));
+  }, [desiredRunning, isClientInitialized, settings.outputAudio, settings.monitorAudio, voiceChangerClient, failSession]);
 
   ReactRuntime.useEffect(() => {
     if (!isClientInitialized || !desiredRunning) return;
@@ -346,6 +410,7 @@ const useVoiceChangerClient = options => {
 
   return {
     isClientInitialized,
+    failSession,
     clientAudioStatus,
     outputBufferSizeHistory,
     outputBufferSizeMonitoringEnabled,

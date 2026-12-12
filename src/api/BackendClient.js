@@ -119,6 +119,8 @@ export class BackendClient {
       const signal = AbortSignal.timeout(this.timeoutMs);
       let info, hadResponse = false, lastError;
       try { info = await this.json('/info', { signal }); hadResponse = true; } catch (error) { lastError = error; hadResponse ||= error.status > 0; if (signal.aborted) throw error; }
+      if (generation !== this.generation) return false;
+      const unavailable = lastError?.status === 503;
       let protocol = isLegacyVccInfo(info) ? 'legacy-vcc' : null;
       if (!protocol) {
         let config;
@@ -127,6 +129,18 @@ export class BackendClient {
         if (isTwoXConfiguration(config)) protocol = 'vcc-2x';
       }
       if (generation !== this.generation) return false;
+      if (!protocol && unavailable) {
+        const host = await this.json('/api/v1/status', { signal }).catch(() => null);
+        if (generation !== this.generation) return false;
+        if (host?.service_id === 'voice-changer-host' && host.api_version === 1) {
+          const hint = host.worker?.state === 'starting' ? '推論サービスを起動中です。準備が終わったら再試行してください。'
+            : '推論サービスから応答がありません。Host で起動状態を確認して再試行してください。';
+          throw new BackendError('unavailable', 'Host に接続しました。' + hint);
+        }
+      }
+      if (!protocol && [502, 503, 504].includes(lastError?.status)) {
+        throw new BackendError('unavailable', 'サーバーに接続できません。アドレスと起動状態を確認して再試行してください。');
+      }
       if (!protocol && !hadResponse) throw new BackendError('unavailable', lastError?.message || 'サーバーに接続できません。');
       if (!protocol) throw new BackendError('incompatible_service', 'このアドレスのサービスを VCClient として識別できません。');
       this.publish({ phase: 'ready', address, protocol, message: '' });

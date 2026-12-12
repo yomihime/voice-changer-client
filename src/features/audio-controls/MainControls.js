@@ -5,6 +5,7 @@ import { useAppState } from "../../state/app-state-context.js";
 import { VoiceChangerInputMode } from "../../domain/constants.js";
 import { FiberManualRecord, PlayArrow, Settings, Stop, SwapHoriz } from "../../components/icons.js";
 import { SettingsDialog } from "./SettingsDialog.js";
+import { AudioLevels } from "./AudioLevels.js";
 import { downloadServerRecordingFiles } from "../../shared/recordings.js";
 import { capabilityProps } from "../../components/common/backend-capabilities.js";
 const MainControls = () => {
@@ -369,16 +370,16 @@ const MainControls = () => {
     }), !isServerInputMode && jsxRuntime.jsx("p", {
       role: clientAudioStatus?.error ? "alert" : "status",
       style: { marginTop: 0, color: clientAudioStatus?.error ? "#b3261e" : "inherit", overflowWrap: "anywhere" },
-      children: clientAudioStatus?.error ? "開始できませんでした · " + clientAudioStatus.error
+      children: clientAudioStatus?.error ? (clientAudioStatus.interrupted ? "音声を停止しました · " : "開始できませんでした · ") + clientAudioStatus.error
         : isClientStarting ? "開始準備中です。初回はモデルの準備に時間がかかります。停止ボタンで中断できます。"
-        : isConversionRunning ? "変換中 · 入力・出力デバイスを使用しています。"
+        : isConversionRunning ? "変換中 · 音声レベルと出力先を確認できます。"
         : "停止中 · 音声設定で入力と出力またはモニターを選択してから開始してください。"
     }), monitorIsMuted && jsxRuntime.jsx("p", {
       role: "status",
       "data-testid": "monitor-volume-hint",
       style: { marginTop: 0 },
       children: "モニター音量が0です。試聴する場合は音量を上げてください。"
-    }), jsxRuntime.jsx(SettingsDialog, {
+    }), !isServerInputMode && jsxRuntime.jsx(AudioLevels, {}), jsxRuntime.jsx(SettingsDialog, {
       open: isSettingsDialogOpen,
       onClose: () => setSettingsDialogOpen(false)
     })]

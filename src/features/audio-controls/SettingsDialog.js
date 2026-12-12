@@ -6,6 +6,50 @@ import { VoiceChangerInputMode } from "../../domain/constants.js";
 import { WaitingDialog } from "../../components/common/WaitingDialog.js";
 import { capabilityProps } from "../../components/common/backend-capabilities.js";
 import { parameterValue } from "../../domain/numeric-display.js";
+
+function deviceOptions(devices, selected) {
+  const items = devices.map(device => jsxRuntime.jsx("option", {
+    value: device.deviceId, children: device.label || "名前を取得できません（権限を確認）"
+  }, device.deviceId));
+  // An unmatched controlled <select> otherwise displays its first option, usually "default".
+  if (!devices.some(device => device.deviceId === selected)) {
+    items.unshift(jsxRuntime.jsx("option", {
+      value: selected, disabled: true, children: "選択したデバイスが見つかりません（再選択）"
+    }, "missing"));
+  }
+  return items;
+}
+
+function DeviceRefresh() {
+  const { reloadDeviceInfo } = useAppRoot();
+  const { isStarted } = useAppState();
+  const [busy, setBusy] = ReactRuntime.useState(false);
+  const [message, setMessage] = ReactRuntime.useState("");
+  const refresh = async grant => {
+    setBusy(true);
+    setMessage("");
+    try {
+      if (grant) {
+        let temporary;
+        try {
+          temporary = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        } finally {
+          temporary?.getTracks().forEach(track => track.stop());
+        }
+      }
+      await reloadDeviceInfo();
+      setMessage("一覧を更新しました。使用するデバイスを選択してください。");
+    } catch {
+      setMessage("一覧を更新できません。機器の接続とマイクのアクセス許可を確認してください。");
+    } finally { setBusy(false); }
+  };
+  return jsxRuntime.jsxs("div", { style: { fontSize: "13px" }, children: [
+    jsxRuntime.jsx("div", { children: "機器名が出ない場合はマイクを許可してください。確認のため一時的にマイクを開き、すぐに停止します。録音・送信はしません。" }),
+    jsxRuntime.jsx(Button, { disabled: busy || isStarted, onClick: () => refresh(true), children: "マイクを許可して更新" }),
+    jsxRuntime.jsx(Button, { disabled: busy, onClick: () => refresh(false), children: "一覧のみ更新" }),
+    jsxRuntime.jsx("div", { role: "status", children: busy ? "確認中…" : message })
+  ] });
+}
 const SettingsDialog = ({
   open,
   onClose
@@ -103,10 +147,7 @@ const SettingsDialog = ({
         width: "100%",
         padding: "8px"
       },
-      children: audioInputs.map(Fe => jsxRuntime.jsx("option", {
-        value: Fe.deviceId,
-        children: Fe.label
-      }, Fe.deviceId))
+      children: deviceOptions(audioInputs, selectedInputAudioDeviceId)
     }), [audioInputs, selectedInputAudioDeviceId, setSelectedInputAudioDeviceId, _e]),
     nr = ReactRuntime.useMemo(() => _e ? null : jsxRuntime.jsxs("div", {
       style: {
@@ -193,10 +234,7 @@ const SettingsDialog = ({
         width: "100%",
         padding: "8px"
       },
-      children: audioOutputs.map(Fe => jsxRuntime.jsx("option", {
-        value: Fe.deviceId,
-        children: Fe.label
-      }, Fe.deviceId))
+      children: deviceOptions(audioOutputs, outputAudio)
     }) : null, [audioOutputs, outputAudio, setOutputAudio, _e]),
     gr = ReactRuntime.useMemo(() => _e ? null : jsxRuntime.jsxs("div", {
       style: {
@@ -282,10 +320,7 @@ const SettingsDialog = ({
         width: "100%",
         padding: "8px"
       },
-      children: audioOutputs.map(Fe => jsxRuntime.jsx("option", {
-        value: Fe.deviceId,
-        children: Fe.label
-      }, Fe.deviceId))
+      children: deviceOptions(audioOutputs, monitorAudio)
     }) : null, [audioOutputs, monitorAudio, setMonitorAudio, _e]),
     yr = ReactRuntime.useMemo(() => _e ? null : jsxRuntime.jsxs("div", {
       style: {
@@ -551,7 +586,7 @@ const SettingsDialog = ({
                   },
                   children: t("common.settings_dialog.monitor_device")
                 }), Zt, yr]
-              }), Be && Object.hasOwn(serverConfiguration, "server_audio_sample_rate") && jsxRuntime.jsxs("label", {
+              }), _e && jsxRuntime.jsx(DeviceRefresh, {}), Be && Object.hasOwn(serverConfiguration, "server_audio_sample_rate") && jsxRuntime.jsxs("label", {
                 style: { display: "flex", alignItems: "center", gap: "10px" },
                 children: ["共通サンプルレート", jsxRuntime.jsxs("select", {
                   name: "server_audio_sample_rate",

@@ -1,0 +1,1218 @@
+#include "backend.hpp"
+#include "wav_header.hpp"
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <wincrypt.h>
+#include <winhttp.h>
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <atomic>
+#include <cctype>
+#include <limits>
+#include <stdexcept>
+#include <string_view>
+#include <thread>
+#include <utility>
+
+namespace vc {
+namespace {
+
+namespace fs = std::filesystem;
+using Json = nlohmann::json;
+using Handle = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
+constexpr std::size_t maxFrames = 240000;
+constexpr std::size_t maxEncoded = maxFrames * 2 / 3 * 4;
+constexpr DWORD modelChunk = 1024 * 1024;
+constexpr int maxExtraFrames = 480000;
+constexpr int maxCrossfadeFrames = 48000;
+
+void check(bool success) {
+    if (!success) {
+        const auto code = GetLastError();
+        throw std::runtime_error("WinHTTP error " + std::to_string(code));
+    }
+}
+
+void require(bool valid, const char* message) {
+    if (!valid) throw std::runtime_error(message);
+}
+
+// Missing or invalid fields never silently select a working device or session.
+const Json& field(const Json& object, const char* name) {
+    static const Json missing;
+    const auto it = object.find(name);
+    return it == object.end() ? missing : *it;
+}
+
+std::string label(const Json& value) {
+    if (!value.is_string()) return {};
+    const auto& text = value.get_ref<const std::string&>();
+    if (text.size() > 128 || std::any_of(text.begin(), text.end(),
+            [](unsigned char c) { return c < 32 || c == 127; })) return {};
+    return text;
+}
+
+bool metadataText(const std::string& text, bool multiline) {
+    // Input is UTF-8 (JSON or the UTF-16 file dialog). Count code points, not bytes.
+    std::size_t count = 0;
+    for (unsigned char c : text) {
+        if ((c < 32 || c == 127) && !(multiline && (c == '\n' || c == '\r' || c == '\t')))
+            return false;
+        if ((c & 0xc0) != 0x80) ++count;
+    }
+    return count <= (multiline ? 2048 : 128);
+}
+
+std::string metadata(const Json& value, bool multiline) {
+    if (!value.is_string()) return {};
+    const auto& text = value.get_ref<const std::string&>();
+    return metadataText(text, multiline) ? text : std::string{};
+}
+
+std::string filename(const Json& value) {
+    if (!value.is_string()) return {};
+    const auto& path = value.get_ref<const std::string&>();
+    const auto name = path.substr(path.find_last_of("/\\") + 1);
+    if (name.size() > 1024 || name == "." || name == ".." || name.find(':') != std::string::npos
+        || std::any_of(name.begin(), name.end(), [](unsigned char c) { return c < 32 || c == 127; }))
+        return {};
+    return name;
+}
+
+bool integer(const Json& value, int min, int max = std::numeric_limits<int>::max()) {
+    if (value.is_number_unsigned() && value.get<std::uint64_t>() > static_cast<std::uint64_t>(max))
+        return false;
+    return value.is_number_integer() && value >= min && value <= max;
+}
+
+const ModelSlot* findSlot(const ServerInfo& info, int slot) {
+    if (info.catalog)
+        for (const auto& item : info.catalog->models)
+            if (item.slot == slot) return &item;
+    return nullptr;
+}
+
+bool contains(const std::vector<std::string>& values, const std::string& value) {
+    return std::find(values.begin(), values.end(), value) != values.end();
+}
+
+std::vector<std::string> labels(const Json& values) {
+    std::vector<std::string> result;
+    if (!values.is_array() || values.size() > 64) return result;
+    for (const auto& item : values) {
+        auto value = label(item);
+        if (value.empty()) return {};
+        if (!contains(result, value)) result.push_back(std::move(value));
+    }
+    return result;
+}
+
+std::string extension(const fs::path& path);
+
+ModelDescriptor descriptor(const Json& item, const ModelSlot& model, bool legacyCatalog) {
+    const auto& d = field(item, "descriptor");
+    if (field(item, "voiceChangerType") == "BeatriceV2") {
+        if (legacyCatalog || field(d, "family") != "BeatriceV2" || field(d, "format") != "zip"
+            || model.revision.empty() || model.isONNX || extension(fs::u8path(model.modelFile)) != ".zip")
+            return {};
+        return {"BeatriceV2", "zip", label(field(d, "version")), label(field(d, "precision")),
+            labels(field(d, "backends")), labels(field(d, "parameters"))};
+    }
+    const std::string format = model.isONNX ? "onnx" : "pth";
+    if (legacyCatalog && !item.contains("descriptor")) {
+        // Preserve pre-descriptor controls, never infer support for new operations.
+        ModelDescriptor old{"RVC", format, "", "", {"legacy"}, {"pitch", "index", "protect", "detector"}};
+        old.legacyCatalog = true;
+        if (!model.isONNX) old.backends.push_back("official");
+        return old;
+    }
+    const auto& revision = field(item, "revision");
+    if (!legacyCatalog && (revision.is_null() || revision == "")
+        && (d.is_null() || (d.is_object() && d.empty()))) {
+        // The runtime can still be healthy when the library cannot safely inspect
+        // a legacy slot. Never infer a writable descriptor from its runtime.
+        ModelDescriptor unversioned;
+        unversioned.playbackOnly = true;
+        return unversioned;
+    }
+    if (field(d, "family") != "RVC" || field(d, "format") != format || model.revision.empty())
+        return {}; // Keep the occupied slot visible, but decline unsupported operations.
+    return {"RVC", format, label(field(d, "version")), label(field(d, "precision")),
+        labels(field(d, "backends")), labels(field(d, "parameters")),
+        legacyCatalog ? std::vector<std::string>{} : labels(field(d, "convertTo")), false, legacyCatalog};
+}
+
+void readCatalog(ServerInfo& result, const Json& info) {
+    auto catalog = std::make_shared<Catalog>();
+    result.catalog = catalog;
+    const auto& capabilities = field(info, "clientCapabilities");
+    const bool legacyCatalog = !capabilities.contains("modelFormats");
+    if (!legacyCatalog) catalog->rvcFormats = labels(field(field(capabilities, "modelFormats"), "RVC"));
+    catalog->beatriceFormats = labels(field(field(capabilities, "modelFormats"), "BeatriceV2"));
+    for (const auto& item : field(info, "modelSlots")) {
+        const auto& id = field(item, "slotIndex");
+        if (!integer(id, 0, 499) || field(item, "voiceChangerType").is_null()) continue;
+        catalog->occupied.push_back(id.get<int>());
+        if (field(item, "voiceChangerType") != "RVC" && field(item, "voiceChangerType") != "BeatriceV2") continue;
+        const auto& rate = field(item, "samplingRate");
+        require(!findSlot(result, id.get<int>()), "Duplicate model slot");
+        catalog->models.push_back({id.get<int>(), integer(rate, 1) ? rate.get<int>() : 0,
+            metadata(field(item, "name"), false), filename(field(item, "iconFile")),
+            filename(field(item, "modelFile")), filename(field(item, "indexFile")),
+            field(item, "f0") == true || field(item, "f0") == 1, field(item, "isONNX") == true,
+            metadata(field(item, "description"), true), label(field(item, "revision"))});
+        auto& entry=catalog->models.back();
+        entry.descriptor = descriptor(item, entry, legacyCatalog);
+        if (entry.beatrice()) {
+            const auto& speakers = field(item, "speakers");
+            if (speakers.is_object() && speakers.size() <= 256) {
+                for (std::size_t i = 0; i < speakers.size(); ++i) {
+                    const auto id = std::to_string(i);
+                    if (!speakers.contains(id)) { entry.speakers.clear(); break; }
+                    auto name = metadata(speakers.at(id), false);
+                    entry.speakers.push_back(name.empty() ? "#" + id : name);
+                }
+            }
+        }
+        // An existing slot may predate the editor's length and control-character
+        // limits. A cover-only change must never clear rejected text fields.
+        entry.metadataEditable=!entry.descriptor.playbackOnly
+            && (!item.contains("description") || item.at("description")==entry.description)
+            && (!item.contains("name") || item.at("name")==entry.name);
+    }
+    // A directory with an incomplete or unsupported model still occupies a slot.
+    auto& used = catalog->occupied;
+    const auto& disk = field(info, "occupiedModelSlots");
+    if (disk.is_array()) {
+        for (const auto& entry : disk)
+            if (integer(entry, 0, 499)) used.push_back(entry.get<int>());
+    }
+    std::sort(used.begin(), used.end());
+    used.erase(std::unique(used.begin(), used.end()), used.end());
+    catalog->gpus.push_back({-1, "CPU"});
+    const auto& gpus = field(info, "gpus");
+    if (gpus.is_array()) {
+        require(gpus.size() <= 256, "Invalid GPU list");
+        for (const auto& gpu : gpus) {
+            const auto& id = field(gpu, "id");
+            if (!integer(id, 0)) continue;
+            catalog->gpus.push_back({id.get<int>(), label(field(gpu, "name"))});
+        }
+    }
+    if (result.backend == "legacy")
+        catalog->detectors = {"rmvpe_onnx", "rmvpe", "fcpe", "harvest", "dio", "crepe", "crepe_tiny", "crepe_full"};
+    else if (result.backend == "official")
+        catalog->detectors = {"rmvpe", "fcpe", "pm"};
+
+    auto& tuning = result.tuning;
+    tuning.chunk = static_cast<int>(result.blockFrames / 128);
+    const auto& tran = field(info, "tran");
+    if (isBeatriceBackend(result.backend)) {
+        const auto& speaker = field(info, "dstId");
+        const auto& slot = field(info, "modelSlotIndex");
+        const auto* active = integer(slot, 0, 499) ? findSlot(result, slot.get<int>()) : nullptr;
+        if (!active || !active->beatrice() || !integer(tran, -24, 24) || active->speakers.empty()
+            || !integer(speaker, 0, int(active->speakers.size()) - 1)) return;
+        tuning.tran = tran.get<int>();
+        tuning.speaker = speaker.get<int>();
+        result.tuningAvailable = true;
+        return;
+    }
+    const auto& extra = field(info, "extraConvertSize");
+    const auto& crossfade = field(info, "crossFadeOverlapSize");
+    const auto& threshold = field(info, "silentThreshold");
+    if (integer(extra, 0)) tuning.extraFrames = extra.get<int>();
+    if (integer(crossfade, 0)) tuning.crossfadeFrames = crossfade.get<int>();
+    if (threshold.is_number()) tuning.silentThreshold = threshold.get<double>();
+    const auto& gpu = field(info, "gpu");
+    const auto& index = field(info, "indexRatio");
+    const auto& protect = field(info, "protect");
+    tuning.f0Detector = label(field(info, "f0Detector"));
+    if (!gpus.is_array() || !integer(gpu, -9999) || !integer(tran, -1000, 1000)
+        || !index.is_number() || !protect.is_number() || tuning.f0Detector.empty()) return;
+    tuning.gpu = std::max(-1, gpu.get<int>());
+    tuning.tran = tran.get<int>();
+    tuning.indexRatio = index.get<double>();
+    tuning.protect = protect.get<double>();
+    result.tuningAvailable = !catalog->detectors.empty();
+}
+
+std::string encodeBytes(const BYTE* data, DWORD bytes) {
+    DWORD capacity = ((bytes + 2) / 3) * 4 + 1;
+    std::string text(capacity, '\0');
+    require(CryptBinaryToStringA(data, bytes,
+        CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, text.data(), &capacity) != FALSE,
+        "Base64 encoding failed");
+    text.resize(capacity);
+    return text;
+}
+
+std::string encode(const std::vector<std::int16_t>& pcm) {
+    return encodeBytes(reinterpret_cast<const BYTE*>(pcm.data()), static_cast<DWORD>(pcm.size() * 2));
+}
+
+std::string encodeInput(const float* mono, std::size_t frames) {
+    require(mono && frames && frames <= maxFrames, "Invalid PCM block");
+    std::vector<std::int16_t> pcm(frames);
+    for (std::size_t i = 0; i < frames; ++i) {
+        require(std::isfinite(mono[i]), "Non-finite PCM sample");
+        const double value = std::clamp(mono[i], -1.f, 1.f);
+        // Match Math.round, including negative half-way values.
+        pcm[i] = static_cast<std::int16_t>(std::floor(value * (value < 0 ? 32768 : 32767) + 0.5));
+    }
+    return encode(pcm);
+}
+
+std::vector<float> decodeOutput(const Json& value, std::size_t expected, bool variable) {
+    require(value.is_string(), "Missing PCM output");
+    const auto& text = value.get_ref<const std::string&>();
+    require(!text.empty() && text.size() <= maxEncoded && text.size() % 4 == 0,
+        "Invalid PCM response length");
+    std::vector<std::int16_t> pcm((text.size() / 4 * 3 + 1) / 2);
+    DWORD bytes = static_cast<DWORD>(pcm.size() * 2);
+    require(CryptStringToBinaryA(text.data(), static_cast<DWORD>(text.size()), CRYPT_STRING_BASE64,
+        reinterpret_cast<BYTE*>(pcm.data()), &bytes, nullptr, nullptr) && bytes >= 4 && bytes % 2 == 0,
+        "Invalid mono PCM response");
+    pcm.resize(bytes / 2);
+    // Crypt32 also accepts whitespace and trailing junk. Require canonical base64.
+    require(encode(pcm) == text, "Invalid PCM base64");
+    require(variable || pcm.size() == expected, "PCM frame count mismatch");
+    std::vector<float> output(pcm.size());
+    std::transform(pcm.begin(), pcm.end(), output.begin(), [](std::int16_t sample) {
+        return sample / (sample < 0 ? 32768.f : 32767.f);
+    });
+    return output;
+}
+
+bool deviceBusy(const Json& runtime) {
+    return field(runtime, "active") != false || field(runtime, "ownsAudio") != false;
+}
+
+// A single outstanding WinHTTP operation per request. Callers wait synchronously
+// but can abandon that operation on stop. WinHTTP owns this context (including
+// send/read buffers) from callback registration until HANDLE_CLOSING.
+struct Transfer {
+    std::string body;
+    char chunk[16384];
+    std::atomic<DWORD> bytes{0};
+    std::atomic<DWORD> error{0};
+    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+
+    ~Transfer() {
+        if (event) CloseHandle(event);
+    }
+
+    static void CALLBACK complete(HINTERNET, DWORD_PTR context, DWORD status,
+                                  void* data, DWORD length) noexcept {
+        auto* transfer = reinterpret_cast<Transfer*>(context);
+        if (!transfer) return;
+        switch (status) {
+        case WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING:
+            delete transfer;
+            return;
+        case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
+            transfer->error = static_cast<WINHTTP_ASYNC_RESULT*>(data)->dwError;
+            break;
+        case WINHTTP_CALLBACK_STATUS_READ_COMPLETE:
+            transfer->bytes = length;
+            break;
+        case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
+        case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
+            break;
+        default:
+            return;
+        }
+        SetEvent(transfer->event);
+    }
+};
+
+std::string extension(const fs::path& path) {
+    auto ext = path.extension().u8string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
+    return ext;
+}
+
+ServerInfo describe(const Json& host, const Json& info) {
+    ServerInfo result;
+    result.instance = label(field(host, "instance_id"));
+    result.generation = field(field(host, "worker"), "generation").get<int>();
+    result.modelManagement = field(field(host, "model_management"), "version") == 1
+        && field(field(host, "audio_session"), "version") == 1;
+    require(field(info, "status") == "OK" && field(info, "modelSlots").is_array()
+            && field(field(info, "clientCapabilities"), "audioEpoch") == true,
+        "Incompatible VCC /info");
+    const auto& chunk = field(info, "serverReadChunkSize");
+    require(chunk.is_number_integer() && chunk >= 1 && chunk <= 1875, "Invalid VCC block size");
+    result.blockFrames = chunk.get<std::size_t>() * 128;
+    result.busy = field(info, "enableServerAudio") != 0 || field(info, "serverAudioStated") != 0
+        || deviceBusy(field(info, "serverDeviceRuntimeInfo")) || deviceBusy(field(host, "server_device"));
+    require(field(info, "passThrough").is_boolean(), "Unknown passThrough state");
+    result.passthrough = field(info, "passThrough") == true;
+
+    const auto& slot = field(info, "modelSlotIndex");
+    const auto& pipeline = field(info, "pipelineInfo");
+    const auto& model = field(host, "model");
+    result.backend = label(field(pipeline, "backend"));
+    result.rvcBackend = label(field(info, "rvcBackend"));
+    result.beatricePreference = label(field(info, "beatriceBackend"));
+    result.device = label(field(pipeline, "device"));
+    result.modelInstance = label(field(field(info, "hostRuntimeInfo"), "metricsEpoch"));
+    readCatalog(result, info);
+    require(field(info, "recordIO") != 1, "Stop VCC recording (recordIO) before starting");
+    if (!integer(slot, 0, 499)) return result;
+    result.slot = slot.get<int>();
+    const auto* selected = findSlot(result, result.slot);
+    if (!selected) return result;
+    result.modelName = selected->name;
+    if (selected->descriptor.playbackOnly) result.tuningAvailable = false;
+    if (field(pipeline, "ready") != true) return result;
+    // /test has no channel field. Its wire format is always mono little-endian Int16.
+    require(field(info, "inputSampleRate") == 48000 && field(info, "outputSampleRate") == 48000,
+        "VCC input and output must both use 48000 Hz");
+    // A failed Legacy detector replacement can leave the requested setting
+    // and the actual pitch extractor out of sync.
+    const auto& extractor = field(field(pipeline, "pitchExtractor"), "pitchExtractorType");
+    result.ready = (result.backend == "legacy" || result.backend == "official"
+        || (isBeatriceBackend(result.backend) && selected->beatrice() && result.device == "cpu")) && !result.device.empty()
+        && (selected->supportsBackend(result.backend) || (selected->descriptor.playbackOnly
+            && (result.backend == "legacy" || (!selected->isONNX
+                && extension(fs::u8path(selected->modelFile)) == ".pth"))))
+        && (result.backend != "legacy" || extractor.is_null() || extractor == field(info, "f0Detector"))
+        && field(model, "ready") == true && field(model, "slot") == slot
+        && field(model, "device") == result.device && field(model, "backend") == result.backend
+        && field(model, "error").is_null()
+        && (field(info, "backendError").is_null() || field(info, "backendError") == "");
+    return result;
+}
+
+bool sameTuning(const Tuning& a, const Tuning& b) {
+    return a.gpu == b.gpu && a.tran == b.tran && a.speaker == b.speaker && a.chunk == b.chunk
+        && a.extraFrames == b.extraFrames && a.crossfadeFrames == b.crossfadeFrames
+        && a.silentThreshold == b.silentThreshold
+        && a.indexRatio == b.indexRatio && a.protect == b.protect && a.f0Detector == b.f0Detector;
+}
+
+const ModelSlot& checkSlot(const ServerInfo& expected, const ServerInfo& actual, int slot) {
+    const auto* before = findSlot(expected, slot);
+    const auto* now = findSlot(actual, slot);
+    require(before && now && now->name == before->name && now->modelFile == before->modelFile
+            && now->description == before->description && now->iconFile == before->iconFile
+            && now->revision == before->revision
+            && now->descriptor == before->descriptor
+            && now->speakers == before->speakers
+            && now->indexFile == before->indexFile && now->f0 == before->f0
+            && now->isONNX == before->isONNX && now->samplingRate == before->samplingRate,
+        "Unknown or changed model slot");
+    return *now;
+}
+
+void checkWriter(const ServerInfo& expected, const ServerInfo& actual) {
+    require(expected.instance == actual.instance && expected.generation == actual.generation,
+        "Host or Worker changed");
+    require(!actual.busy, "Server Device enabled or busy");
+    require(!actual.passthrough, "VCC passThrough enabled");
+}
+
+void checkBaseline(const ServerInfo& expected, const ServerInfo& actual) {
+    checkWriter(expected, actual);
+    require(actual.modelInstance == expected.modelInstance && actual.slot == expected.slot && actual.backend == expected.backend && actual.device == expected.device
+            && actual.rvcBackend == expected.rvcBackend
+            && actual.beatricePreference == expected.beatricePreference
+            && actual.tuningAvailable == expected.tuningAvailable && sameTuning(actual.tuning, expected.tuning),
+        "Model configuration changed; refresh first");
+}
+
+ServerInfo readback(BackendClient& client, const ServerInfo& expected, int slot,
+                    const Tuning* planned = nullptr) {
+    // The Host samples Worker state once per second. Poll reads only, never
+    // replay a write when its outcome may already be persistent.
+    using namespace std::chrono;
+    const auto deadline = steady_clock::now() + seconds(4);
+    for (;;) {
+        auto now = client.probe();
+        checkWriter(expected, now);
+        require(now.slot == slot, "Model readback failed");
+        checkSlot(expected, now, slot);
+        if (planned) {
+            require(now.modelInstance == expected.modelInstance && now.backend == expected.backend && now.tuningAvailable && sameTuning(*planned, now.tuning),
+                "Model settings readback failed");
+            const auto device = planned->gpu < 0 ? "cpu" : "cuda:" + std::to_string(planned->gpu);
+            require(now.device == device, "Model device readback failed");
+        }
+        if (now.ready) return now;
+        require(steady_clock::now() < deadline, "Updated model not ready");
+        std::this_thread::sleep_for(milliseconds(200));
+    }
+}
+
+void validateContext(const Tuning& tuning, bool legacy) {
+    require(tuning.extraFrames == -1 || (tuning.extraFrames >= 0 && tuning.extraFrames <= maxExtraFrames),
+        "Invalid extra frames");
+    // Legacy runs a SOLA convolution unconditionally, Official can bypass it.
+    require(tuning.crossfadeFrames == -1 || (tuning.crossfadeFrames >= (legacy ? 48 : 0)
+            && tuning.crossfadeFrames <= maxCrossfadeFrames), "Invalid crossfade frames");
+}
+
+void validateSettings(const ServerInfo& current, const ModelSlot& model, const Tuning& next) {
+    const auto& prior = current.tuning;
+    const auto& options = *current.catalog;
+    require(std::any_of(options.gpus.begin(), options.gpus.end(),
+        [&](const Gpu& gpu) { return gpu.id == next.gpu; }), "Unknown GPU");
+    require(next.tran >= -24 && next.tran <= 24, "Pitch must be -24 to 24");
+    require(next.chunk >= minimumChunk(current.backend) && next.chunk <= 375,
+        "Invalid block size");
+    require((prior.extraFrames == -1) == (next.extraFrames == -1)
+            && (prior.crossfadeFrames == -1) == (next.crossfadeFrames == -1),
+        "Context settings unavailable");
+    require(next.silentThreshold == prior.silentThreshold, "Worker silence threshold is read-only");
+    validateContext(next, current.backend == "legacy");
+    require(prior.speaker == next.speaker || (model.supportsParameter("speaker", current.backend)
+            && next.speaker >= 0 && next.speaker < int(model.speakers.size())), "Invalid speaker");
+    if (model.beatrice()) {
+        require(next.gpu == -1 && next.f0Detector == prior.f0Detector && next.indexRatio == prior.indexRatio
+                && next.protect == prior.protect && (next.tran == prior.tran || model.supportsParameter("pitch", current.backend)),
+            "unsupported_model");
+        return;
+    }
+    require(next.indexRatio >= 0 && next.indexRatio <= 1, "Invalid index ratio");
+    require(next.protect >= 0 && next.protect <= 0.5, "Invalid protect value");
+    require((model.supportsParameter("pitch", current.backend) || next.tran == prior.tran)
+            && (model.supportsParameter("detector", current.backend) || next.f0Detector == prior.f0Detector),
+        "No pitch controls for non-F0 models");
+    require(std::find(options.detectors.begin(), options.detectors.end(), next.f0Detector)
+            != options.detectors.end(), "Unsupported pitch detector");
+    require(model.supportsParameter("index", current.backend) || next.indexRatio == prior.indexRatio
+            || (model.indexFile.empty() && next.indexRatio == 0),
+        "Missing RVC index");
+    require(next.protect == prior.protect || model.supportsParameter("protect", current.backend),
+        "Protect unavailable for this model");
+    // Descriptor-aware workers skip consonant protection without a pitch track.
+    require(!model.descriptor.legacyCatalog || current.backend != "legacy" || model.f0
+            || next.indexRatio == 0 || next.protect == 0.5,
+        "Legacy protect requires F0");
+}
+
+void checkVacant(const ServerInfo& info, int slot) {
+    require(slot >= 0 && slot < 500 && info.catalog, "Invalid target slot");
+    const auto& used = info.catalog->occupied;
+    require(std::find(used.begin(), used.end(), slot) == used.end(), "Model slot occupied");
+}
+
+std::string modelName(std::string name, const std::string& description) {
+    // Match the Worker's Unicode strip() after excluding control characters.
+    const wchar_t spaces[] = L" \x0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
+        L"\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000";
+    auto wide = fs::u8path(name).wstring();
+    wide.erase(0, wide.find_first_not_of(spaces));
+    wide.erase(wide.find_last_not_of(spaces) + 1);
+    name = fs::path(wide).u8string();
+    require(!name.empty() && metadataText(name, false) && metadataText(description, true),
+        "Invalid model name or description");
+    return name;
+}
+
+void checkLeaf(const std::string& name) {
+    require(!name.empty() && name.front() != '.' && name.back() != '.' && name.back() != ' '
+            && name.find_first_of("/\\:*?\"<>|") == std::string::npos && filename(name) == name,
+        "Unsafe file name");
+    auto stem = fs::u8path(name.substr(0, name.find('.'))).wstring();
+    stem.erase(stem.find_last_not_of(L' ') + 1);
+    const auto serial = stem.size() == 4 && (_wcsnicmp(stem.c_str(), L"COM", 3) == 0
+        || _wcsnicmp(stem.c_str(), L"LPT", 3) == 0) && wcschr(L"0123456789¹²³", stem[3]);
+    require(!serial && _wcsicmp(stem.c_str(), L"NUL") && _wcsicmp(stem.c_str(), L"AUX")
+            && _wcsicmp(stem.c_str(), L"PRN") && _wcsicmp(stem.c_str(), L"CON")
+            && _wcsicmp(stem.c_str(), L"CONIN$") && _wcsicmp(stem.c_str(), L"CONOUT$"),
+        "Reserved file name");
+}
+
+struct Part {
+    std::string kind, name;
+    std::uint64_t size;
+    void validate(bool upload) const {
+        checkLeaf(name);
+        require(name.size() <= (upload ? 200 : 255) && size > 0, "Invalid model file name or size");
+        const auto ext = extension(fs::u8path(name));
+        const auto mib = std::uint64_t(modelChunk);
+        if (kind == "model") {
+            require((size <= 512 * mib && (ext == ".pth" || ext == ".onnx")) || (size <= 384 * mib && ext == ".zip"),
+                "Invalid model file");
+        } else if (kind == "calibration") {
+            require(upload && size <= 16 * mib && ext == ".wav", "invalid_calibration");
+        } else if (kind == "index") {
+            require(size <= 2048 * mib && ext == ".index", "Invalid index file");
+        } else if (kind == "icon") {
+            require(size <= 4 * mib && (ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".bmp"),
+                "Invalid model cover");
+        } else {
+            require(!upload && kind == "params" && name == "params.json" && size <= mib,
+                "Invalid model metadata file");
+        }
+    }
+};
+
+struct CloseFile {
+    void operator()(HANDLE file) const noexcept {
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    }
+};
+using File = std::unique_ptr<void, CloseFile>;
+
+struct Source {
+    Part part;
+    File file;
+    Source(const std::string& kind, const fs::path& path) : part{kind, path.filename().u8string(), 0} {
+        checkLeaf(part.name);
+        file.reset(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+        BY_HANDLE_FILE_INFORMATION info{};
+        require(file.get() != INVALID_HANDLE_VALUE && GetFileType(file.get()) == FILE_TYPE_DISK
+                && GetFileInformationByHandle(file.get(), &info)
+                && !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)),
+            "Cannot open model input file");
+        part.size = (std::uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+        if (kind == "calibration") {
+            require(extension(path) == ".wav" && part.size && part.size <= 16ull * modelChunk,
+                "invalid_calibration");
+            validateWav(path, true);
+            part.name = "calibration.wav";
+        }
+        part.validate(true);
+    }
+};
+
+std::vector<Part> manifest(const ModelSlot& slot, const Json& reply, bool full) {
+    const auto& files = field(reply, "files");
+    require(files.is_array() && files.size() <= 4, "Invalid model manifest");
+    std::vector<Part> parts;
+    for (const auto& item : files) {
+        const auto& size = field(item, "size");
+        const auto& name = field(item, "name");
+        require(size.is_number_unsigned() && name.is_string(), "Invalid model manifest entry");
+        Part part{label(field(item, "kind")), name.get<std::string>(), size.get<std::uint64_t>()};
+        part.validate(false);
+        require(std::none_of(parts.begin(), parts.end(), [&](const Part& old) { return old.kind == part.kind; }),
+            "Duplicate model file");
+        parts.push_back(std::move(part));
+    }
+    const auto matches = [&](const char* kind, const std::string& name) {
+        for (const auto& part : parts)
+            if (part.kind == kind) return part.name == name;
+        return name.empty();
+    };
+    require(!slot.modelFile.empty() && matches("model", slot.modelFile)
+            && (!full || (matches("index", slot.indexFile) && matches("icon", slot.iconFile)
+                && matches("params", "params.json"))),
+        "Model manifest differs from slot");
+    return parts;
+}
+
+// A cancelled or incomplete transfer never publishes partial files. Only clean
+// up the files created by this object, never recurse into a destination.
+struct Staging {
+    fs::path directory;
+    std::vector<fs::path> files;
+    explicit Staging(const fs::path& target) {
+        files.reserve(4);
+        directory = target.parent_path() / (L".vcc-" + std::to_wstring(GetCurrentProcessId())
+            + L"-" + std::to_wstring(GetTickCount64()) + L".part");
+        require(CreateDirectoryW(directory.c_str(), nullptr), "Cannot create temporary export directory");
+    }
+    File create(const std::string& name) {
+        auto path = directory / fs::u8path(name);
+        File file(CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+        require(file.get() != INVALID_HANDLE_VALUE, "Cannot create model output file");
+        files.push_back(std::move(path));
+        return file;
+    }
+    void publish(const fs::path& target, bool full) {
+        require(MoveFileW((full ? directory : files.front()).c_str(), target.c_str()),
+            "Cannot publish model export; select a new destination");
+        files.clear();
+        if (full) directory.clear();
+    }
+    ~Staging() {
+        for (const auto& path : files) DeleteFileW(path.c_str());
+        if (!directory.empty()) RemoveDirectoryW(directory.c_str());
+    }
+};
+
+} // namespace
+
+bool ModelDescriptor::operator==(const ModelDescriptor& d) const {
+    return family == d.family && format == d.format && version == d.version && precision == d.precision
+        && backends == d.backends && parameters == d.parameters && convertTo == d.convertTo
+        && playbackOnly == d.playbackOnly && legacyCatalog == d.legacyCatalog;
+}
+
+std::string ServerInfo::backendFor(const ModelSlot& model) const {
+    if (model.beatrice()) {
+        if (slot == model.slot && isBeatriceBackend(backend)) return backend;
+        return beatricePreference.empty() ? "beatrice" : beatricePreference;
+    }
+    return isBeatriceBackend(backend) || backend.empty() ? rvcBackend : backend;
+}
+
+bool ModelSlot::supportsBackend(const std::string& backend) const {
+    if (beatrice()) return isBeatriceBackend(backend) && contains(descriptor.backends, backend);
+    // No active pipeline yet on an empty Host. Legacy is the default there.
+    const auto& kind = backend.empty() ? "legacy" : backend;
+    return (kind == "legacy" || (kind == "official" && !isONNX)) && contains(descriptor.backends, kind);
+}
+
+bool ModelSlot::supportsParameter(const std::string& key, const std::string& backend) const {
+    if (!supportsBackend(backend) || !contains(descriptor.parameters, key)) return false;
+    if (beatrice()) return key == "pitch" || (key == "speaker" && !speakers.empty());
+    if (key == "pitch" || key == "detector") return f0;
+    if (key == "index") return !indexFile.empty();
+    if (key == "protect") return backend == "legacy" && f0 && supportsParameter("index", backend);
+    return false;
+}
+
+bool ModelSlot::canConvert(const std::string& precision, const std::string& backend) const {
+    return descriptor.family == "RVC" && descriptor.format == "pth" && !isONNX
+        && (backend.empty() || backend == "legacy") && supportsBackend(backend)
+        && (precision == "fp32" || precision == "fp16" || precision == "int8") && contains(descriptor.convertTo, precision);
+}
+
+bool Catalog::canImport(const std::string& format) const {
+    if (format == "zip") return contains(beatriceFormats, format);
+    return (format == "pth" || format == "onnx") && contains(rvcFormats, format);
+}
+
+struct BackendClient::Connection {
+    Handle session{WinHttpOpen(L"VCClient/1", WINHTTP_ACCESS_TYPE_NO_PROXY,
+        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC), WinHttpCloseHandle};
+    Handle host{nullptr, WinHttpCloseHandle};
+    std::string epoch;
+    std::wstring lease;
+    std::uint64_t sequence = 0;
+    bool variable = false;
+    ServerInfo observed;
+    std::function<bool()> stop;
+
+    Connection(unsigned short port, std::function<bool()> cancelled) : stop(std::move(cancelled)) {
+        check(session != nullptr);
+        require(port != 0, "Invalid Host port");
+        host.reset(WinHttpConnect(session.get(), L"127.0.0.1", port, 0));
+        check(host != nullptr);
+    }
+
+    ~Connection() {
+        if (lease.empty()) return;
+        // Stopping the stream cancels /test, not the bounded release. A
+        // lost release is harmless: the Host expires an idle reservation.
+        stop = {};
+        try {
+            request(L"/api/v1/session/release", 4096, 500, "{}");
+        } catch (...) {}
+    }
+
+    void reserve(const Json& status) {
+        require(field(field(status, "audio_session"), "version") == 1, "Host session support required");
+        if (!lease.empty()) return;
+        const auto instance = label(field(status, "instance_id"));
+        require(instance.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-") ==
+                std::string::npos, "Invalid Host instance");
+        const auto headers = L"Content-Type: application/json\r\nX-VCC-Instance: " +
+            std::wstring(instance.begin(),instance.end()) + L"\r\nX-VCC-Generation: " +
+            std::to_wstring(field(field(status, "worker"), "generation").get<int>()) + L"\r\n";
+        const auto reply = request(L"/api/v1/session/acquire", 4096, 3000, "{}", headers.c_str());
+        const auto token = label(field(reply, "token"));
+        require(token.size() == 64 && token.find_first_not_of("0123456789abcdef") == std::string::npos,
+            "Invalid Host session token");
+        lease = L"X-VCC-Session: " + std::wstring(token.begin(),token.end()) + L"\r\n";
+    }
+
+    void checkStop() const {
+        require(!stop || !stop(), "Cancelled");
+    }
+
+    Json request(const wchar_t* path, std::size_t limit, int timeoutMs, std::string body = {},
+                 const wchar_t* headers = L"Content-Type: application/json\r\n") {
+        Handle http{WinHttpOpenRequest(host.get(), body.empty() ? L"GET" : L"POST", path,
+            nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0), WinHttpCloseHandle};
+        check(http != nullptr);
+        DWORD disabled = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
+        check(WinHttpSetOption(http.get(), WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled)) != FALSE);
+        check(WinHttpSetTimeouts(http.get(), 1000, 1500, 3000, timeoutMs) != FALSE);
+        auto pending = std::make_unique<Transfer>();
+        check(pending->event != nullptr);
+        pending->body = std::move(body);
+        auto context = reinterpret_cast<DWORD_PTR>(pending.get());
+        check(WinHttpSetOption(http.get(), WINHTTP_OPTION_CONTEXT_VALUE, &context, sizeof(context)) != FALSE);
+        check(WinHttpSetStatusCallback(http.get(), Transfer::complete,
+            WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES, 0)
+            != WINHTTP_INVALID_STATUS_CALLBACK);
+        auto* transfer = pending.release();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        const auto wait = [&] {
+            for (;;) {
+                checkStop();
+                require(std::chrono::steady_clock::now() < deadline, "VCC response timed out");
+                const auto result = WaitForSingleObject(transfer->event, 25);
+                if (result == WAIT_TIMEOUT) continue;
+                check(result == WAIT_OBJECT_0);
+                checkStop();
+                if (const DWORD code = transfer->error.load())
+                    throw std::runtime_error("WinHTTP error " + std::to_string(code));
+                return;
+            }
+        };
+        const auto size = static_cast<DWORD>(transfer->body.size());
+        checkStop();
+        if (!lease.empty() && size)
+            check(WinHttpAddRequestHeaders(http.get(), lease.c_str(), static_cast<DWORD>(-1), WINHTTP_ADDREQ_FLAG_ADD));
+        check(WinHttpSendRequest(http.get(), headers, static_cast<DWORD>(-1),
+            size ? transfer->body.data() : nullptr, size, size, context) != FALSE);
+        wait();
+        check(WinHttpReceiveResponse(http.get(), nullptr) != FALSE);
+        wait();
+        DWORD status = 0;
+        DWORD length = sizeof(status);
+        check(WinHttpQueryHeaders(http.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            nullptr, &status, &length, nullptr) != FALSE);
+        std::string response;
+        for (;;) {
+            check(WinHttpReadData(http.get(), transfer->chunk, sizeof(transfer->chunk), nullptr) != FALSE);
+            wait();
+            const DWORD read = transfer->bytes.load();
+            if (!read) break;
+            require(response.size() + read <= limit, "VCC response too large");
+            response.append(transfer->chunk, read);
+        }
+        auto json = Json::parse(response, [](int depth, Json::parse_event_t, Json&) {
+            require(depth <= 64, "Invalid VCC JSON depth");
+            return true;
+        }, false);
+        if (status != 200) {
+            const auto code = label(field(field(json, "error"), "code"));
+            throw std::runtime_error("VCC HTTP " + std::to_string(status) + " " + code);
+        }
+        require(json.is_object(), "Invalid VCC JSON");
+        return json;
+    }
+
+    // Only fixed keys, bounded numbers and allowlisted ASCII detector and engine names
+    // reach this form. The response omits the GET-only clientCapabilities.
+    void setting(const char* key, const Json& value) {
+        const auto text = value.is_string() ? value.get<std::string>() : value.dump();
+        const auto result = request(L"/api/v1/session/update_settings", 4 * 1024 * 1024, 60000,
+            std::string("key=") + key + "&val=" + text,
+            L"Content-Type: application/x-www-form-urlencoded\r\n");
+        const bool selection = std::string_view(key) == "beatriceSelection";
+        const auto& slot = field(result, "modelSlotIndex");
+        const auto& pipeline = field(result, "pipelineInfo");
+        // Atomic slot + engine selection has no independent setting to echo.
+        const bool confirmed = selection
+            ? integer(slot, 0, 499) && std::to_string(slot.get<int>()) + ":" + label(field(pipeline, "backend")) == text
+            : field(result, key) == value;
+        require(field(result, "status") == "OK" && field(result, "modelSlots").is_array()
+                && confirmed, "VCC rejected setting; refresh before continuing");
+        require(field(result, "backendError").is_null() || field(result, "backendError") == "",
+            "VCC backend error; refresh before continuing");
+    }
+
+    Json models(const Json& payload, int timeoutMs = 15000) {
+        require(!lease.empty(), "Model session required");
+        const auto reply = request(L"/api/v1/session/models", 2 * modelChunk, timeoutMs, payload.dump());
+        require(field(reply, "ok") == true, "Model operation failed; refresh before continuing");
+        return reply;
+    }
+
+    void upload(int slot, const std::string& revision, const std::vector<Source>& sources,
+                Json commit, const std::string& family = {}) {
+        Json start{{"op", "begin"}, {"slot", slot}, {"files", Json::array()}};
+        if (!family.empty()) start["family"] = family;
+        if (!revision.empty()) start["revision"] = revision;
+        for (const auto& source : sources) {
+            const auto& p = source.part;
+            start["files"].push_back({{"kind", p.kind}, {"name", p.name}, {"size", p.size}});
+        }
+        const auto id = label(field(models(start), "id"));
+        require(!id.empty(), "Missing model upload id");
+        try {
+            std::vector<BYTE> buffer(modelChunk);
+            for (const auto& source : sources) {
+                const auto& p = source.part;
+                std::uint64_t offset = 0;
+                while (offset < p.size) {
+                    checkStop();
+                    const auto count = static_cast<DWORD>(std::min<std::uint64_t>(modelChunk, p.size - offset));
+                    DWORD read = 0;
+                    require(ReadFile(source.file.get(), buffer.data(), count, &read, nullptr) && read == count,
+                        "Cannot read model input file");
+                    const auto reply = models({{"op", "chunk"}, {"id", id}, {"kind", p.kind},
+                        {"offset", offset}, {"data", encodeBytes(buffer.data(), read)}});
+                    offset += read;
+                    require(field(reply, "offset").is_number_unsigned() && field(reply, "offset") == offset,
+                        "Wrong model upload offset");
+                }
+            }
+            commit["op"] = "commit";
+            commit["id"] = id;
+            models(commit, commit.contains("precision") ? 300000 : 120000);
+        } catch (...) {
+            // The commit may already be durable. Only ask to discard pending data.
+            auto cancelled = std::move(stop);
+            stop = {};
+            try { models({{"op", "abort"}, {"id", id}}, 1000); } catch (...) {}
+            stop = std::move(cancelled);
+            throw;
+        }
+    }
+
+    void download(const ModelSlot& slot, const Part& part, HANDLE output, bool full) {
+        std::vector<BYTE> buffer(modelChunk);
+        std::uint64_t offset = 0;
+        while (offset < part.size) {
+            const auto reply = models({{"op", "read"}, {"slot", slot.slot}, {"revision", slot.revision},
+                {"kind", part.kind}, {"offset", offset}, {"onlyModel", !full}});
+            const auto& data = field(reply, "data");
+            require(data.is_string(), "Missing model data");
+            const auto& text = data.get_ref<const std::string&>();
+            const auto count = static_cast<DWORD>(std::min<std::uint64_t>(modelChunk, part.size - offset));
+            DWORD size = modelChunk;
+            require(text.size() == ((count + 2) / 3) * 4
+                    && CryptStringToBinaryA(text.data(), static_cast<DWORD>(text.size()), CRYPT_STRING_BASE64,
+                        buffer.data(), &size, nullptr, nullptr)
+                    && size == count && encodeBytes(buffer.data(), size) == text,
+                "Invalid model chunk");
+            DWORD written = 0;
+            require(WriteFile(output, buffer.data(), size, &written, nullptr) && written == size,
+                "Cannot write model file");
+            offset += size;
+        }
+        require(FlushFileBuffers(output), "Cannot flush model file");
+    }
+};
+
+BackendClient::BackendClient(unsigned short port, std::function<bool()> stop)
+    : connection_(std::make_unique<Connection>(port, std::move(stop))) {}
+BackendClient::~BackendClient() = default;
+
+ServerInfo BackendClient::probe() {
+    return probeForWrite(false);
+}
+
+ServerInfo BackendClient::probeForWrite(bool reserve) {
+    using namespace std::chrono;
+    const auto deadline = steady_clock::now() + seconds(4);
+    Json host;
+    for (;;) {
+        const auto remaining = duration_cast<milliseconds>(deadline - steady_clock::now()).count();
+        require(remaining > 0, "Stale VCC telemetry");
+        host = connection_->request(L"/api/v1/status", 65536, static_cast<int>(remaining));
+        require(field(host, "service_id") == "voice-changer-host" && field(host, "api_version") == 1
+                && !label(field(host, "instance_id")).empty(), "Incompatible VCC Host");
+        const auto& worker = field(host, "worker");
+        require(field(worker, "state") == "ready" && integer(field(worker, "generation"), 1),
+            "VCC Worker not ready");
+        // Long inference can temporarily prevent the Worker from publishing telemetry.
+        if (field(worker, "telemetry_fresh") == true) break;
+        require(field(worker, "telemetry_fresh") == false, "Unknown VCC telemetry state");
+        connection_->checkStop();
+        std::this_thread::sleep_until(std::min(deadline, steady_clock::now() + milliseconds(200)));
+    }
+    if (reserve) connection_->reserve(host);
+    auto info = describe(host, connection_->request(L"/info", 4 * 1024 * 1024, 4500));
+    connection_->observed = info;
+    return info;
+}
+
+ServerInfo BackendClient::modelPreflight(const ServerInfo& expected, int slot, bool vacant) {
+    require(connection_->epoch.empty(), "Stop audio before managing models");
+    const auto info = probeForWrite(true);
+    checkBaseline(expected, info);
+    require(expected.modelManagement && info.modelManagement, "Host model management unavailable");
+    if (vacant) {
+        checkVacant(expected, slot);
+        checkVacant(info, slot);
+    } else {
+        const auto& revision = checkSlot(expected, info, slot).revision;
+        require(revision.size() == 64 && revision.find_first_not_of("0123456789abcdef") == std::string::npos,
+            "Invalid model revision");
+    }
+    return info;
+}
+
+ServerInfo BackendClient::importModel(const ServerInfo& expected, int slot, const fs::path& model,
+        const fs::path& index, const std::string& name, const std::string& description, const fs::path& icon) {
+    const auto title = modelName(name.empty() ? model.stem().u8string() : name, description);
+    std::vector<Source> sources;
+    sources.emplace_back("model", model);
+    if (!index.empty()) sources.emplace_back("index", index);
+    if (!icon.empty()) sources.emplace_back("icon", icon);
+    const auto prior = modelPreflight(expected, slot, true);
+    const auto format = extension(model).substr(1);
+    require(expected.catalog->canImport(format) && prior.catalog->canImport(format), "unsupported_model");
+    require(format != "zip" || index.empty(), "unsupported_model");
+    connection_->upload(slot, {}, sources, {{"name", title}, {"description", description}},
+        format == "zip" ? "BeatriceV2" : "");
+    auto now = probe();
+    checkWriter(expected, now);
+    const auto* item = findSlot(now, slot);
+    require(item && item->modelFile == model.filename().u8string() && item->indexFile == index.filename().u8string()
+            && item->iconFile == icon.filename().u8string() && item->name == title
+            && item->description == description && !item->revision.empty()
+            && item->descriptor.format == format, "Model import readback failed");
+    return now;
+}
+
+ServerInfo BackendClient::editModel(const ServerInfo& expected, int slot, const std::string& name,
+        const std::string& description, const fs::path& icon, bool removeIcon) {
+    require(icon.empty() || !removeIcon, "Conflicting model cover edit");
+    const auto title = modelName(name, description);
+    const auto prior = modelPreflight(expected, slot);
+    const auto& old = *findSlot(prior, slot);
+    require(old.metadataEditable, "Unsupported existing metadata");
+    if (!icon.empty()) {
+        std::vector<Source> sources;
+        sources.emplace_back("icon", icon);
+        connection_->upload(slot, old.revision, sources, {{"name", title}, {"description", description}});
+    } else {
+        connection_->models({{"op", "edit"}, {"slot", slot}, {"revision", old.revision},
+            {"name", title}, {"description", description}, {"removeIcon", removeIcon}});
+    }
+    auto now = probe();
+    checkWriter(expected, now);
+    const auto* item = findSlot(now, slot);
+    require(item && item->name == title && item->description == description
+            && item->modelFile == old.modelFile && item->indexFile == old.indexFile && !item->revision.empty()
+            && (removeIcon ? item->iconFile.empty() : icon.empty() ? item->iconFile == old.iconFile
+                : !item->iconFile.empty() && item->iconFile != old.iconFile), "Model edit readback failed");
+    return now;
+}
+
+ServerInfo BackendClient::moveModel(const ServerInfo& expected, int slot, int target) {
+    const auto prior = modelPreflight(expected, slot);
+    require(slot != prior.slot, "Cannot move active model");
+    checkVacant(expected, target);
+    checkVacant(prior, target);
+    const auto& old = *findSlot(prior, slot);
+    connection_->models({{"op", "move"}, {"slot", slot}, {"target", target}, {"revision", old.revision}});
+    auto now = probe();
+    checkWriter(expected, now);
+    checkVacant(now, slot);
+    const auto* item = findSlot(now, target);
+    require(item && item->name == old.name && item->description == old.description
+            && item->modelFile == old.modelFile && item->indexFile == old.indexFile
+            && item->iconFile == old.iconFile && !item->revision.empty(), "Model move readback failed");
+    return now;
+}
+
+ServerInfo BackendClient::convertModel(const ServerInfo& expected, int slot, int target,
+                                       const std::string& precision, const fs::path& calibration) {
+    const auto prior = modelPreflight(expected, slot);
+    const auto& source = *findSlot(prior, slot);
+    require(prior.catalog->canImport("onnx") && expected.catalog->canImport("onnx")
+            && source.canConvert(precision, prior.backendFor(source)), "unsupported_model");
+    checkVacant(expected, target);
+    checkVacant(prior, target);
+    if (precision == "int8") {
+        require(!calibration.empty(), "invalid_calibration");
+        std::vector<Source> inputs;
+        inputs.emplace_back("calibration", calibration);
+        connection_->upload(slot, source.revision, inputs, {{"target", target}, {"precision", precision}}, "RVC");
+    } else {
+        require(calibration.empty(), "Unexpected calibration file");
+        connection_->models({{"op", "convert"}, {"slot", slot}, {"target", target},
+            {"precision", precision}, {"revision", source.revision}}, 300000);
+    }
+    auto now = probe();
+    checkBaseline(prior, now);
+    checkSlot(prior, now, slot);
+    const auto* item = findSlot(now, target);
+    require(item && item->isONNX && item->descriptor.format == "onnx"
+            && item->descriptor.precision == precision && item->supportsBackend("legacy")
+            && extension(fs::u8path(item->modelFile)) == ".onnx"
+            && item->indexFile == source.indexFile && item->iconFile == source.iconFile
+            && !item->revision.empty(), "Model conversion readback failed");
+    return now;
+}
+
+ServerInfo BackendClient::deleteModel(const ServerInfo& expected, int slot) {
+    const auto prior = modelPreflight(expected, slot);
+    require(slot != prior.slot, "Cannot delete active model");
+    connection_->models({{"op", "delete"}, {"slot", slot}, {"revision", findSlot(prior, slot)->revision}});
+    auto now = probe();
+    checkWriter(expected, now);
+    checkVacant(now, slot);
+    return now;
+}
+
+void BackendClient::saveModel(const ServerInfo& expected, int slot, const fs::path& path, bool full) {
+    checkLeaf(path.filename().u8string());
+    require(!fs::exists(path), "Select a new destination");
+    const auto prior = modelPreflight(expected, slot);
+    const auto& model = *findSlot(prior, slot);
+    require(full || extension(path) == extension(fs::u8path(model.modelFile)), "Wrong model file extension");
+    const auto parts = manifest(model, connection_->models({{"op", "export"}, {"slot", slot},
+        {"revision", model.revision}, {"onlyModel", !full}}), full);
+    Staging stage(path);
+    for (const auto& part : parts) {
+        if (!full && part.kind != "model") continue;
+        auto file = stage.create(part.name);
+        connection_->download(model, part, file.get(), full);
+    }
+    modelPreflight(prior, slot);
+    connection_->checkStop();
+    stage.publish(path, full);
+}
+
+void BackendClient::downloadModel(const ServerInfo& expected, int slot, const fs::path& newFile) {
+    saveModel(expected, slot, newFile, false);
+}
+
+void BackendClient::exportModel(const ServerInfo& expected, int slot, const fs::path& newFolder) {
+    saveModel(expected, slot, newFolder, true);
+}
+
+ServerInfo BackendClient::selectModel(const ServerInfo& expected, int slot, const std::string& engine) {
+    require(connection_->epoch.empty(), "Stop audio before changing model");
+    const auto prior = probeForWrite(true);
+    checkBaseline(expected, prior);
+    const auto& target = checkSlot(expected, prior, slot);
+    require(engine.empty() || (target.beatrice() && isBeatriceBackend(engine)), "unsupported_model");
+    const auto backend = engine.empty() ? prior.backendFor(target) : engine;
+    require(backend != "official" || !target.isONNX, "Official requires a PyTorch model");
+    require(target.supportsBackend(backend), "unsupported_model");
+    if (prior.slot == slot && prior.ready && prior.backend == backend) return prior;
+    if (target.beatrice() && isBeatriceBackend(prior.beatricePreference)) {
+        connection_->setting("beatriceSelection", std::to_string(slot) + ":" + backend);
+    } else {
+        require(backend != "beatrice-open", "unsupported_model");
+        connection_->setting("modelSlotIndex", slot);
+    }
+    auto now = readback(*this, prior, slot);
+    require(!target.beatrice() || now.backend == backend, "Model backend readback failed");
+    return now;
+}
+
+ServerInfo BackendClient::applySettings(const ServerInfo& expected, const Tuning& desired) {
+    require(connection_->epoch.empty(), "Stop audio before changing settings");
+    auto current = probeForWrite(true);
+    checkBaseline(expected, current);
+    require(current.ready && current.tuningAvailable, "Model settings unavailable");
+    validateSettings(current, checkSlot(expected, current, current.slot), desired);
+
+    // Validate the whole edit before any write. Each readback is also the
+    // precondition for the next change. The Worker has no revision or rollback.
+    auto planned = current.tuning;
+    const auto apply = [&](const char* key, auto member) {
+        if (planned.*member == desired.*member) return;
+        planned.*member = desired.*member;
+        connection_->setting(key, planned.*member);
+        current = readback(*this, expected, expected.slot, &planned);
+    };
+    if (planned.chunk < minimumChunk(current.backend) || planned.chunk>375)
+        apply("serverReadChunkSize",&Tuning::chunk);
+    apply("gpu", &Tuning::gpu);
+    apply("f0Detector", &Tuning::f0Detector);
+    apply("tran", &Tuning::tran);
+    apply("dstId", &Tuning::speaker);
+    apply("indexRatio", &Tuning::indexRatio);
+    apply("protect", &Tuning::protect);
+    apply("extraConvertSize", &Tuning::extraFrames);
+    apply("crossFadeOverlapSize", &Tuning::crossfadeFrames);
+    apply("serverReadChunkSize", &Tuning::chunk);
+    return current;
+}
+
+ServerInfo BackendClient::reservePrevious(const ServerInfo& expected) {
+    auto actual=probeForWrite(true);
+    checkBaseline(expected,actual);
+    checkSlot(expected,actual,expected.slot);
+    require(actual.ready,"Previous model not ready");
+    return actual;
+}
+
+void BackendClient::pauseAudio() {
+    require(!connection_->lease.empty(), "No active VCC session");
+    connection_->epoch.clear();
+}
+
+ServerInfo BackendClient::restoreAudio(const ServerInfo& verified) {
+    pauseAudio();
+    // A failed POST can have taken effect. Read the actual Worker before
+    // compensating, and never write to another instance or a replaced slot.
+    auto current = probe();
+    checkWriter(verified, current);
+    checkSlot(verified, current, verified.slot);
+    if (!current.ready || current.slot != verified.slot || current.backend != verified.backend) {
+        current = selectModel(current, verified.slot,
+            isBeatriceBackend(verified.backend) ? verified.backend : std::string{});
+    }
+    require(current.backend == verified.backend && current.slot == verified.slot,
+        "Previous model backend unavailable");
+    if (!sameTuning(current.tuning, verified.tuning))
+        current = applySettings(current, verified.tuning);
+    require(current.ready && current.device == verified.device && current.blockFrames == verified.blockFrames
+            && current.tuningAvailable == verified.tuningAvailable && sameTuning(current.tuning, verified.tuning),
+        "Previous model settings unavailable");
+    return current;
+}
+
+void BackendClient::begin() {
+    auto& c = *connection_;
+    c.epoch.clear();
+    const auto prior = c.observed;
+    const auto info = probeForWrite(true);
+    require(!info.busy, "Server Device enabled or busy");
+    require(!info.passthrough, "VCC passThrough enabled");
+    // A different client can persist shorter or longer chunks. Allow the
+    // settings page to repair those values, but never start an invalid stream.
+    require(info.blockFrames <= 48000 && info.blockFrames >= 1024, "Invalid VCC block size");
+    require(info.blockFrames >= 128u * minimumChunk(info.backend),
+        info.backend == "legacy" ? "Legacy requires at least 4096 frames per block" : "Invalid VCC block size");
+    require(info.ready, "VCC model not ready");
+    validateContext(info.tuning, info.backend == "legacy");
+    // The caller may already have sized its audio buffers from an earlier probe.
+    require(prior.instance.empty() || (info.instance == prior.instance && info.generation == prior.generation
+            && info.slot == prior.slot && info.backend == prior.backend && info.device == prior.device
+            && info.modelInstance == prior.modelInstance && info.tuningAvailable == prior.tuningAvailable
+            && info.blockFrames == prior.blockFrames && sameTuning(info.tuning, prior.tuning)),
+        "Host, Worker or model configuration changed");
+    if (!prior.instance.empty()) checkSlot(prior,info,info.slot);
+    const auto reset = c.request(L"/api/v1/session/reset_audio", 4096, 60000, "{}");
+    const auto epoch = label(field(reset, "stream_epoch"));
+    require(!epoch.empty() && epoch.size() <= 64, "Invalid audio epoch");
+    c.epoch = epoch;
+    c.sequence = 0;
+    c.variable = info.backend == "official";
+}
+
+std::vector<float> BackendClient::convert(const float* mono, std::size_t frames) {
+    auto& c = *connection_;
+    require(!c.epoch.empty(), "No active VCC session");
+    const auto timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    Json audio{{"timestamp", timestamp}, {"stream_epoch", c.epoch},
+        {"sequence", c.sequence}, {"buffer", encodeInput(mono, frames)}};
+    // Never replay a block when the server may already have consumed it.
+    try {
+        const auto reply = c.request(L"/api/v1/session/test", maxEncoded + 4096, c.sequence ? 10000 : 60000, audio.dump());
+        const auto& stamp = field(reply, "timestamp");
+        const auto& seq = field(reply, "sequence");
+        require(stamp.is_number_integer() && stamp == timestamp && seq.is_number_integer()
+                && seq == c.sequence && field(reply, "stream_epoch") == c.epoch,
+            "Stale VCC audio response");
+        const auto& changed = field(reply, "changedVoiceBase64");
+        auto output = decodeOutput(changed, frames, c.variable);
+        require(changed != field(audio, "buffer") || std::all_of(output.begin(), output.end(),
+            [](float sample) { return sample == 0; }), "Unchanged PCM: possible passThrough");
+        ++c.sequence;
+        return output;
+    } catch (...) {
+        c.epoch.clear();
+        throw;
+    }
+}
+
+} // namespace vc

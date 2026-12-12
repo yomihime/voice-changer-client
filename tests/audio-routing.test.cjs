@@ -40,6 +40,18 @@ test('none to an explicit sink unmutes only after sink selection and play succee
   assert.equal(output.srcObject, null);
 });
 
+test('a label-restricted output allows an explicitly requested default only', async () => {
+  const { OutputDeviceRouter } = await load();
+  const output = element();
+  const router = new OutputDeviceRouter(output, devices(''));
+  await assert.rejects(router.route('specific', {}), /見つかりません/);
+  assert.deepEqual(output.sinks, []);
+  assert.equal(await router.route('default', {}), true);
+  assert.deepEqual(output.sinks, ['']);
+  assert.equal(router.state.deviceId, 'default');
+  router.clear();
+});
+
 test('a missing selected sink never plays on an available default device', async () => {
   const { OutputDeviceRouter } = await load();
   const output = element();

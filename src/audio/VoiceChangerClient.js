@@ -26,6 +26,19 @@ const createDummyMediaStream = S => {
 };
 const validateUrl = S => S?.endsWith("/") ? S.substring(0, S.length - 1) : S;
 const LOG_PREFIX = "[voicechanger-client]";
+// A processor name may be registered only once per audio context, including
+// rapid Stop/Start while the first module is still loading.
+const workletModules = new WeakMap();
+function ensureWorklet(context) {
+  if (!workletModules.has(context)) {
+    const url = URL.createObjectURL(new Blob([workerjs], { type: "text/javascript" }));
+    const pending = Promise.resolve().then(() => context.audioWorklet.addModule(url))
+      .catch(error => { workletModules.delete(context); throw error; })
+      .finally(() => URL.revokeObjectURL(url));
+    workletModules.set(context, pending);
+  }
+  return workletModules.get(context);
+}
 class VoiceChangerClient {
   voiceChangerStatusListener = null;
   voiceChangerExceptionListener = null;
@@ -111,17 +124,15 @@ class VoiceChangerClient {
       outputChannelCount: [1]
     };
     this.promiseForInitialize = (async () => {
-      const _ = URL.createObjectURL(new Blob([workerjs], {
-        type: "text/javascript"
-      }));
-      try {
-        await C.audioWorklet.addModule(_);
-      } finally {
-        URL.revokeObjectURL(_);
-      }
+      await ensureWorklet(C);
       if (this.disposed || generation !== this.generation) return false;
       try {
         this.vcInNode = new VoiceChangerWorkletNode(C, w);
+        this.vcInNode.onprocessorerror = () => {
+          if (!this.disposed && generation === this.generation) {
+            this.voiceChangerExceptionListener?.onException("AUDIO_PROCESSOR_ERROR", "音声処理器が停止しました。開始し直してください。");
+          }
+        };
         this.vcInNode.connect(this.outputGainNode);
         this.outputGainNode.connect(this.currentMediaStreamAudioDestinationNode);
         this.outputGainNode.connect(this.outputAnalyser);
@@ -511,6 +522,7 @@ class VoiceChangerClient {
     inputSampleRate: this.currentMediaStream?.getAudioTracks?.()[0]?.getSettings?.().sampleRate ?? null,
     inputChannels: this.currentMediaStream?.getAudioTracks?.()[0]?.getSettings?.().channelCount ?? null,
     inputActive: this.currentMediaStream != null && this.desiredRunning,
+    inputStream: this.streamSnapshot(this.currentMediaStream, 'input'),
     inputRms: !this.disposed && typeof this.inputAnalyser?.getFloatTimeDomainData === 'function'
       ? this.getRms(this.inputAnalyser) : null,
     outputRms: !this.disposed && typeof this.outputAnalyser?.getFloatTimeDomainData === 'function'

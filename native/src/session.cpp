@@ -1,0 +1,412 @@
+#include "session.hpp"
+#include "wav.hpp"
+#include <windows.h>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <future>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+
+namespace vc {
+using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
+namespace {
+// Fast local rejection. The Host reservation also covers other transports
+// and native clients running in other Windows sessions.
+class Writer {
+    HANDLE lock_;
+public:
+    explicit Writer(unsigned short port) {
+        const auto name = L"Local\\VCNativeAudio-" + std::to_wstring(port);
+        lock_ = CreateMutexW(nullptr, FALSE, name.c_str());
+        if (!lock_) throw std::runtime_error("Cannot create session lock");
+        if (GetLastError() == ERROR_ALREADY_EXISTS) {
+            CloseHandle(lock_);
+            throw std::runtime_error("Native session already running on this port");
+        }
+    }
+    Writer(const Writer&) = delete;
+    ~Writer() { CloseHandle(lock_); }
+};
+
+void ensureRunning(const Stop& stop) {
+    if (stop()) throw std::runtime_error("Cancelled");
+}
+void warm(BackendClient& client, const Stop& stop, const ServerInfo& host) {
+    ensureRunning(stop);
+    client.begin();
+    ensureRunning(stop);
+    std::vector<float> tone(std::max<std::size_t>(6144, host.blockFrames));
+    // Legacy measures RMS on a window ending *before* the crossfade.
+    // At startup the history in that window is zero. Size the tone for
+    // this dilution and prime a full window first if the overlap is large.
+    const auto& tuning = host.tuning;
+    const auto overlap = tuning.crossfadeFrames < 0 ? 4096 : tuning.crossfadeFrames;
+    const double fraction = host.backend == "legacy"
+        ? std::max(0., 1. - double(overlap)/tone.size()) : 1.;
+    const double peak = std::max(.03, 1.55 * tuning.silentThreshold);
+    const bool prime = host.backend == "legacy" && peak > .98 * std::sqrt(fraction);
+    const auto amplitude = float(std::min(.98, prime ? peak : peak / std::sqrt(fraction)));
+    for (std::size_t i = 0; i < tone.size(); ++i)
+        tone[i] = amplitude * std::sin(6.2831853f * 210 * (i + 0.25f) / 48000);
+    if (prime) {
+        client.convert(tone.data(), tone.size());
+        ensureRunning(stop);
+    }
+    client.convert(tone.data(), tone.size());
+    ensureRunning(stop);
+    client.begin(); // Discard the warm-up history before accepting actual samples.
+    ensureRunning(stop);
+}
+
+Progress prepare(BackendClient& client, const Stop& stop, const Notify& report, const Options& options) {
+    Progress progress;
+    progress.phase = "connecting";
+    report(progress);
+    ensureRunning(stop);
+    progress.host = client.probe();
+    ensureRunning(stop);
+    if (options.restore && progress.host.tuningAvailable)
+        progress.host = options.restore(client, progress.host);
+    ensureRunning(stop);
+    progress.phase = "warming";
+    report(progress);
+    warm(client, stop, progress.host);
+    progress.phase = "running";
+    return progress;
+}
+
+// The old configuration remains authoritative until both the synthetic
+// inference and the reset discarding its output have succeeded.
+void changeLive(BackendClient& client, const Stop& stop, const Options& o,
+                const LiveCommand& command, Progress& p) {
+    p.commandError.clear();
+    try {
+        if (command.slot >= 0 && command.tuning)
+            throw std::invalid_argument("Select the model before editing its settings");
+        if (command.slot >= 0 || command.tuning) {
+            p.passthrough = false;
+            client.pauseAudio();
+            auto next = command.slot >= 0
+                ? client.selectModel(p.host, command.slot, command.backend)
+                : client.applySettings(p.host, *command.tuning);
+            if (command.slot >= 0 && o.restore && next.tuningAvailable)
+                next = o.restore(client, next);
+            warm(client, stop, next);
+            p.host = std::move(next);
+        } else {
+            client.begin(); // Also validate ownership and reset history on a local route change.
+            if (command.passthrough) p.passthrough = *command.passthrough;
+        }
+    } catch (const std::exception& error) {
+        ensureRunning(stop);
+        p.passthrough = false;
+        p.commandError = error.what();
+        try {
+            auto previous = client.restoreAudio(p.host);
+            warm(client, stop, previous);
+            p.host = std::move(previous);
+        } catch (const std::exception& recovery) {
+            ensureRunning(stop);
+            throw std::runtime_error("Live change failed: " + p.commandError +
+                                     ". Previous model could not be restored: " + recovery.what());
+        }
+    }
+    ++p.commandCount;
+}
+
+int bufferLimit(const Options& o, const ServerInfo& host) {
+    // Always fit a full packet plus the largest startup cushion.
+    return o.autoClear ? std::max(o.bufferLimitMs, int((host.blockFrames+47)/48)+100) : 3000;
+}
+
+std::vector<float> send(BackendClient& client, const std::vector<float>& data, Progress& p) {
+    const auto start = Clock::now();
+    auto changed = client.convert(data.data(), data.size());
+    p.lastMs = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    // Input duration determines whether we can keep up with capture. Some
+    // backends return a variable number of samples after crossfading.
+    p.rtf = p.lastMs * 48.0 / data.size();
+    ++p.blocks;
+    p.outputFrames += changed.size();
+    p.peak = 0;
+    for (float x : changed) p.peak = std::max(p.peak, std::abs(double(x)));
+    return changed;
+}
+
+// Only the inference thread touches this policy, including WinHTTP's
+// synchronous cancellation checks. The WASAPI producers/consumers never
+// wait for a request and never manipulate another endpoint's cursor.
+struct LiveBacklog {
+    StreamControl& gate;
+    AudioEngine* engine = nullptr;
+    std::size_t limit = 0;
+    std::uint64_t clearedDrops = 0;
+    bool automatic = false;
+    unsigned slow = 0;
+    Clock::time_point started{}, lastReset{}, warningUntil{};
+
+    bool expired() {
+        if (gate.pending()) return true;
+        const auto stats = engine->stats();
+        if (stats.inputQueued <= limit && stats.inputDropped == clearedDrops &&
+            (started == Clock::time_point{} || Clock::now()-started <= std::chrono::milliseconds(limit/48)))
+            return false;
+        automatic = gate.requestReset(); // Simultaneous F7 wins if it muted first.
+        return true;
+    }
+
+    void measure(Progress& p) {
+        slow = p.rtf > 1 ? std::min(3u, slow+1) : 0;
+        if (slow == 3) warningUntil = Clock::now()+2s;
+        p.overloaded = Clock::now() < warningUntil;
+    }
+};
+}
+
+void withWriter(unsigned short port, const std::function<void()>& fn) {
+    Writer writer(port);
+    fn();
+}
+
+Progress switchIdle(BackendClient& client,const Stop& stop,const Options& options,
+                    const ServerInfo& previous,int slot,const std::string& backend) {
+    Progress p;
+    p.host=client.reservePrevious(previous);
+    changeLive(client,stop,options,LiveCommand{slot,backend},p);
+    return p;
+}
+
+void convertFile(const Options& o, const Stop& stop, const Notify& report) {
+    InputProcessor dsp(o.processing);
+    Writer writer(o.port);
+    Wav wav(o.source, o.destination);
+    BackendClient client(o.port, stop);
+    auto p = prepare(client, stop, report, o);
+    p.dsp = dsp.stats();
+    p.totalFrames = wav.length();
+    std::vector<float> samples(p.host.blockFrames);
+    report(p);
+    // File mode is lossless with respect to scheduling. Backpressure is applied
+    // by reading only after the preceding reply has been written.
+    std::size_t tail = 0;
+    for (;;) {
+        ensureRunning(stop);
+        const auto n = wav.read(samples.data(), samples.size());
+        if (!n) {
+            if (!p.inputFrames) throw std::runtime_error("No input frames");
+            // Drain the DSP before counting the backend's 500 ms tail.
+            if (tail >= 24000 + dsp.delayFrames()) break;
+            tail += samples.size();
+        }
+        p.inputFrames += n;
+        std::fill(samples.begin() + n, samples.end(), 0.f);
+        dsp.process(samples.data(), samples.size());
+        p.dsp = dsp.stats();
+        auto result = send(client, samples, p);
+        ensureRunning(stop);
+        wav.append(result.data(), result.size());
+        report(p);
+    }
+    ensureRunning(stop);
+    wav.commit();
+    p.phase = "complete";
+    report(p);
+}
+
+void stream(const Options& o, const Stop& stop, const Notify& report, StreamControl* control) {
+    InputProcessor dsp(o.processing);
+    if (o.bufferLimitMs < 300 || o.bufferLimitMs > 3000)
+        throw std::invalid_argument("Invalid buffer limit (300..3000 ms)");
+    Writer writer(o.port);
+    std::atomic<bool> done{false};
+    StreamControl local;
+    auto& gate = control ? *control : local;
+    // Cancel an in-flight /test on mute but never cancel reset's own begin().
+    std::atomic<bool> converting{false};
+    LiveBacklog backlog{gate};
+    BackendClient client(o.port, [&]{ return done.load() || stop() || (converting.load() && backlog.expired()); });
+    auto p = prepare(client, stop, report, o);
+    p.dsp = dsp.stats();
+    p.bufferLimitMs = bufferLimit(o, p.host);
+    backlog.limit = p.bufferLimitMs * 48;
+    AudioEngine engine(p.host.blockFrames, !o.monitor.empty(), o.dry, gate, backlog.limit, o.recordOutput);
+    backlog.engine = &engine;
+    engine.setGains(o.inGain, o.outGain, o.monitorGain);
+    Devices devices;
+    ensureRunning(stop);
+    devices.start(engine, o.input, o.output, o.monitor);
+    p.devices = devices.describe();
+    report(p);
+    ensureRunning(stop);
+    const auto started = Clock::now();
+    // The worker owns p. Sampling never blocks the device callbacks or
+    // observes a partially updated response during the WinHTTP wait.
+    std::mutex progressMutex;
+    Progress latest = p;
+    Clock::time_point flightStart{};
+    const auto notify = [&](bool fromWorker) {
+        std::lock_guard lock(progressMutex);
+        // Wait for the worker to publish phase changes before sampling.
+        if (!fromWorker && (latest.phase == "resetting") != gate.pending()) return;
+        if (fromWorker) latest = p;
+        auto snapshot = latest;
+        snapshot.engine = engine.stats();
+        snapshot.inFlight = converting.load();
+        if (snapshot.inFlight) {
+            const auto elapsed = std::chrono::duration<double>(Clock::now()-flightStart).count();
+            const auto ratio = elapsed * 48000 / snapshot.host.blockFrames;
+            if (ratio > 1) snapshot.rtf = std::max(snapshot.rtf,ratio);
+        }
+        report(snapshot);
+    };
+    auto worker = std::async(std::launch::async, [&] {
+        std::vector<float> samples(p.host.blockFrames);
+        const Stop cancelled = [&]{ return done.load() || stop(); };
+        auto nextPoll = Clock::now();
+        bool interrupted = false;
+        while (!done.load()) {
+            std::optional<LiveCommand> command;
+            if (o.nextCommand && Clock::now() >= nextPoll) {
+                nextPoll = Clock::now() + 10ms;
+                command = o.nextCommand();
+                if (command) gate.requestReset();
+            }
+            if (backlog.expired()) {
+                // A GUI command can have muted us between the poll and this
+                // check. Never reopen a previously dry route ahead of it.
+                if (!command && o.nextCommand) command = o.nextCommand();
+                engine.flush();
+                // The UI can enqueue and mute between the periodic poll and
+                // expired(). Do not resume the old route in that interval.
+                if (!command && o.nextCommand) command=o.nextCommand();
+                gate.takeCalibration();
+                dsp.reset();
+                p.dsp = dsp.stats();
+                backlog.clearedDrops = engine.stats().inputDropped;
+                p.phase = "resetting";
+                p.peak = p.lastMs = p.rtf = 0;
+                const bool automatic = !command && backlog.automatic;
+                if (automatic) {
+                    const auto now = Clock::now();
+                    if (backlog.lastReset != Clock::time_point{} && now-backlog.lastReset < 5s)
+                        backlog.warningUntil=now+3s;
+                    p.overloaded = now < backlog.warningUntil;
+                }
+                notify(true);
+                // Avoid a reset storm if the GPU remains saturated. A manual
+                // clear is immediate. Remain muted and responsive to Stop.
+                if (automatic && backlog.lastReset!=Clock::time_point{}) {
+                    while (Clock::now()-backlog.lastReset < 1s && !done.load() && !stop())
+                        std::this_thread::sleep_for(10ms);
+                }
+                if (done.load() || stop()) break;
+                // Recheck instance, worker, model, block size, and device
+                // ownership. A failed reset remains muted until shutdown.
+                if (command) {
+                    // The Worker can still be processing a cancelled /test.
+                    // Its /reset_audio shares the inference lock, settings do not.
+                    if (interrupted && (command->slot >= 0 || command->tuning)) client.begin();
+                    changeLive(client, cancelled, o, *command, p);
+                    p.bufferLimitMs = bufferLimit(o, p.host);
+                    backlog.limit = p.bufferLimitMs * 48;
+                    engine.reconfigure(p.host.blockFrames, backlog.limit, p.passthrough);
+                    samples.resize(p.host.blockFrames);
+                } else {
+                    client.begin();
+                    ++p.resets;
+                }
+                interrupted = false;
+                if (done.load() || stop()) break;
+                if (automatic) {
+                    ++p.autoResets;
+                    backlog.lastReset = Clock::now();
+                }
+                backlog.automatic=false;
+                backlog.slow=0;
+                p.phase = "running";
+                engine.resume();
+                notify(true);
+                continue;
+            }
+            if (gate.takeCalibration()) {
+                dsp.calibrate(engine.stats().inputQueued);
+                p.dsp = dsp.stats();
+                notify(true);
+            }
+            if (!engine.take(samples.data())) {
+                std::this_thread::sleep_for(1ms);
+                continue;
+            }
+            p.inputFrames += samples.size();
+            dsp.process(samples.data(), samples.size());
+            p.dsp = dsp.stats();
+            std::vector<float> changed;
+            {
+                std::lock_guard lock(progressMutex);
+                latest.dsp = p.dsp;
+                flightStart = backlog.started = Clock::now();
+                converting = true;
+            }
+            try {
+                changed = send(client, samples, p);
+            } catch (const std::exception& error) {
+                converting = false;
+                backlog.started = {};
+                if (std::string(error.what()) != "Cancelled" || !gate.pending()) {
+                    gate.requestReset();
+                    throw;
+                }
+                if (done.load() || stop()) break;
+                interrupted = true;
+                ++p.resetDiscarded;
+                continue;
+            }
+            converting = false;
+            if (done.load() || stop()) break;
+            backlog.measure(p);
+            const bool discard = backlog.expired();
+            backlog.started = {};
+            if (discard) {
+                ++p.resetDiscarded;
+                continue;
+            }
+            engine.publish(changed.data(), changed.size());
+            notify(true);
+        }
+    });
+    try {
+        auto last = Clock::now();
+        while (!stop() && worker.wait_for(control ? 25ms : 50ms) != std::future_status::ready) {
+            auto now = Clock::now();
+            if (o.seconds && now - started >= std::chrono::seconds(o.seconds)) break;
+            if (now - last > 2s) throw std::runtime_error("Clock discontinuity. Restart the session.");
+            last = now;
+            devices.poll();
+            if (o.liveGains) {
+                float input = o.inGain, main = o.outGain, monitor = o.monitorGain;
+                o.liveGains(input, main, monitor);
+                engine.setGains(input, main, monitor);
+            }
+            if (control) notify(false);
+        }
+    } catch (...) {
+        done.store(true);
+        devices.stop();
+        worker.wait();
+        throw;
+    }
+    done.store(true);
+    devices.stop(); // Close hardware before waiting on an outstanding HTTP request.
+    try {
+        worker.get();
+    } catch (const std::exception& error) {
+        if (std::string(error.what()) != "Cancelled") throw;
+    }
+    p.engine = engine.stats();
+    p.phase = "stopped";
+    report(p);
+}
+}

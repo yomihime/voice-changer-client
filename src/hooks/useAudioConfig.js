@@ -14,19 +14,18 @@ const useAudioConfig = options => {
   const reloadDeviceInfo = ReactRuntime.useCallback(async () => {
     const lifecycle = lifecycleRef.current;
     if (!lifecycle?.active) return;
+    const request = ++lifecycle.enumeration;
     const devices = await navigator.mediaDevices.enumerateDevices();
-    if (!lifecycle.active) return;
+    if (!lifecycle.active || request !== lifecycle.enumeration) return;
     const option = (deviceId, label, kind) => ({ deviceId, groupId: deviceId, kind, label, toJSON() {} });
     setAudioInputs([
       option("default", "システム既定（変更に追従）", "audioinput"),
-      ...devices.filter(device => device.kind === "audioinput" && device.deviceId !== "default"),
-      option("none", t("common.controls.device_none"), "audioinput"),
-      option("file", t("common.controls.device_file"), "audioinput"),
-      option("screen", t("common.controls.device_system"), "audioinput")
+      ...devices.filter(device => device.kind === "audioinput" && device.deviceId && device.deviceId !== "default"),
+      option("none", t("common.controls.device_none"), "audioinput")
     ]);
     setAudioOutputs([
       option("default", "システム既定（変更に追従）", "audiooutput"),
-      ...devices.filter(device => device.kind === "audiooutput" && device.deviceId !== "default"),
+      ...devices.filter(device => device.kind === "audiooutput" && device.deviceId && device.deviceId !== "default"),
       option("none", t("common.controls.device_none"), "audiooutput")
     ]);
   }, [t]);
@@ -76,7 +75,7 @@ const useAudioConfig = options => {
   }, [reloadDeviceInfo]);
 
   ReactRuntime.useEffect(() => {
-    const lifecycle = { active: true, context: null, pending: null };
+    const lifecycle = { active: true, context: null, pending: null, enumeration: 0 };
     lifecycleRef.current = lifecycle;
     const refresh = () => reloadRef.current().catch(error => logMessage("error", "audio-devices", error));
     const dispose = () => {

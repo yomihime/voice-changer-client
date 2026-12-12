@@ -80,11 +80,15 @@ export class OutputDeviceRouter {
         const devices = await this.mediaDevices.enumerateDevices();
         if (!current()) return false;
         const outputs = devices.filter(device => device.kind === 'audiooutput');
-        if (!outputs.some(device => device.deviceId === deviceId)) throw new Error('選択した出力デバイスが見つかりません。');
+        // WebView may expose only an anonymous output until permission is granted.
+        // An empty sink selects the system default only when the user chose it.
+        const listed = outputs.some(device => device.deviceId === deviceId);
+        if (!listed && deviceId !== 'default') throw new Error('選択した出力デバイスが見つかりません。');
+        const sink = listed ? deviceId : '';
         if (typeof this.element.setSinkId !== 'function') throw new Error('この環境では出力デバイスを指定できません。');
-        await this.element.setSinkId(deviceId);
+        await this.element.setSinkId(sink);
         if (!current()) return false;
-        if (this.element.sinkId != null && this.element.sinkId !== deviceId) throw new Error('出力デバイスの切り替えを確認できません。');
+        if (this.element.sinkId != null && this.element.sinkId !== sink) throw new Error('出力デバイスの切り替えを確認できません。');
         this.element.srcObject = stream;
         // Keep the element muted while play() can still reject.
         await this.element.play();

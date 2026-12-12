@@ -38,6 +38,29 @@ test('identity rejects HTML or arbitrary HTTP 200 and recognizes model-free lega
   assert.equal(other.state.phase, 'incompatible');
 });
 
+test('an unready Host offers retry at the same address without claiming audio readiness', async () => {
+  const { BackendClient } = await load();
+  const requests = [];
+  let ready = false;
+  const client = new BackendClient({ fetcher: async address => {
+    requests.push(address);
+    if (ready) return Response.json(fixture);
+    if (address.endsWith('/api/v1/status')) return Response.json({
+      service_id: 'voice-changer-host', api_version: 1, worker: {state: 'starting'}
+    });
+    return new Response(null, { status: 503 });
+  } });
+  const target = 'http://127.0.0.1:21743/';
+  assert.equal(await client.connect(target), false);
+  assert.equal(client.state.phase, 'needs-address');
+  assert.equal(client.state.protocol, null);
+  assert.match(client.state.message, /起動中.*再試行/);
+  ready = true;
+  assert.equal(await client.connect(target), true);
+  assert.equal(client.state.protocol, 'legacy-vcc');
+  assert.ok(requests.every(address => address.startsWith(target)));
+});
+
 test('switching connection aborts old requests and ignores a late old discovery result', async () => {
   const { BackendClient } = await load();
   let finish, oldSignal;

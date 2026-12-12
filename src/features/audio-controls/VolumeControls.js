@@ -106,6 +106,7 @@ const VolumeControls = () => {
           max: "10",
           step: "0.1",
           ...capabilityProps(isServerInputMode ? "config:audio_input_device_gain" : null, inputGain == null),
+          "aria-label": "入力音量",
           value: inputGain ?? 0,
           onChange: async pe => {
             const le = parseFloat(pe.target.value);
@@ -152,6 +153,7 @@ const VolumeControls = () => {
           max: "10",
           step: "0.1",
           ...capabilityProps(isServerInputMode ? "config:audio_output_device_gain" : null, outputGain == null),
+          "aria-label": "主出力音量",
           value: outputGain ?? 0,
           onChange: async pe => {
             const le = parseFloat(pe.target.value);
@@ -198,6 +200,7 @@ const VolumeControls = () => {
           max: "10",
           step: "0.1",
           ...capabilityProps(isServerInputMode ? "config:audio_monitor_device_gain" : null, monitorGain == null),
+          "aria-label": "モニター音量",
           value: monitorGain ?? 0,
           onChange: async pe => {
             const le = parseFloat(pe.target.value);

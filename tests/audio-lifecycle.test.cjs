@@ -104,6 +104,27 @@ test('invalidating a client releases adopted tracks and nodes and permits a fres
   client.dispose();
 });
 
+test('worklet load failures can retry and same-context overlapping starts share one registration', async () => {
+  const { Client, created, revoked } = clientClass(connectionOwner());
+  const pending = deferred();
+  let count = 0;
+  const context = audioContext(async () => {
+    if (++count === 1) throw Error("load failed");
+    await pending.promise;
+  });
+  const client = new Client();
+  await assert.rejects(client.initialize(context, false), /load failed/);
+  const old = client.initialize(context, false);
+  const active = client.initialize(context, false);
+  pending.resolve();
+  assert.equal(await old, false);
+  assert.equal(await active, true);
+  assert.equal(count, 2);
+  assert.equal(revoked.length, 2);
+  assert.equal(created.length, 1);
+  client.dispose();
+});
+
 test('a late addModule completion cannot replace the new StrictMode session', async () => {
   const owner = connectionOwner();
   const pending = deferred();
@@ -800,9 +821,40 @@ test('explicit Start resumes a cached context before worklet and capture, includ
     assert.equal(fixture.inputs[0].track.readyState, 'ended');
     fixture.context.state = 'suspended';
     fixture.settings.isStarted = true; fixture.render(); await fixture.flush();
-    assert.deepEqual(fixture.events, ['resume', 'worklet', 'capture', 'resume', 'worklet', 'capture']);
+    assert.deepEqual(fixture.events, ['resume', 'worklet', 'capture', 'resume', 'capture']);
+    assert.equal(fixture.created.length, 2, 'new node per session, one module per context');
     assert.equal(fixture.context.state, 'running'); assert.equal(fixture.api().isClientInitialized, true);
   } finally { fixture.runner.cleanup(); }
+});
+
+test('runtime context and processor failures stop capture and require explicit restart', async () => {
+  for (const failure of ['context', 'processor']) {
+    const fixture = suspendedStartFixture();
+    const events = new Map();
+    fixture.context.addEventListener = (key, listener) => events.set(key, listener);
+    fixture.context.removeEventListener = key => events.delete(key);
+    try {
+      fixture.settings.isStarted = true;
+      fixture.render(); await fixture.flush();
+      assert.equal(fixture.api().isClientInitialized, true);
+      if (failure === 'context') {
+        fixture.context.state = 'suspended';
+        events.get('statechange')();
+      } else fixture.created[0].onprocessorerror();
+      await fixture.flush();
+      assert.equal(fixture.inputs[0].track.readyState, 'ended');
+      assert.equal(fixture.settings.isStarted, false);
+      assert.equal(fixture.api().clientAudioStatus.phase, 'failed');
+      assert.equal(fixture.api().clientAudioStatus.interrupted, true);
+      assert.equal(events.size, 0);
+      fixture.settings.isStarted = true;
+      fixture.render(); await fixture.flush();
+      assert.equal(fixture.api().isClientInitialized, true);
+      fixture.created[0].onprocessorerror();
+      await fixture.flush();
+      assert.equal(fixture.settings.isStarted, true, 'an old processor cannot stop the new session');
+    } finally { fixture.runner.cleanup(); }
+  }
 });
 
 test('resume rejection or a context that remains suspended stops Start with a persistent error before capture', async () => {

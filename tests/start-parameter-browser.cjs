@@ -24,7 +24,7 @@ async function run() {
   const directory = process.env.CLIENT_TEST_DIST || path.join(__dirname, '../dist');
   const service = await startFrontend({ directory, port: 0 });
   let browser, page, releaseWarmup;
-  let warmupMode = 'hold', epochs = 0;
+  let warmupMode = 'hold', epochs = 0, unreadyHost = false;
   const calls = [], errors = [];
   const observations = {};
   try {
@@ -37,7 +37,7 @@ async function run() {
       if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify({ selectedLanguage: 'ja',
         selectedInputAudioDeviceId: 'none', outputAudio: 'none', monitorAudio: 'none', inputAudioType: 'microphone',
         nodeInputGain: 0.35, nodeOutputGain: 0.30000000000000004, nodeMonitorGain: 0, protocol: 'rest' }));
-      window.__syntheticMedia = { contexts: 0, captures: 0, activeCaptures: 0, stoppedTracks: 0, plays: 0 };
+      window.__syntheticMedia = { contexts: 0, captures: 0, activeCaptures: 0, stoppedTracks: 0, plays: 0, permissions: 0 };
       const stats = window.__syntheticMedia;
       const track = (capture = false) => ({ readyState: 'live', stop() {
         if (this.readyState !== 'ended') { stats.stoppedTracks++; if (capture) stats.activeCaptures--; }
@@ -46,7 +46,7 @@ async function run() {
         addEventListener() {}, removeEventListener() {} });
       const stream = (capture = false) => { const item = track(capture); return { getTracks: () => [item], getAudioTracks: () => [item] }; };
       const node = () => ({ connect() {}, disconnect() {}, gain: { value: 1 }, fftSize: 2048,
-        getFloatTimeDomainData: values => values.fill(0), stream: stream() });
+        getFloatTimeDomainData: values => values.fill(0.1), stream: stream() });
       window.AudioContext = class {
         constructor() { stats.contexts++; this.sampleRate = 48000; this.state = 'running'; this.audioWorklet = { addModule: async () => {} }; }
         async resume() {} async close() { this.state = 'closed'; }
@@ -60,9 +60,15 @@ async function run() {
       };
       Object.defineProperty(navigator.mediaDevices, 'enumerateDevices', { value: async () => [
         { kind: 'audioinput', deviceId: 'synthetic-microphone', label: 'Synthetic microphone' },
-        { kind: 'audiooutput', deviceId: 'synthetic-output', label: 'Synthetic output' }
+        ...(!stats.outputDisconnected ? [{ kind: 'audiooutput', deviceId: 'synthetic-output', label: 'Synthetic output' }] : []),
+        { kind: 'audiooutput', deviceId: 'synthetic-monitor', label: 'Synthetic monitor' }
       ] });
       Object.defineProperty(navigator.mediaDevices, 'getUserMedia', { value: async options => {
+        if (options.audio === true && options.video === false) {
+          stats.permissions++;
+          stats.activeCaptures++;
+          return stream(true);
+        }
         if (options?.audio?.deviceId?.exact !== 'synthetic-microphone') throw new DOMException('Synthetic selected input is unavailable', 'NotFoundError');
         stats.captures++; stats.activeCaptures++; return stream(true);
       } });
@@ -71,20 +77,27 @@ async function run() {
         get() { return this.__syntheticStream || null; }, set(value) { this.__syntheticStream = value; } });
       Object.defineProperty(HTMLMediaElement.prototype, 'sinkId', { configurable: true, get() { return this.__syntheticSink || ''; } });
       HTMLMediaElement.prototype.setSinkId = async function(value) { this.__syntheticSink = value; };
-      HTMLMediaElement.prototype.play = async function() { stats.plays++; };
-      HTMLMediaElement.prototype.pause = function() {};
+      Object.defineProperty(HTMLMediaElement.prototype, 'paused', { configurable: true, get() { return !this.__playing; } });
+      HTMLMediaElement.prototype.play = async function() { stats.plays++; this.__playing = true; };
+      HTMLMediaElement.prototype.pause = function() { this.__playing = false; };
       window.__TAURI__ = { core: { invoke: async (command, args) => {
-        if (command === 'get_connection_profile') return { offline: false };
+        if (command === 'get_connection_profile') return { offline: false, connect: sessionStorage.getItem('fixture-host') };
         if (command === 'load_global_settings') return JSON.parse(localStorage.getItem(key));
         if (command === 'save_global_settings') { localStorage.setItem(key, JSON.stringify(args.settings)); return; }
         if (command === 'get_shortcut_settings') return { enabled: false, shortcuts: [] };
-        if (command === 'configure_backend') return;
+        if (command === 'configure_backend') { (window.__configured ??= []).push(args); return; }
         throw Error('Unexpected synthetic native command: ' + command);
       } }, event: { listen: async () => () => {} } };
     });
     await context.route('**/*', async route => {
       const request = route.request(), url = new URL(request.url());
       if (url.origin !== new URL(service.url).origin) return route.abort();
+      if (unreadyHost && ['/info', '/api/configuration-manager/configuration'].includes(url.pathname)) {
+        return route.fulfill({ status: 503, json: {} });
+      }
+      if (url.pathname === '/api/v1/status') return route.fulfill({ json: {
+        service_id: 'voice-changer-host', api_version: 1, worker: { state: 'starting' }
+      } });
       if (url.pathname === '/info') return route.fulfill({ json: state });
       if (url.pathname === '/reset_audio') {
         calls.push({ path: url.pathname, method: request.method() });
@@ -201,8 +214,79 @@ async function run() {
     await page.waitForFunction(() => document.querySelector('button[aria-label="変換を開始"]')?.disabled === false);
     assert.equal(await page.evaluate(() => window.__syntheticMedia.activeCaptures), 0);
     observations.staleInputErrorAndReselectionRecovery = true;
-    assert.deepEqual(errors, []);
+    await page.getByRole('button', { name: '音声設定', exact: true }).click();
+    const modal = page.getByRole('dialog'); await modal.waitFor();
+    assert.equal(await page.evaluate(() => window.__syntheticMedia.permissions), 0);
+    await modal.getByRole('button', { name: '一覧のみ更新' }).click();
+    assert.equal(await page.evaluate(() => window.__syntheticMedia.permissions), 0);
+    await modal.getByRole('button', { name: 'マイクを許可して更新' }).click();
+    await modal.getByText(/一覧を更新しました/).waitFor();
+    assert.equal(await page.evaluate(() => window.__syntheticMedia.permissions), 1);
+    assert.equal(await page.evaluate(() => window.__syntheticMedia.activeCaptures), 0);
+    await page.getByLabel('Client 監視', { exact: true }).selectOption('synthetic-monitor');
+    await page.keyboard.press('Escape'); await modal.waitFor({ state: 'hidden' });
+    observations.permissionOnlyOnExplicitClick = true;
+    await start.click();
+    const level = (key, status) => page.locator(`[data-audio-level="${key}"][data-audio-state="${status}"]`);
+    await level('input', '入力中').waitFor();
+    await level('output', '接続済み').waitFor();
+    await level('monitor', '音量 0').waitFor();
+    const monitor = page.getByRole('slider', { name: 'モニター音量', exact: true });
+    await monitor.press('ArrowRight');
+    await level('monitor', '接続済み').waitFor();
+    assert.match(await level('output', '接続済み').innerText(), /-20\.0/);
+    const levels = page.getByRole('region', { name: '音声レベル' });
+    await levels.screenshot({ path: path.join(output, 'levels.png') });
+    await page.setViewportSize({width:800, height:600});
+    await levels.screenshot({ path: path.join(output, 'levels-narrow.png') });
+    await page.setViewportSize({width:1280, height:960});
+    const availability = async present => page.evaluate(available => {
+      window.__syntheticMedia.outputDisconnected = !available;
+      navigator.mediaDevices.dispatchEvent(new Event('devicechange'));
+    }, present);
+    await availability(false);
+    await level('output', '接続失敗').waitFor();
+    await level('monitor', '接続済み').waitFor();
+    assert.equal(await page.evaluate(() => document.querySelector('#audio-result').srcObject), null);
+    assert.equal(await page.evaluate(() => window.__syntheticMedia.activeCaptures), 1);
+    await page.getByRole('button', { name: '音声設定', exact: true }).click();
+    await modal.waitFor();
+    const missing = page.getByLabel('Client 出力', { exact: true });
+    assert.equal(await missing.inputValue(), 'synthetic-output');
+    assert.match(await missing.locator('option:checked').innerText(), /見つかりません/);
+    await page.keyboard.press('Escape'); await modal.waitFor({ state: 'hidden' });
+    await availability(true);
+    await level('output', '接続済み').waitFor();
+    assert.equal(await page.evaluate(() => document.querySelector('#audio-result').sinkId), 'synthetic-output');
+    await configure({'Client 監視': 'none'});
+    await level('monitor', '未選択').waitFor();
+    await availability(false);
+    await page.getByRole('alert').filter({hasText: /^音声を停止しました.*主出力/}).first().waitFor();
+    assert.equal(await page.evaluate(() => window.__syntheticMedia.activeCaptures), 0);
+    await availability(true);
+    assert.equal(await start.isEnabled(), true);
+    await start.click(); await level('output', '接続済み').waitFor();
+    await stop.click();
+    await level('output', '停止中').waitFor();
+    assert.equal(await page.evaluate(() => window.__syntheticMedia.activeCaptures), 0);
+    observations.independentRoutesAndLastSinkStop = true;
+    observations.liveLevelsAndExplicitRestart = true;
     const media = await page.evaluate(() => window.__syntheticMedia);
+    const direct = 'http://127.0.0.1:21678/';
+    await page.evaluate(url => sessionStorage.setItem('fixture-host', url), direct);
+    unreadyHost = true;
+    await page.reload();
+    await page.getByRole('status').filter({hasText: /Host.*起動中/}).waitFor();
+    assert.equal(await page.locator('#backend-address').inputValue(), direct);
+    assert.equal(await page.locator('#backend-address').isEditable(), true);
+    unreadyHost = false;
+    await page.getByRole('button', { name: '127.0.0.1:21678 を再試行', exact: true }).click();
+    await start.waitFor();
+    const configured = await page.evaluate(() => window.__configured);
+    assert.ok(configured.length >= 2 && configured.every(call => call.address === direct && call.remember === false));
+    assert.equal(await page.evaluate(() => window.__syntheticMedia.captures), 0);
+    observations.explicitHostRetryWithoutFallbackOrSave = true;
+    assert.deepEqual(errors, []);
     const report = { passed: true, headless: true, syntheticBackend: true, syntheticMediaOnly: true,
       actualAudioCapture: false, actualAudioPlayback: false, realModelInference: false, realBackendModified: false,
       observations, safeRequestCounts: { reset: calls.filter(call => call.path === '/reset_audio').length,
@@ -210,7 +294,9 @@ async function run() {
       finalSyntheticMediaAfterReload: media, pageErrors: errors,
       distSourceDigests: Object.fromEntries(['src/hooks/useVoiceChangerClient.js', 'src/features/audio-controls/MainControls.js',
         'src/features/audio-controls/VolumeControls.js', 'src/features/voice/VoiceControls.js', 'src/domain/numeric-display.js',
-        'src/domain/legacy-chunk.js', 'src/components/common/BackendStatus.js'].map(relative => [relative,
+        'src/domain/legacy-chunk.js', 'src/components/common/BackendStatus.js', 'src/features/audio-controls/AudioLevels.js',
+        'src/features/audio-controls/SettingsDialog.js', 'src/audio/device-routing.js', 'src/audio/VoiceChangerClient.js',
+        'src/app/ConnectionGate.js', 'src/api/BackendClient.js', 'src/features/audio-controls/InputControls.js', 'src/hooks/useAudioConfig.js'].map(relative => [relative,
         crypto.createHash('sha256').update(fs.readFileSync(path.join(directory, relative))).digest('hex')])) };
     fs.writeFileSync(path.join(output, 'report.json'), JSON.stringify(report, null, 2));
     console.log(JSON.stringify(report, null, 2));

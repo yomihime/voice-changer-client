@@ -18,7 +18,7 @@ function controls(state = {}) {
     useAppRoot: () => ({ serverConfiguration: { voice_changer_input_mode: 'client' }, serverGpuInfo: [], triggerToast() {} }),
     capabilityProps: () => ({ disabled: false }), VoiceChangerInputMode: { server: 'server' }
   };
-  for (const name of ['Tooltip', 'IconButton', 'Chip', 'Box', 'Stack', 'FiberManualRecord', 'PlayArrow', 'Settings', 'Stop', 'SwapHoriz', 'SettingsDialog']) scope[name] = name;
+  for (const name of ['Tooltip', 'IconButton', 'Chip', 'Box', 'Stack', 'FiberManualRecord', 'PlayArrow', 'Settings', 'Stop', 'SwapHoriz', 'SettingsDialog', 'AudioLevels']) scope[name] = name;
   vm.runInNewContext(source + '\nglobalThis.rendered = MainControls();', scope);
   const nodes = [];
   const visit = node => {

@@ -41,6 +41,7 @@ impl Default for StoredProfile {
 #[derive(Serialize)]
 pub struct ConnectionProfile {
     schema_version: u32,
+    connect: Option<String>,
     manual_address: String,
     settings: Option<Value>,
     offline: bool,
@@ -229,6 +230,7 @@ pub fn get_connection_profile(
         .map_err(|_| "Settings migration lock is poisoned")?;
     Ok(ConnectionProfile {
         schema_version: profile.schema_version,
+        connect: runtime.connect.clone(),
         manual_address: state.prefill.clone().unwrap_or(profile.manual_address),
         settings: profile.settings,
         offline: state.offline,

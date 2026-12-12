@@ -12,6 +12,7 @@ use tauri::{Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 #[derive(Debug)]
 struct Options {
     backend: Option<String>,
+    connect: Option<String>,
     offline: bool,
     port: u16,
     profile_dir: Option<PathBuf>,
@@ -23,6 +24,7 @@ impl Options {
     fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut result = Self {
             backend: None,
+            connect: None,
             offline: false,
             port: 21416,
             profile_dir: None,
@@ -40,6 +42,17 @@ impl Options {
                 "--hidden" => result.hidden = true,
                 "--deny-media" => result.deny_media = true,
                 "--backend" => result.backend = Some(args.next().ok_or("Missing --backend URL")?),
+                "--connect" => {
+                    let raw = args.next().ok_or("Missing --connect URL")?;
+                    let port = raw
+                        .strip_prefix("http://127.0.0.1:")
+                        .and_then(|value| {
+                            value.strip_suffix('/').unwrap_or(value).parse::<u16>().ok()
+                        })
+                        .filter(|port| *port != 0)
+                        .ok_or("Expected --connect http://127.0.0.1:PORT/")?;
+                    result.connect = Some(format!("http://127.0.0.1:{port}/"));
+                }
                 "--port" => {
                     result.port = args
                         .next()
@@ -57,8 +70,17 @@ impl Options {
                 _ => return Err(format!("Unknown option: {arg}")),
             }
         }
-        if seen.contains("--offline") && seen.contains("--backend") {
-            return Err("Choose --offline or --backend".into());
+        if [
+            result.offline,
+            result.backend.is_some(),
+            result.connect.is_some(),
+        ]
+        .into_iter()
+        .filter(|enabled| *enabled)
+        .count()
+            > 1
+        {
+            return Err("Choose --offline, --backend or --connect".into());
         }
         if result.hidden && !result.deny_media {
             return Err("--hidden requires --deny-media".into());
@@ -69,6 +91,7 @@ impl Options {
 
 pub struct RuntimeState {
     pub origin: String,
+    pub connect: Option<String>,
     pub profile_dir: PathBuf,
     pub hidden: bool,
     pub deny_media: bool,
@@ -204,6 +227,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 options.port,
                 if options.offline {
                     None
+                } else if options.connect.is_some() {
+                    options.connect.clone()
                 } else {
                     Some("http://localhost:18888/".into())
                 },
@@ -211,6 +236,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|e| std::io::Error::other(e.to_string()))?;
             app.manage(RuntimeState {
                 origin: server.origin.clone(),
+                connect: options.connect.clone(),
                 profile_dir,
                 hidden: options.hidden,
                 deny_media: options.deny_media,
@@ -282,6 +308,34 @@ mod tests {
         assert!(
             Options::parse(["--hidden", "--deny-media", "--offline"].map(str::to_string)).is_ok()
         );
+    }
+    #[test]
+    fn explicit_connection_accepts_only_the_loopback_host_and_one_mode() {
+        let parse = |url: &str| Options::parse(["--connect", url].map(str::to_string));
+        assert_eq!(
+            parse("http://127.0.0.1:18889").unwrap().connect.as_deref(),
+            Some("http://127.0.0.1:18889/")
+        );
+        for url in [
+            "http://localhost:18889/",
+            "http://127.0.0.1:0/",
+            "http://127.0.0.1:18889/api",
+            "http://127.0.0.1:18889@other/",
+            "http://127.0.0.1:65536/",
+        ] {
+            assert!(parse(url).is_err());
+        }
+        for args in [
+            vec!["--offline", "--connect", "http://127.0.0.1:18889/"],
+            vec![
+                "--backend",
+                "http://localhost/",
+                "--connect",
+                "http://127.0.0.1:18889/",
+            ],
+        ] {
+            assert!(Options::parse(args.into_iter().map(str::to_string)).is_err());
+        }
     }
     #[test]
     fn cli_keeps_default_discovery_separate_from_address_prefill() {
