@@ -228,4 +228,4 @@ GUI に WAV を渡しても自動変換は始まりません。CLI の `live` �
 - [engine.cpp](src/engine.cpp) が入力と出力ごとの有界 FIFO を管理し、各出力クロックを独立に補正します。初期の待ち時間は変換音がブロック長に応じて 20～60 ms、原音が 20 ms です。変換音は欠載時に 10 ms ずつ上限 100 ms まで増やします。実際の遅延には推論と機器のバッファなども加わります。
 - [devices.cpp](src/devices.cpp) が miniaudio の WASAPI 共有モードを管理します。音声コールバックは通信や画面操作を行いません。UI は管理スレッドに処理を依頼し、状態を読み取ります。
 - UI は [EUI-NEO](https://github.com/sudoevolve/EUI-NEO/tree/6daac649d875806b28d636699d221f7f5717a08b) の GLFW / OpenGL 構成です。付属の音声プレイヤー、デモ用フォント・メディアは組み込みません。[miniaudio](https://github.com/mackron/miniaudio/tree/0.11.25) は 0.11.25、[nlohmann/json](https://github.com/nlohmann/json/tree/v3.12.0) は 3.12.0 です。SVG アイコンはビルド用コピーで 128 px に展開し、容量 1 の静止カバーはフレーム消費後のアニメーション更新を止めます。依存元のソースは変更しません。配布前に同梱ライブラリを含むライセンス表示の確認が必要です。
-- ローカルで 2 時間を超える連続使用中に主出力とモニターが正常に動作したとの報告があります。別の PC への LAN 接続、Server Device の実機入出力、機器の抜き差し、スリープ復帰、遅延の測定と Tauri との同条件比較は引き続き検証対象です。GUI、CLI、テストは従来の Tauri / CUDA 配布物に含めません。
+- C++ 版は独立したポータブル ZIP で配布します。Tauri 版やサーバー ZIP には含まれません。
