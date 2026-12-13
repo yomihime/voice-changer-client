@@ -101,7 +101,7 @@ if(VC_GUI)
     set_property(SOURCE src/hotkeys.cpp tests/hotkeys_test.cpp APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/hotkeys.hpp")
     set_property(SOURCE src/gui.cpp tests/render_test.cpp APPEND PROPERTY OBJECT_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/overlay_ui.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/live_ui.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/hotkeys.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/recorder.hpp")
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/server_ui.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/overlay_ui.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/live_ui.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/hotkeys.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/recorder.hpp")
     set_property(SOURCE src/gui.cpp tests/render_test.cpp APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/locale.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/library_ui.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/audio_ui.inc")
     add_library(vc_cover STATIC src/cover.cpp)
@@ -127,6 +127,16 @@ if(VC_GUI)
     string(SUBSTRING "${audio_source}" ${audio_start} -1 AUDIO_LICENSE)
     string(REGEX REPLACE "[*]/[ \r\n]*$" "" AUDIO_LICENSE "${AUDIO_LICENSE}")
     configure_file(cmake/notices.hpp.in notices.hpp @ONLY)
+    string(FIND "${PROJECT_LICENSE}" "Permission is hereby granted" mit_start)
+    string(FIND "${PROJECT_LICENSE}" "SOFTWARE." mit_end)
+    if(mit_start LESS 0 OR mit_end LESS mit_start)
+        message(FATAL_ERROR "Review MIT license text before packaging")
+    endif()
+    math(EXPR mit_length "${mit_end} + 9 - ${mit_start}")
+    string(SUBSTRING "${PROJECT_LICENSE}" ${mit_start} ${mit_length} mit_terms)
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/THIRD-PARTY-NOTICES.txt"
+        "EUI-NEO\n${EUI_LICENSE}\n\nGLFW\n${GLFW_LICENSE}\n\nminiaudio\n${AUDIO_LICENSE}\n\n"
+        "nlohmann/json\nMIT License\nCopyright (c) 2013 - 2025 Niels Lohmann <https://nlohmann.me>\n\n${mit_terms}\n")
     set_property(SOURCE src/gui.cpp tests/render_test.cpp APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_BINARY_DIR}/notices.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/about_ui.inc")
     add_executable(VoiceChangerNative WIN32 "${brand_rc}" src/gui.cpp "${eui_main}")

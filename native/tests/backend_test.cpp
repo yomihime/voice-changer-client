@@ -292,6 +292,56 @@ void libraryFailure(vc::BackendClient& client, const std::string& scenario, cons
     }
 }
 
+void serverDevice(vc::BackendClient& client, const std::string& scenario, const std::string& reason) {
+    const auto info = client.probe();
+    auto desired = info.serverDevice;
+    if (scenario == "device_restarted") {
+        rejects([&] { client.stopServerDevice(info); }, reason);
+        return;
+    }
+    if (scenario == "device_unplugged") {
+        expect(desired.inputs.empty() && desired.active && desired.requested, "Expected disconnected input");
+        expect(!client.stopServerDevice(info).busy, "Unplug prevented explicit stop");
+        return;
+    }
+    desired.input = 3;
+    desired.output = 8;
+    if (scenario == "device_cycle") {
+        expect(desired.available && !desired.enabled && !info.busy && desired.inputs.size() == 1
+            && desired.inputs[0].name == "マイク [WASAPI]" && desired.outputs.size() == 2,
+            "Invalid Server Device list");
+        desired.monitor = 12;
+        desired.inputGain = 1.25;
+        desired.outputGain = 0.75;
+        desired.monitorGain = 0.125;
+        desired.rate = 44100;
+        desired.chunk = 90;
+    }
+    if (scenario == "device_default_input") desired.input = -1;
+    if (scenario == "device_default_output") desired.output = -1;
+    if (scenario == "device_monitor") desired.monitor = 3;
+    if (scenario == "device_gain") desired.outputGain = std::numeric_limits<double>::quiet_NaN();
+    if (scenario == "device_chunk") desired.chunk = 31;
+    if (scenario == "device_rate") desired.rate = 12345;
+    if (scenario == "device_official") desired.rate = 192000;
+    if (!reason.empty()) {
+        rejects([&] { client.startServerDevice(info, desired); }, reason);
+        return;
+    }
+    const auto started = client.startServerDevice(info, desired);
+    const auto& d = started.serverDevice;
+    expect(started.busy && d.enabled && d.active && d.ownsAudio && d.requested && d.state == "active"
+        && d.inputRate == desired.rate && d.outputRate == desired.rate && d.monitor == desired.monitor
+        && d.chunk == desired.chunk && d.inputGain == desired.inputGain && d.outputGain == desired.outputGain
+        && d.monitorGain == desired.monitorGain, "Server Device did not start with desired settings");
+    if (scenario == "device_detach") return; // Releasing the lease must not stop the device.
+    const auto stopped = client.stopServerDevice(started);
+    const auto& end = stopped.serverDevice;
+    expect(!stopped.busy && !end.enabled && !end.requested && !end.active && !end.ownsAudio
+        && end.inputRate == 48000 && end.outputRate == 48000 && end.rate == desired.rate,
+        "Client audio was not restored");
+}
+
 void run(unsigned short port, const std::string& scenario, const std::string& reason) {
     using namespace std::chrono;
     auto stopAt = steady_clock::time_point::max();
@@ -299,7 +349,9 @@ void run(unsigned short port, const std::string& scenario, const std::string& re
     float input[] = {-1.5f, -0.5f, -0.5f / 32768, 0.f, 0.5f, 1.5f};
     const auto convert = [&] { return client.convert(input, 6); };
     rejects(convert, "No active");
-    if (scenario.find("edit_") == 0) {
+    if (scenario.find("device_") == 0) {
+        serverDevice(client, scenario, reason);
+    } else if (scenario.find("edit_") == 0) {
         edit(client, scenario, reason);
     } else if (scenario.find("model_") == 0) {
         libraryFailure(client, scenario, reason);
@@ -360,6 +412,18 @@ void run(unsigned short port, const std::string& scenario, const std::string& re
 
 int wmain(int argc, wchar_t** argv) {
     try {
+        const std::string token(64,'c');
+        unsigned short parsed=0;
+        auto remote=vc::LanTarget::parse("  192.168.1.5:18888 "+token+"\r\n",parsed);
+        expect(parsed==18888 && remote.address=="192.168.1.5" && remote.token==token,"LAN pairing");
+        for(const auto& line:std::vector<std::string>{
+            "127.0.0.1:18888 "+token,"172.32.0.2:443 "+token,"10.0.0.01:443 "+token,
+            "10.0.0.2:0 "+token,"192.168.1.1:65536 "+token,"10.0.0.3:1234 "+token+"\r\nX: 1",
+            "10.0.0.3:1234 "+token.substr(1),"", "10.0.0.3 "+token,"10.0.0.3:44x "+token}) {
+            bool rejected=false;
+            try { vc::LanTarget::parse(line,parsed); } catch(const std::exception&) { rejected=true; }
+            expect(rejected && parsed==18888,"invalid pairing accepted");
+        }
         // Explicit, opt-in integration mode on an isolated Host. Never select
         // this mode by default or use it against a user's working installation.
         const bool int8=argc==6 && std::wstring(argv[1])==L"--int8-load";

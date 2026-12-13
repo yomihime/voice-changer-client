@@ -227,15 +227,17 @@ void preferencesPanel(Layout& l,float w) {
              chooseCloseAction,bool(client.tray));
     l.icon("pref.action.arrow",w-56,293,18,downPath,palette.muted);
     l.box("pref.rule",26,341,w-52,1,palette.line);
+    l.button("pref.server",26,360,275,42,tr("服务器与音频设备"),[]{overlay.begin(Panel::Server);},idle,Style::Outline);
     l.button("pref.done",w-138,360,112,42,tr("完成"),[]{overlay.dismiss();},true,Style::Primary);
 }
 
 void modal(eui::Ui& ui,const eui::Screen& screen,float scale) {
     const bool close=overlay.panel==Panel::Close, keys=overlay.panel==Panel::Keys;
     const bool about=overlay.panel==Panel::About, preferences=overlay.panel==Panel::Preferences;
+    const bool server=overlay.panel==Panel::Server;
     const bool embedding=overlay.panel==Panel::Embedder;
-    const float w=embedding?570.f:about?674.f:close?508.f:keys?646.f:550.f,h=embedding?405.f:about?562.f:close?380.f:keys?548.f:430.f;
-    const auto title=tr(preferences?"客户端设置":embedding?"嵌入器覆盖":about?"关于与许可证":close?"关闭 Voice Changer":keys?"全局快捷键":"编辑模型资料");
+    const float w=server?664.f:embedding?570.f:about?674.f:close?508.f:keys?646.f:550.f,h=server?576.f:embedding?405.f:about?562.f:close?380.f:keys?548.f:430.f;
+    const auto title=tr(server?"服务器与音频设备":preferences?"客户端设置":embedding?"嵌入器覆盖":about?"关于与许可证":close?"关闭 Voice Changer":keys?"全局快捷键":"编辑模型资料");
     ui.stack("modal").stackingContext().focusScope().zIndex(50).size(screen.width,screen.height)
         .accessible(eui::AccessibleRole::Dialog,title).onDismiss([]{overlay.dismiss();}).content([&]{
         const Color shade{.03f,.06f,.12f,palette.dark?.65f:.39f};
@@ -246,7 +248,8 @@ void modal(eui::Ui& ui,const eui::Screen& screen,float scale) {
             .shadow(28*scale,9*scale,{.06f,.07f,.18f,.18f}).radius(20*scale).build();
         l.text("modal.title",26,16,w-94,44,title,21,palette.ink,680);
         iconButton(l,"modal.dismiss",w-58,22,closePath,tr(preferences?"完成":about?"关闭信息窗口":"取消"),[]{overlay.dismiss();});
-        if(preferences) preferencesPanel(l,w);
+        if(server) serverPanel(l,w);
+        else if(preferences) preferencesPanel(l,w);
         else if(embedding) embedderPanel(l,w);
         else if(about) aboutPanel(l,w);
         else if(close) closePanel(l,w);

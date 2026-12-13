@@ -18,6 +18,7 @@ struct LiveCommand {
 
 struct Options {
     unsigned short port = 18888;
+    LanTarget target;
     std::filesystem::path source, destination;
     std::string input, output, monitor;
     float inGain = 1, outGain = 1, monitorGain = 0.25f;

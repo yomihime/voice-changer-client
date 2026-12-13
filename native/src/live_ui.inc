@@ -23,7 +23,7 @@ void dispatch(vc::HotAction action) {
     const auto v=c.read();
     if (action==A::ToggleLive) {
         if (v.streaming) c.cancel.store(true);
-        else if (c.live && !c.studio && !c.editing && !v.running && routeHint(v,c.options).empty())
+        else if (c.live && !c.studio && !overlay.active() && !v.running && routeHint(v,c.options).empty())
             c.run(Job::Live);
         return;
     }

@@ -10,6 +10,7 @@
 #include "locale.hpp"
 #include "notices.hpp"
 #include <sstream>
+#include <cstring>
 #include <chrono>
 #include <cstdio>
 #include <array>
@@ -35,7 +36,7 @@ namespace app {
 namespace {
 using Color = eui::Color;
 namespace fs = std::filesystem;
-enum class Job { Scan, File, Live, Preview, Apply, Library, Embedder };
+enum class Job { Scan, File, Live, Preview, Apply, Library, Embedder, ServerStart, ServerStop };
 enum class LibraryAction { Import, Edit, Move, Delete, Download, Export, Convert };
 struct LibraryForm {
     LibraryAction action=LibraryAction::Edit;
@@ -158,7 +159,7 @@ vc::ServerInfo executeLibrary(vc::BackendClient& api,const View& v,int& selected
 struct Controller {
     vc::Options options;
     std::string port = "18888";
-    bool live=false, editing=false, studio=false, processing=false, managing=false;
+    bool live=false, studio=false, processing=false, managing=false;
     std::unique_ptr<vc::Preferences> prefs;
     vc::DesktopSettings desktop;
     std::unique_ptr<vc::Hotkeys> hotkeys;
@@ -209,7 +210,7 @@ struct Controller {
         v.draft=h.tuning;
         v.preset=v.draft;
         resetForm(v);
-        if (!first && prefs && p.commandError.empty()) prefs->remember(sessionPort,h);
+        if (!first && prefs && !options.target.remote() && p.commandError.empty()) prefs->remember(sessionPort,h);
     }
     bool settingsUnavailable=false;
     // Read-only probes never enter the file/audio operation state machine.
@@ -222,6 +223,7 @@ struct Controller {
         std::vector<vc::Endpoint> devices;
         std::shared_ptr<core::render::ImageStream> cover;
         std::string error;
+        vc::LanTarget target;
     };
     std::thread reader;
     std::condition_variable wake;
@@ -249,8 +251,8 @@ struct Controller {
                         result.devices=vc::Devices().list();
                         job.scan=false;
                     }
-                    result.info=vc::BackendClient(job.port,stale).probe();
-                    if(!stale() && job.artwork && result.info.catalog) {
+                    result.info=vc::BackendClient(job.port,stale,job.target).probe();
+                    if(!job.target.remote() && !stale() && job.artwork && result.info.catalog) {
                         const auto& items=result.info.catalog->models;
                         auto it=std::find_if(items.begin(),items.end(),[&](auto& m){return m.slot==result.info.slot;});
                         if(it==items.end()) it=items.begin();
@@ -298,7 +300,6 @@ struct Controller {
             update([](View& v){v.error=tr("请输入 1 到 65535 之间的端口");});
             return;
         }
-        editing=false;
         options.port=static_cast<unsigned short>(number);
         {
             std::lock_guard lock(mutex);
@@ -306,6 +307,7 @@ struct Controller {
             ++epoch;
             completed.reset();
             requested=Probe{options.port,live&&!studio&&view.endpoints.empty(),studio};
+            requested->target=options.target;
             if(studio && view.image && view.model()) {
                 requested->cachedInstance=view.connection.instance;
                 requested->cachedRevision=view.model()->revision;
@@ -316,6 +318,20 @@ struct Controller {
         }
         wake.notify_one();
         requestUpdate();
+    }
+    void connectTo(vc::LanTarget target,unsigned short nextPort) {
+        if(read().running) return;
+        invalidateProbe();
+        resetTask();
+        managing=false;
+        options.target=std::move(target);
+        options.restore={};
+        port=std::to_string(nextPort);
+        update([](View& v){
+            v.connection={}; v.preset.reset(); v.draft={};
+            v.selected=-1; v.requestedEngine.clear();
+        });
+        probe();
     }
     void publishProbe() {
         std::lock_guard lock(mutex);
@@ -345,7 +361,7 @@ struct Controller {
         if(!keep) {
             v.selected=info.slot;
             v.requestedEngine.clear();
-            v.draft=prefs?prefs->recall(result.port,info):info.tuning;
+            v.draft=prefs&&!options.target.remote()?prefs->recall(result.port,info):info.tuning;
             v.preset=v.draft;
             if(studio && !v.model() && info.catalog && !info.catalog->models.empty())
                 v.selected=info.catalog->models.front().slot;
@@ -356,11 +372,11 @@ struct Controller {
     void captureSettings() {
         if (!prefs) return;
         desktop.page=studio?(processing?3:2):int(live);
-        if (!editing && !port.empty()) {
+        if (!port.empty()) {
             const int number=std::stoi(port);
             if (number>=1 && number<=65535) options.port=static_cast<unsigned short>(number);
         }
-        desktop.port=options.port;
+        if(!options.target.remote()) desktop.port=options.port;
         prefs->capture(desktop,options);
     }
     std::atomic<bool> cancel{false};
@@ -385,7 +401,6 @@ struct Controller {
     ~Controller() { closeReader(); stop(); if(exportThread.joinable()) exportThread.join(); }
 
     void resetTask() {
-        editing=false;
         update([](View& v){v.progress={};v.error.clear();v.result.clear();v.history={};v.image.reset();v.form={};});
     }
     void setMode(bool realtime) {
@@ -415,7 +430,6 @@ struct Controller {
         processing=audio;
         studio=true;
         if (preserve) {
-            editing=false;
             update([](View& v){resetForm(v);v.result.clear();});
             return;
         }
@@ -427,7 +441,7 @@ struct Controller {
         if (control && v.adjustable() && !control->pending())
             control->requestReset();
     }
-    void run(Job mode, std::string embedder={}) {
+    void run(Job mode, std::string embedder={}, vc::ServerDeviceInfo desired={}) {
         const auto initial=read();
         if (initial.running) {
             if (mode==Job::Apply && studio && !managing && initial.canApply()) {
@@ -440,7 +454,6 @@ struct Controller {
             }
             return;
         }
-        editing=false;
         const int number=port.empty()?0:std::stoi(port);
         if (mode!=Job::Scan && (number<1 || number>65535)) {
             update([](View& v){v.error=tr("请输入 1 到 65535 之间的端口");});
@@ -452,7 +465,12 @@ struct Controller {
             initial.connection.backend!="legacy" || initial.connection.busy || initial.connection.passthrough)) return;
         if (mode==Job::Library && (!managing || !initial.connection.modelManagement)) return;
         if (mode!=Job::Scan) options.port=static_cast<unsigned short>(number);
-        if (prefs) options.restore=[this,number](vc::BackendClient& backend,const vc::ServerInfo& info) {
+        if ((mode==Job::File || mode==Job::Live) && initial.connection.busy) {
+            update([](View& v){v.error=tr("请先停止服务端音频并关闭直通模式");});
+            return;
+        }
+        options.restore={};
+        if (prefs && !options.target.remote()) options.restore=[this,number](vc::BackendClient& backend,const vc::ServerInfo& info) {
             return prefs->restore(static_cast<unsigned short>(number),backend,info);
         };
         stop();
@@ -471,7 +489,7 @@ struct Controller {
             v.progress.phase=mode==Job::Library?"library":mode==Job::Scan?"scanning":(mode==Job::Apply || mode==Job::Embedder)?"applying":
                              mode==Job::Preview?"preview":"connecting";
         });
-        thread=std::thread([this,mode,config=options,inStudio=studio,embedder=std::move(embedder)] {
+        thread=std::thread([this,mode,config=options,inStudio=studio,embedder=std::move(embedder),desired=std::move(desired)] {
             auto report=[this,mode,sessionPort=config.port](const vc::Progress& p){
                 using namespace std::chrono;
                 const auto tick=duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count()/200;
@@ -502,11 +520,17 @@ struct Controller {
                 else if (mode==Job::Live) vc::stream(config,stopped,report,control.get());
                 else {
                     if (mode!=Job::Preview) {
-                        vc::BackendClient backend(config.port,stopped);
+                        vc::BackendClient backend(config.port,stopped,config.target);
                         vc::ServerInfo info;
                         int selected=-1;
                         std::string result,recovered;
-                        if (mode==Job::Library) {
+                        if (mode==Job::ServerStart || mode==Job::ServerStop) {
+                            const auto before=read().connection;
+                            vc::withWriter(config.port,[&]{
+                                info=mode==Job::ServerStart?backend.startServerDevice(before,desired)
+                                                         :backend.stopServerDevice(before);
+                            });
+                        } else if (mode==Job::Library) {
                             auto before=read();
                             const auto op=before.form.action;
                             vc::withWriter(config.port,[&]{
@@ -532,9 +556,9 @@ struct Controller {
                                     recovered=std::move(switched.commandError);
                                 } else if (before.switching() || before.reload()) {
                                     info=backend.selectModel(before.connection,before.selected,before.requestedEngine);
-                                    if (prefs) info=prefs->restore(config.port,backend,info);
+                                    if (prefs && !config.target.remote()) info=prefs->restore(config.port,backend,info);
                                 } else info=backend.applySettings(before.connection,before.draft);
-                                if (prefs && recovered.empty()) prefs->remember(config.port,info);
+                                if (prefs && !config.target.remote() && recovered.empty()) prefs->remember(config.port,info);
                             });
                         } else if (mode==Job::Embedder) {
                             auto before=read();
@@ -543,7 +567,7 @@ struct Controller {
                         update([&](View& v){
                             v.connection=v.progress.host=info;
                             if(mode==Job::Embedder) return;
-                            v.draft=prefs && recovered.empty()?prefs->recall(config.port,info):info.tuning;
+                            v.draft=prefs && !config.target.remote() && recovered.empty()?prefs->recall(config.port,info):info.tuning;
                             v.progress.commandError=recovered;
                             v.preset=v.draft;
                             v.result=result;
@@ -555,7 +579,7 @@ struct Controller {
                             resetForm(v);
                         });
                     }
-                    if (inStudio && mode!=Job::Embedder && !stopped()) {
+                    if (!config.target.remote() && inStudio && mode!=Job::Embedder && !stopped()) {
                         auto current=read();
                         if (auto model=current.model()) {
                             auto image=vc::cover(config.port,*model);
@@ -574,6 +598,9 @@ struct Controller {
                         v.error=cancel.load()?"operation_cancelled":uncertain?"transfer_interrupted":message;
                         if (v.form.action==LibraryAction::Download || v.form.action==LibraryAction::Export)
                             v.form.action=LibraryAction::Edit;
+                    } else if (mode==Job::ServerStart || mode==Job::ServerStop) {
+                        v.connection={};
+                        v.error=tr("设备状态未确认，请刷新后检查是否需要停止。");
                     } else if (mode==Job::Embedder && message.find("embedder_")!=std::string::npos) {
                         v.error=message;
                     } else if (mode==Job::Apply || mode==Job::Embedder) {
@@ -604,7 +631,7 @@ struct Controller {
 };
 Controller client;
 
-enum class Panel { None, Preferences, Close, Details, Keys, About, Embedder };
+enum class Panel { None, Server, Preferences, Close, Details, Keys, About, Embedder };
 struct Anchor { float x=0,y=0,w=0,h=0; };
 struct ChoiceList {
     std::vector<std::string> items;
@@ -629,6 +656,9 @@ struct Overlay {
     vc::CloseAction close=vc::CloseAction::Tray;
     vc::Hotkeys::Bindings keys{};
     std::string name,description,error;
+    std::string localPort;
+    vc::ServerDeviceInfo devices;
+    bool confirmStart=false;
     bool active() const {return menu.open() || panel!=Panel::None;}
     void dismiss() {
         if(menu.open()) menu={};
@@ -643,8 +673,12 @@ struct Overlay {
     void begin(Panel next) {
         menu={};
         if(panel!=Panel::None) dismiss();
-        client.editing=false;
         panel=next;
+        if(next==Panel::Server) {
+            localPort=client.options.target.remote()?std::to_string(client.desktop.port):client.port;
+            devices=client.read().connection.serverDevice;
+            confirmStart=false;
+        }
         if(next==Panel::About) aboutLogo=vc::brand();
         notice=page=0;
         remember=false;
@@ -721,7 +755,6 @@ void onKey(const eui::KeyEvent& key) {
         if (key.key == K::Digit4) c.settings(true);
         if (key.key == K::O && !c.read().running && !c.live && !c.studio) chooseFile(false);
     } else if (key.key == K::Escape && key.action==eui::KeyAction::Press) {
-        c.editing = false;
         if (c.read().running) c.cancel.store(true);
     } else if (key.action==eui::KeyAction::Press && !c.read().running && key.key==K::F5) {
         c.probe();
@@ -732,20 +765,6 @@ void onKey(const eui::KeyEvent& key) {
     } else if (key.action==eui::KeyAction::Press && !c.read().running && key.key==K::F9 &&
                !c.live && !c.studio && c.read().progress.phase!="complete" && !c.options.source.empty() && !c.options.destination.empty()) {
         c.run(Job::File);
-    } else if (c.editing && !c.read().running) {
-        const auto oldPort = c.port;
-        if (key.key == K::Enter || key.key == K::NumpadEnter) {c.probe();}
-        else if (key.key == K::Backspace && !c.port.empty()) c.port.pop_back();
-        else if (c.port.size() < 5) {
-            if (key.key >= K::Digit0 && key.key <= K::Digit9)
-                c.port += char('0' + int(key.key) - int(K::Digit0));
-            if (key.key >= K::Numpad0 && key.key <= K::Numpad9)
-                c.port += char('0' + int(key.key) - int(K::Numpad0));
-        }
-        if (oldPort != c.port) {
-            c.invalidateProbe();
-            c.update([](View& v){v.progress={};v.connection={};v.image.reset();v.draft={};v.selected=-1;v.requestedEngine.clear();v.error.clear();});
-        }
     }
     requestUpdate();
 }
@@ -889,7 +908,6 @@ void startWindow() {
 }
 
 void chooseFile(bool save) {
-    client.editing = false;
     wchar_t path[32768]{};
     OPENFILENAMEW d{};
     d.lStructSize = sizeof d;
@@ -1020,6 +1038,9 @@ constexpr auto white=rgb(0xffffff);
 
 std::string userError(const std::string& error) {
     auto has=[&](const char* term){return error.find(term)!=std::string::npos;};
+    if (has("WinHTTP error 12175") || has("WinHTTP error 12045")) return tr("无法验证服务器证书，请核对地址和证书");
+    if (has("HTTP 401")) return tr("连接码已失效，请从服务器重新复制");
+    if (has("HTTP 403")) return tr("服务器未授权此操作");
     if (has("embedder_failed")) return tr("嵌入器验证失败，已保留原设置");
     if (has("embedder_incompatible")) return tr("嵌入器维度不兼容或缺少权重");
     if (has("embedder_inactive")) return tr("请先停止服务端音频并关闭直通模式");
@@ -1053,7 +1074,7 @@ std::string userError(const std::string& error) {
     if (has("session_busy")) return tr("通道占用中，请停止其他转换，稍后重试");
     if (has("block size") || has("4096")) return tr("请在模型设置中选择受支持的音频分块");
     if (has("WinHTTP") || has("timed out") || has("telemetry") || has("Worker"))
-        return tr("请启动本机服务，核对端口后重新检查连接");
+        return tr("请核对服务器地址和端口后重试");
     if (has("output file") || has("overwriting") || has(".part") || has("Output must"))
         return tr("无法新建输出文件，请换一个文件名或保存位置");
     if (has("write WAV") || has("seek WAV") || has("flush WAV")) return tr("无法写入文件，请检查剩余空间和目录权限");
@@ -1108,6 +1129,7 @@ std::string stateText(const View& v) {
     if (phase=="saved") return tr("配置已保存");
     if (phase=="scanned") return tr("设备已刷新");
     if (v.connection.instance.empty()) return tr("等待连接");
+    if (v.connection.serverDevice.active) return tr("服务器音频运行中");
     if (v.connection.busy) return tr("通道占用中");
     if (v.connection.passthrough) return tr("直通已开启");
     return v.connection.ready?tr("模型已就绪"):tr("等待加载模型");
@@ -1158,7 +1180,6 @@ struct Layout {
         const Anchor anchor{left+x*s,top+y*s,w*s,h*s};
         if(enabled) b.cursor(eui::CursorShape::Hand).onClick([fn,anchor]{
             overlay.anchor=anchor;
-            client.editing=false;
             fn();
             requestUpdate();
         });
@@ -1426,6 +1447,7 @@ void selectSetting(int row) {
 #include "library_ui.inc"
 #include "audio_ui.inc"
 #include "live_ui.inc"
+#include "server_ui.inc"
 #include "overlay_ui.inc"
 
 void studio(Layout& l,float w,const View& v) {
@@ -1734,8 +1756,10 @@ void footer(Layout& l,float w,const View& v) {
         next=tr("已恢复原模型和参数 · ")+userError(v.progress.commandError);
     else if(saved==S::ReadOnly) next=tr("另一个窗口正在管理配置，此窗口的修改仅本次有效");
     else if(issue) next=saved==S::Invalid?tr("配置异常，已保留原文件，请检查 config 目录"):tr("无法保存配置，请检查程序目录的写入权限");
+    else if(idle && v.connection.serverDevice.active) next=tr("在服务器与音频设备中停止服务端音频");
     else if(c.managing) {
-        if(!h.modelManagement) next=tr("请用新版 StartServer.bat 重启服务");
+        if(c.options.target.remote()) next=tr("请在服务器本机管理模型");
+        else if(!h.modelManagement) next=tr("请用新版 StartServer.bat 重启服务");
         else if(v.form.action==LibraryAction::Convert) next=idle?tr("确认后将创建新的 ONNX 模型"):tr("正在转换，请等待服务端完成");
         else if(!idle) next=tr("传输中，请等待操作完成");
         else if(v.result=="removed") next=tr("模型已移入服务端回收目录");
@@ -1766,7 +1790,7 @@ void footer(Layout& l,float w,const View& v) {
         else if(v.streaming) next=tr("按 F6 应用修改，Esc 停止变声");
         else if(c.processing && h.tuningAvailable) next=tr("左侧自动保存，右侧更改需点击应用设置");
         else if(v.canApply()) next=tr("应用后会核对服务端设置并记住该模型的参数");
-        else if(!v.model()) next=tr("按 F5 读取本机已安装的模型");
+        else if(!v.model()) next=tr("按 F5 读取服务器上的模型");
         else if(!v.connection.tuningAvailable) next=tr("服务端未提供可用参数，请检查模型和设备");
         else next=tr("修改后点击应用设置，未应用的修改不会保存");
     }
@@ -1780,13 +1804,13 @@ void footer(Layout& l,float w,const View& v) {
     else if(complete) next=c.options.destination.u8string();
     else if(empty) next=tr("选择 WAV 文件，或将文件拖入窗口");
     else if(!missing.empty()) next=missing;
-    else if(v.connection.busy) next=tr("请在服务端关闭设备音频");
+    else if(v.connection.busy) next=tr("在服务器与音频设备中停止服务端音频");
     else if(v.connection.passthrough) next=tr("请在服务端关闭直通模式");
-    else if(v.connection.instance.empty()) next=tr("开始前会自动检查本机服务，按 F5 可重新连接");
+    else if(v.connection.instance.empty()) next=tr("按 F5 核对当前设置和模型");
     else if(!v.connection.ready) next=tr("请在服务端加载模型");
     else if(saved==S::Recovered) next=tr("已从备份恢复配置");
     else if(saved==S::Pending) next=tr("正在自动保存设置…");
-    else next=c.live?tr("设置已自动保存，开始后将开启麦克风"):tr("开始时会自动检查本机服务");
+    else next=c.live?tr("设置已自动保存，开始后将开启麦克风"):tr("按 F5 核对当前设置和模型");
     l.text("action.hint",21,34,textWidth,30,next,15,v.error.empty()&&!issue&&v.progress.commandError.empty()?palette.muted:palette.red);
     const bool liveEdit=v.streaming && c.studio;
     if(liveEdit) l.button("stop.live",w-119,6,119,52,tr("停止    Esc"),[]{client.cancel.store(true);},!c.cancel.load(),Style::Danger);
@@ -1811,7 +1835,6 @@ const DslAppConfig& dslAppConfig() {
             client.closeReader();
             client.stop();
             if(client.exportThread.joinable()) client.exportThread.join();
-            client.editing=false;
             client.captureSettings();
             if (client.prefs) client.prefs->close();
         });
@@ -1824,7 +1847,15 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
     if(palette.dark!=dark) palette=dark?darkPalette:lightPalette;
     // EUI captures the clear color once at startup. Repaint the entire client area on a theme change.
     ui.rect("window.background").size(screen.width,screen.height).color(palette.canvas).build();
-    if (!overlay.active() && !client.editing) client.publishProbe();
+    if (!overlay.active() || overlay.panel==Panel::Server) {
+        const bool refreshing=client.probing;
+        client.publishProbe();
+        if(refreshing && !client.probing && overlay.panel==Panel::Server) {
+            overlay.devices=client.read().connection.serverDevice;
+            overlay.confirmStart=false;
+            overlay.menu={};
+        }
+    }
     const auto v=client.read();
     if (client.live&&!client.studio&&v.progress.dsp.calibrated)
         client.options.processing.gate=v.progress.dsp.threshold;
@@ -1873,12 +1904,11 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
         menuChoice({"简体中文","日本語","English"},client.desktop.language,
                    [](int choice){setLanguage(client.desktop.language=choice);});
     },idle,Style::Nav,"Language");
-    const bool editing=client.editing;
     l.box("signal",tools+80,20,9,9,linked?mint:rgb(0x93afbf),5);
-    l.button("port",tools+91,5,61,38,editing?client.port+"|":client.port,
-             [editing]{client.editing=!editing;},idle,editing?Style::Current:Style::Nav,tr("修改本机端口 ")+client.port);
+    l.button("port",tools+91,5,61,38,client.options.target.remote()?"LAN":client.port,
+             []{overlay.begin(Panel::Server);},idle,Style::Nav,tr("服务器与音频设备"));
     l.button("probe",tools+152,5,108,38,client.probing?tr("正在连接"):linked?tr("已连接  F5"):tr("检查连接  F5"),
-             []{client.probe();},idle,Style::Nav,tr("检查本机服务连接"));
+             []{client.probe();},idle,Style::Nav,tr("服务器与音频设备"));
     const HWND hwnd=glfwGetWin32Window(glfwGetCurrentContext());
     const bool zoomed=IsZoomed(hwnd);
     frame.layout(hwnd,screen.width,l.top+58*s,l.left+tabX*s,l.top+5*s,l.left+(tools+260)*s,

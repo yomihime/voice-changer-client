@@ -350,6 +350,68 @@ std::string extension(const fs::path& path) {
     return ext;
 }
 
+bool readServerDevices(const Json& list, std::vector<ServerAudioDevice>& devices) {
+    if (!list.is_array() || list.size() > 4096) return false;
+    for (const auto& item : list) {
+        const auto& index = field(item, "index");
+        auto name = metadata(field(item, "name"), false);
+        const auto api = label(field(item, "hostAPI"));
+        if (!integer(index, 0) || name.empty() || (item.contains("hostAPI") && api.empty())) return false;
+        // Windows can expose the same endpoint through several different APIs.
+        if (!api.empty()) name += " [" + api + "]";
+        devices.push_back({index.get<int>(), std::move(name)});
+    }
+    std::sort(devices.begin(), devices.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+    return std::adjacent_find(devices.begin(), devices.end(),
+        [](const auto& a, const auto& b) { return a.id == b.id; }) == devices.end();
+}
+
+ServerDeviceInfo describeServerDevice(const Json& host, const Json& info) {
+    ServerDeviceInfo d;
+    const auto& runtime = field(info, "serverDeviceRuntimeInfo");
+    d.hostBusy = deviceBusy(field(host, "server_device"));
+    d.enabled = field(info, "enableServerAudio") == 1;
+    d.requested = field(info, "serverAudioStated") == 1;
+    d.active = field(runtime, "active") == true;
+    d.ownsAudio = field(runtime, "ownsAudio") == true;
+    d.state = label(field(runtime, "state"));
+    if (integer(field(runtime, "epoch"), 0)) d.epoch = runtime.at("epoch").get<int>();
+    if (d.state == "error") {
+        d.error = metadata(field(runtime, "lastLoopError"), true);
+        if (d.error.empty()) d.error = metadata(field(runtime, "lastCallbackError"), true);
+        if (d.error.empty()) d.error = "Server Device error";
+    }
+    const auto readInt = [&](const char* key, int& out, int min) {
+        const auto& value = field(info, key);
+        if (!integer(value, min)) return false;
+        out = value.get<int>();
+        return true;
+    };
+    const auto readGain = [&](const char* key, double& out) {
+        const auto& value = field(info, key);
+        if (!value.is_number()) return false;
+        out = value.get<double>();
+        return std::isfinite(out);
+    };
+    readInt("inputSampleRate", d.inputRate, 1);
+    readInt("outputSampleRate", d.outputRate, 1);
+    d.available = readInt("serverReadChunkSize", d.chunk, 1)
+        && readInt("serverAudioSampleRate", d.rate, 1)
+        && readInt("serverInputDeviceId", d.input, -1)
+        && readInt("serverOutputDeviceId", d.output, -1)
+        && readInt("serverMonitorDeviceId", d.monitor, -1)
+        && readGain("serverInputAudioGain", d.inputGain)
+        && readGain("serverOutputAudioGain", d.outputGain)
+        && readGain("serverMonitorAudioGain", d.monitorGain)
+        && readServerDevices(field(info, "serverAudioInputDevices"), d.inputs)
+        && readServerDevices(field(info, "serverAudioOutputDevices"), d.outputs)
+        && integer(field(info, "enableServerAudio"), 0, 1) && integer(field(info, "serverAudioStated"), 0, 1)
+        && field(runtime, "active").is_boolean() && field(runtime, "ownsAudio").is_boolean() && !d.state.empty()
+        && field(field(host, "audio_session"), "version") == 1
+        && (!host.contains("lan") || field(host.at("lan"), "server_device_control") == true);
+    return d;
+}
+
 ServerInfo describe(const Json& host, const Json& info) {
     ServerInfo result;
     result.instance = label(field(host, "instance_id"));
@@ -362,8 +424,9 @@ ServerInfo describe(const Json& host, const Json& info) {
     const auto& chunk = field(info, "serverReadChunkSize");
     require(chunk.is_number_integer() && chunk >= 1 && chunk <= 1875, "Invalid VCC block size");
     result.blockFrames = chunk.get<std::size_t>() * 128;
+    result.serverDevice = describeServerDevice(host, info);
     result.busy = field(info, "enableServerAudio") != 0 || field(info, "serverAudioStated") != 0
-        || deviceBusy(field(info, "serverDeviceRuntimeInfo")) || deviceBusy(field(host, "server_device"));
+        || deviceBusy(field(info, "serverDeviceRuntimeInfo")) || result.serverDevice.hostBusy;
     require(field(info, "passThrough").is_boolean(), "Unknown passThrough state");
     result.passthrough = field(info, "passThrough") == true;
 
@@ -384,8 +447,9 @@ ServerInfo describe(const Json& host, const Json& info) {
     result.modelName = selected->name;
     if (selected->descriptor.playbackOnly) result.tuningAvailable = false;
     if (field(pipeline, "ready") != true) return result;
-    // /test has no channel field. Its wire format is always mono little-endian Int16.
-    require(field(info, "inputSampleRate") == 48000 && field(info, "outputSampleRate") == 48000,
+    // Server Device owns its sample rate. Client PCM stays locked to 48 kHz.
+    const auto& d = result.serverDevice;
+    require(d.enabled || d.requested || d.active || d.ownsAudio || (d.inputRate == 48000 && d.outputRate == 48000),
         "VCC input and output must both use 48000 Hz");
     // A failed Legacy detector replacement can leave the requested setting
     // and the actual pitch extractor out of sync.
@@ -697,6 +761,39 @@ bool Catalog::canImport(const std::string& format) const {
     return (format == "pth" || format == "onnx") && contains(rvcFormats, format);
 }
 
+LanTarget LanTarget::parse(std::string line, unsigned short& port) {
+    const auto first=line.find_first_not_of(" \r\n\t");
+    require(first!=std::string::npos, "Invalid LAN connection");
+    line.erase(0,first);
+    line.erase(line.find_last_not_of(" \r\n\t")+1);
+    const auto colon=line.find(':'), space=line.find(' ');
+    require(colon<=15 && space>colon+1 && space<=colon+6, "Invalid LAN connection");
+    LanTarget out{line.substr(0,colon),line.substr(space+1)};
+    require(out.token.size()==64 && out.token.find_first_not_of("0123456789abcdef")==std::string::npos,
+            "Invalid LAN connection");
+    const auto number=[](const std::string& s,int limit){
+        require(!s.empty() && s.size()<=5 && (s.size()==1 || s[0]!='0') &&
+                s.find_first_not_of("0123456789")==std::string::npos, "Invalid LAN connection");
+        const int value=std::stoi(s);
+        require(value<=limit,"Invalid LAN connection");
+        return value;
+    };
+    int parts[4]{};
+    std::size_t pos=0;
+    for(int i=0;i<4;++i) {
+        const auto end=out.address.find('.',pos);
+        require((end==std::string::npos)==(i==3),"Invalid LAN connection");
+        parts[i]=number(out.address.substr(pos,end-pos),255);
+        pos=end+1;
+    }
+    require(parts[0]==10 || (parts[0]==172 && parts[1]>=16 && parts[1]<=31) ||
+            (parts[0]==192 && parts[1]==168), "Invalid LAN connection");
+    const int parsed=number(line.substr(colon+1,space-colon-1),65535);
+    require(parsed>0,"Invalid LAN connection");
+    port=static_cast<unsigned short>(parsed);
+    return out;
+}
+
 struct BackendClient::Connection {
     Handle session{WinHttpOpen(L"VCClient/1", WINHTTP_ACCESS_TYPE_NO_PROXY,
         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC), WinHttpCloseHandle};
@@ -708,10 +805,17 @@ struct BackendClient::Connection {
     ServerInfo observed;
     std::function<bool()> stop;
 
-    Connection(unsigned short port, std::function<bool()> cancelled) : stop(std::move(cancelled)) {
+    std::wstring authorization;
+    Connection(unsigned short port, std::function<bool()> cancelled, const LanTarget& target) : stop(std::move(cancelled)) {
         check(session != nullptr);
         require(port != 0, "Invalid Host port");
-        host.reset(WinHttpConnect(session.get(), L"127.0.0.1", port, 0));
+        std::wstring address=L"127.0.0.1";
+        if(target.remote()) {
+            LanTarget::parse(target.address+":"+std::to_string(port)+" "+target.token,port);
+            address.assign(target.address.begin(),target.address.end());
+            authorization=L"Authorization: Bearer "+std::wstring(target.token.begin(),target.token.end())+L"\r\n";
+        }
+        host.reset(WinHttpConnect(session.get(), address.c_str(), port, 0));
         check(host != nullptr);
     }
 
@@ -748,7 +852,7 @@ struct BackendClient::Connection {
     Json request(const wchar_t* path, std::size_t limit, int timeoutMs, std::string body = {},
                  const wchar_t* headers = L"Content-Type: application/json\r\n") {
         Handle http{WinHttpOpenRequest(host.get(), body.empty() ? L"GET" : L"POST", path,
-            nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0), WinHttpCloseHandle};
+            nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, authorization.empty()?0:WINHTTP_FLAG_SECURE), WinHttpCloseHandle};
         check(http != nullptr);
         DWORD disabled = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
         check(WinHttpSetOption(http.get(), WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled)) != FALSE);
@@ -778,6 +882,8 @@ struct BackendClient::Connection {
         };
         const auto size = static_cast<DWORD>(transfer->body.size());
         checkStop();
+        if (!authorization.empty())
+            check(WinHttpAddRequestHeaders(http.get(),authorization.c_str(),static_cast<DWORD>(-1),WINHTTP_ADDREQ_FLAG_ADD));
         if (!lease.empty() && size)
             check(WinHttpAddRequestHeaders(http.get(), lease.c_str(), static_cast<DWORD>(-1), WINHTTP_ADDREQ_FLAG_ADD));
         check(WinHttpSendRequest(http.get(), headers, static_cast<DWORD>(-1),
@@ -904,8 +1010,8 @@ struct BackendClient::Connection {
     }
 };
 
-BackendClient::BackendClient(unsigned short port, std::function<bool()> stop)
-    : connection_(std::make_unique<Connection>(port, std::move(stop))) {}
+BackendClient::BackendClient(unsigned short port, std::function<bool()> stop, const LanTarget& target)
+    : connection_(std::make_unique<Connection>(port, std::move(stop),target)) {}
 BackendClient::~BackendClient() = default;
 
 ServerInfo BackendClient::probe() {
@@ -933,8 +1039,155 @@ ServerInfo BackendClient::probeForWrite(bool reserve) {
     }
     if (reserve) connection_->reserve(host);
     auto info = describe(host, connection_->request(L"/info", 4 * 1024 * 1024, 4500));
+    if(!connection_->authorization.empty()) {
+        info.modelManagement=false;
+        if(field(field(host,"lan"),"server_device_control")!=true) info.serverDevice.available=false;
+    }
     connection_->observed = info;
     return info;
+}
+
+namespace {
+
+void checkServerSnapshot(const ServerInfo& planned, const ServerInfo& now) {
+    require(planned.instance == now.instance && planned.generation == now.generation, "Host or Worker changed");
+    const auto& a = planned.serverDevice;
+    const auto& b = now.serverDevice;
+    require(a.available && b.available, "Server Device control unavailable");
+    require(a.enabled == b.enabled && a.requested == b.requested && a.input == b.input && a.output == b.output
+            && a.monitor == b.monitor && a.rate == b.rate && a.chunk == b.chunk
+            && a.inputGain == b.inputGain && a.outputGain == b.outputGain && a.monitorGain == b.monitorGain,
+        "Server Device configuration changed; refresh first");
+    require(planned.modelInstance == now.modelInstance && planned.slot == now.slot
+            && planned.backend == now.backend && planned.device == now.device
+            && planned.tuningAvailable == now.tuningAvailable && sameTuning(planned.tuning, now.tuning),
+        "Model configuration changed; refresh first");
+    if (planned.slot >= 0 && findSlot(planned, planned.slot)) checkSlot(planned, now, planned.slot);
+}
+
+void checkServerSelection(const ServerDeviceInfo& before, const ServerDeviceInfo& now,
+                          const ServerDeviceInfo& desired) {
+    const auto endpoint = [](const auto& devices, int id) -> const std::string& {
+        for (const auto& device : devices)
+            if (id >= 0 && device.id == id) return device.name;
+        throw std::runtime_error("Select an explicit, available Server Device");
+    };
+    require(endpoint(before.inputs, desired.input) == endpoint(now.inputs, desired.input)
+            && endpoint(before.outputs, desired.output) == endpoint(now.outputs, desired.output)
+            && (desired.monitor == -1 || endpoint(before.outputs, desired.monitor) == endpoint(now.outputs, desired.monitor)),
+        "Server Device endpoint changed; refresh first");
+}
+
+void validateServerSettings(const ServerInfo& now, const ServerDeviceInfo& desired) {
+    const int rate = desired.rate;
+    require(rate == 48000 || (!isBeatriceBackend(now.backend)
+            && (rate == 16000 || rate == 32000 || rate == 44100 || rate == 96000
+                || (rate == 192000 && now.backend == "legacy"))), "Unsupported Server Device sample rate");
+    const auto gain = [](double value) { return value >= 0 && value <= 10; };
+    require(gain(desired.inputGain) && gain(desired.outputGain) && gain(desired.monitorGain),
+        "Invalid Server Device gain");
+    require(desired.chunk >= minimumChunk(now.backend) && desired.chunk <= 375, "Invalid Server Device block size");
+    validateContext(now.tuning, now.backend == "legacy");
+}
+
+} // namespace
+
+ServerInfo BackendClient::startServerDevice(const ServerInfo& expected, const ServerDeviceInfo& desired) {
+    require(connection_->epoch.empty(), "Stop client audio before starting Server Device");
+    auto planned = expected;
+    auto& settings = planned.serverDevice;
+    const auto verify = [&](const ServerInfo& now) {
+        checkServerSnapshot(planned, now);
+        require(expected.ready && now.ready && !now.passthrough, "Server Device requires a ready conversion model");
+        const auto& d = now.serverDevice;
+        checkServerSelection(expected.serverDevice, d, desired);
+        if (!settings.requested)
+            require(!d.hostBusy && !d.active && !d.ownsAudio && d.epoch == settings.epoch
+                    && (d.state == "stopped" || d.state == "error"), "Server Device busy");
+    };
+    const auto current = probeForWrite(true);
+    require(!settings.requested && !settings.active && !settings.ownsAudio, "Server Device busy");
+    verify(current);
+    validateServerSettings(current, desired);
+
+    // Only the last write may open streams. Recheck the endpoints and model
+    // after every edit. A failed POST is never retried or compensated blindly.
+    const auto apply = [&](const char* key, auto member) {
+        if (settings.*member == desired.*member) return;
+        settings.*member = desired.*member;
+        connection_->setting(key, settings.*member);
+        verify(probe());
+    };
+    apply("serverInputDeviceId", &ServerDeviceInfo::input);
+    apply("serverOutputDeviceId", &ServerDeviceInfo::output);
+    apply("serverMonitorDeviceId", &ServerDeviceInfo::monitor);
+    apply("serverAudioSampleRate", &ServerDeviceInfo::rate);
+    apply("serverInputAudioGain", &ServerDeviceInfo::inputGain);
+    apply("serverOutputAudioGain", &ServerDeviceInfo::outputGain);
+    apply("serverMonitorAudioGain", &ServerDeviceInfo::monitorGain);
+    planned.tuning.chunk = desired.chunk;
+    apply("serverReadChunkSize", &ServerDeviceInfo::chunk);
+    if (!settings.enabled) {
+        settings.enabled = true;
+        connection_->setting("enableServerAudio", 1);
+        verify(probe());
+    }
+    settings.requested = true;
+    connection_->setting("serverAudioStated", 1);
+    using namespace std::chrono;
+    const auto deadline = steady_clock::now() + seconds(5);
+    for (;;) {
+        auto now = probe();
+        const auto& d = now.serverDevice;
+        if (!d.error.empty()) throw std::runtime_error("Server Device start failed: " + d.error);
+        verify(now);
+        if (d.state == "active" && d.active && d.ownsAudio && d.inputRate == desired.rate
+                && d.outputRate == desired.rate) return now;
+        require(steady_clock::now() < deadline,
+            "Server Device start requested but not confirmed active; refresh or stop explicitly");
+        std::this_thread::sleep_for(milliseconds(200));
+    }
+}
+
+ServerInfo BackendClient::stopServerDevice(const ServerInfo& expected) {
+    require(connection_->epoch.empty(), "Stop client audio before controlling Server Device");
+    auto now = probeForWrite(true);
+    auto planned = expected;
+    auto& settings = planned.serverDevice;
+    checkServerSnapshot(planned, now);
+    require(settings.epoch == now.serverDevice.epoch, "Server Device session changed; refresh first");
+    // An unplugged endpoint or a failed model must not prevent explicit stop.
+    if (settings.requested) {
+        settings.requested = false;
+        connection_->setting("serverAudioStated", 0);
+        now = probe();
+        checkServerSnapshot(planned, now);
+    }
+    using namespace std::chrono;
+    const auto deadline = steady_clock::now() + seconds(5);
+    while (now.serverDevice.active || now.serverDevice.ownsAudio || now.serverDevice.hostBusy) {
+        require(steady_clock::now() < deadline, "Server Device stop not confirmed; refresh first");
+        std::this_thread::sleep_for(milliseconds(200));
+        now = probe();
+        checkServerSnapshot(planned, now);
+    }
+    // Some Workers reset these automatically on stop. Repair only the rates
+    // that still differ, while client PCM remains blocked by enableServerAudio.
+    const auto restore = [&](const char* key, int value) {
+        connection_->setting(key, value);
+        now = probe();
+        checkServerSnapshot(planned, now);
+        require(!now.serverDevice.active && !now.serverDevice.ownsAudio && !now.serverDevice.hostBusy,
+            "Server Device still busy");
+    };
+    if (settings.enabled) {
+        if (now.serverDevice.inputRate && now.serverDevice.inputRate != 48000) restore("inputSampleRate", 48000);
+        if (now.serverDevice.outputRate && now.serverDevice.outputRate != 48000) restore("outputSampleRate", 48000);
+        settings.enabled = false;
+        restore("enableServerAudio", 0);
+    }
+    require(!now.busy, "Server Device still busy");
+    return now;
 }
 
 ServerInfo BackendClient::modelPreflight(const ServerInfo& expected, int slot, bool vacant) {

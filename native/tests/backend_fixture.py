@@ -71,6 +71,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.leased = False
                 return self.reply({"released": True})
         self.server.requests.append(request)
+        if mode.startswith("device_"):
+            return self.device(request, mode)
         if request == MODEL and mode.startswith("model_"):
             assert self.headers.get_content_type() == "application/json"
             data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -163,6 +165,67 @@ class Handler(BaseHTTPRequestHandler):
         ))
 
     do_POST = do_GET
+
+    def device(self, request, mode):
+        server = self.server
+        state = server.settings
+        second = server.requests.count(STATUS) > 1
+        pipeline = dict(ready=True, backend="official" if mode == "device_official" else "legacy", device="cuda:0")
+        if request == UPDATE:
+            body = self.rfile.read(int(self.headers["Content-Length"])).decode("ascii")
+            (_, key), (_, value) = parse_qsl(body, strict_parsing=True)
+            server.writes.append((key, value))
+            if key == "serverAudioStated":
+                assert state["enableServerAudio"] == 1
+                if value == "1":
+                    assert state["serverInputDeviceId"] == 3 and state["serverOutputDeviceId"] == 8
+                server.polls = 0
+            state[key] = type(state[key])(value)
+        requested = state["serverAudioStated"] == 1
+        if request == INFO:
+            server.polls += 1
+        if requested:
+            if mode == "device_error":
+                runtime = dict(state="error", lastLoopError="mock failure", active=False, ownsAudio=False)
+            elif mode == "device_pending" or (mode == "device_cycle" and server.polls < 2):
+                runtime = dict(state="starting", active=False, ownsAudio=False)
+            else:
+                runtime = dict(state="active", active=True, ownsAudio=True)
+                state.update(inputSampleRate=state["serverAudioSampleRate"], outputSampleRate=state["serverAudioSampleRate"])
+        elif mode == "device_cycle" and ("serverAudioStated", "0") in server.writes and server.polls < 2:
+            runtime = dict(state="stopping", active=False, ownsAudio=True)
+        else:
+            runtime = dict(state="stopped", active=False, ownsAudio=False)
+        runtime["epoch"] = int(runtime["active"] or ("serverAudioStated", "0") in server.writes)
+        if mode == "device_restarted" and second:
+            runtime["epoch"] += 1
+        if request == STATUS:
+            status = dict(service_id="voice-changer-host", api_version=1, audio_session=dict(version=1),
+                          instance_id="fixture", worker=dict(state="ready", generation=1, telemetry_fresh=True),
+                          model=dict(slot=7, **pipeline), server_device=runtime)
+            if mode == "device_denied":
+                status["lan"] = dict(server_device_control=False)
+            return self.reply(status)
+        assert request in (INFO, UPDATE)
+        data = dict(status="OK", clientCapabilities=dict(audioEpoch=True), passThrough=False, recordIO=0,
+                    modelSlots=[dict(slotIndex=7, voiceChangerType="RVC", name="mock", modelFile="mock.pth")],
+                    pipelineInfo=pipeline, gpus=[dict(id=0, name="GPU")],
+                    hostRuntimeInfo=dict(metricsEpoch="changed" if mode == "device_model" and second else "one"),
+                    serverDeviceRuntimeInfo=runtime,
+                    serverAudioInputDevices=[dict(name="マイク", index=3, hostAPI="WASAPI")],
+                    serverAudioOutputDevices=[dict(name="Output", index=8), dict(name="Monitor", index=12)],
+                    **state)
+        if mode == "device_changed" and second:
+            data["serverAudioInputDevices"][0]["hostAPI"] = "MME"
+        if mode == "device_hotplug" and server.writes:
+            data["serverAudioOutputDevices"][0]["name"] = "Replacement"
+        if mode == "device_duplicate":
+            data["serverAudioOutputDevices"].append(dict(name="Other", index=8))
+        if mode == "device_mismatch" and server.writes and request == INFO:
+            data["serverInputDeviceId"] = -1
+        if mode == "device_unplugged":
+            data["serverAudioInputDevices"] = []
+        return self.reply(data)
 
     def models(self, mode, body):
         server = self.server
@@ -403,6 +466,22 @@ class Handler(BaseHTTPRequestHandler):
 def cases():
     preflight = PROBE * 2
     confirmed = [UPDATE] + PROBE
+    # Six changed endpoint/gain fields, rate and chunk, enable then start.
+    # One delayed activation and release, two rate repairs then client mode.
+    yield "device_cycle", "", preflight + confirmed * 10 + PROBE * 2 + confirmed + PROBE * 2 + confirmed * 3
+    yield "device_detach", "", preflight + confirmed * 2
+    yield "device_unplugged", "", preflight + confirmed * 2
+    yield "device_error", "mock failure", preflight + confirmed * 2
+    yield "device_pending", "not confirmed active", None
+    yield "device_mismatch", "configuration changed", preflight + confirmed
+    yield "device_hotplug", "endpoint changed", preflight + confirmed
+    for case, reason in {
+        "default_input": "explicit", "default_output": "explicit", "monitor": "explicit",
+        "gain": "gain", "chunk": "block size", "rate": "sample rate", "official": "sample rate",
+        "denied": "unavailable", "duplicate": "unavailable", "model": "Model configuration changed",
+        "changed": "endpoint changed", "busy": "busy", "restarted": "session changed",
+    }.items():
+        yield "device_" + case, reason, preflight
     yield "edit_all", "", preflight + confirmed * 6
     yield "edit_context", "", preflight + confirmed * 2
     yield "edit_official_context", "", preflight + confirmed * 2
@@ -532,6 +611,15 @@ def main(executable):
                 server.settings = dict(modelSlotIndex=-1 if mode == "edit_initial" else 7,
                                        gpu=0, tran=0, indexRatio=0.0, protect=0.5,
                                        f0Detector="rmvpe", serverReadChunkSize=75)
+                if mode.startswith("device_"):
+                    server.writes = []
+                    server.polls = 0
+                    active = int(mode in ("device_unplugged", "device_restarted", "device_busy"))
+                    server.settings.update(enableServerAudio=active, serverAudioStated=active,
+                                           inputSampleRate=48000, outputSampleRate=48000, serverAudioSampleRate=48000,
+                                           serverInputDeviceId=-1 if mode in ("device_cycle", "device_hotplug", "device_mismatch") else 3,
+                                           serverOutputDeviceId=-1 if mode == "device_cycle" else 8, serverMonitorDeviceId=-1,
+                                           serverInputAudioGain=1.0, serverOutputAudioGain=1.0, serverMonitorAudioGain=0.0)
                 if mode.startswith("model_nonf0_"):
                     server.settings.update(indexRatio=0.4, protect=0.2)
                 if mode in {"edit_context", "edit_official_context", "edit_extra", "edit_crossfade",
@@ -587,7 +675,11 @@ def main(executable):
                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 if server.leased:
                     raise AssertionError((mode, "session not released"))
-                if expected is None:
+                if mode == "device_pending":
+                    assert server.writes == [("enableServerAudio", "1"), ("serverAudioStated", "1")]
+                    assert server.requests == PROBE * 2 + [UPDATE] + PROBE + [UPDATE] + PROBE * server.polls
+                    assert server.polls > 1
+                elif expected is None:
                     if not (1 <= len(server.requests) <= 21 and set(server.requests) == {STATUS}):
                         raise AssertionError((mode, server.requests))
                 elif server.requests != expected:

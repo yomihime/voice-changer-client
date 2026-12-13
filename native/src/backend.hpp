@@ -71,6 +71,22 @@ struct Catalog {
     bool canImport(const std::string& format) const;
 };
 
+struct ServerAudioDevice {
+    int id = -1;
+    std::string name;
+};
+
+struct ServerDeviceInfo {
+    bool available = false, enabled = false, requested = false, active = false, ownsAudio = false;
+    std::string state, error;
+    std::vector<ServerAudioDevice> inputs, outputs;
+    int input = -1, output = -1, monitor = -1, rate = 48000, chunk = 0;
+    double inputGain = 1, outputGain = 1, monitorGain = 0;
+    int inputRate = 0, outputRate = 0; // Actual pipeline rates. Client PCM requires 48 kHz.
+    int epoch = -1; // Increments when the Worker activates a new group of streams.
+    bool hostBusy = false; // Host telemetry can lag the Worker's /info.
+};
+
 struct ServerInfo {
     std::string instance, device, backend;
     int slot = -1;
@@ -86,17 +102,28 @@ struct ServerInfo {
     std::string rvcBackend; // Retained when another family is active.
     std::string beatricePreference; // Empty on Workers predating atomic engine selection.
     std::string backendFor(const ModelSlot& model) const;
+    ServerDeviceInfo serverDevice;
 };
 
-// One synchronous loopback connection per worker. Only begin() resets the stream.
+// LAN credentials live only for the selected connection, never in client.json.
+struct LanTarget {
+    std::string address, token;
+    bool remote() const { return !address.empty(); }
+    static LanTarget parse(std::string line, unsigned short& port);
+};
+
+// One synchronous connection per worker. Only begin() resets the stream.
 class BackendClient {
 public:
-    explicit BackendClient(unsigned short port, std::function<bool()> stop = {});
+    explicit BackendClient(unsigned short port, std::function<bool()> stop = {}, const LanTarget& target = {});
     ~BackendClient();
     BackendClient(const BackendClient&) = delete;
     BackendClient& operator=(const BackendClient&) = delete;
 
     ServerInfo probe();
+    // Only explicit actions change Worker audio ownership. Re-probe on failure.
+    ServerInfo startServerDevice(const ServerInfo& expected, const ServerDeviceInfo& desired);
+    ServerInfo stopServerDevice(const ServerInfo& expected);
     // Settings are serial, non-transactional writes. Refresh on any error.
     ServerInfo selectModel(const ServerInfo& expected, int slot, const std::string& engine = {});
     ServerInfo applySettings(const ServerInfo& expected, const Tuning& desired);

@@ -758,7 +758,21 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
         app::frame.themeChanged=[] {systemDark=!systemDark; requestUpdate();};
         systemDark=false;
     }
-    if(frame==363) glfwSetWindowShouldClose(glfwGetCurrentContext(),1);
+    if(frame==363) {
+        overlay.dismiss();
+        auto& h=client.view.connection;
+        h.ready=true;
+        h.instance="device-fixture";
+        auto& d=h.serverDevice;
+        d.available=true; d.chunk=75;
+        d.inputs={{2,"Studio USB input"}};
+        d.outputs={{4,"Virtual cable"},{8,"Studio Monitor"}};
+        d.input=2; d.output=4; d.monitor=-1;
+        client.view.error.clear();
+        client.view.running=false;
+        client.probing=false;
+    }
+    if(frame==381) glfwSetWindowShouldClose(glfwGetCurrentContext(),1);
     composeClient(ui,screen);
     // Exercise the rendered controls directly, without sending OS input to the desktop.
     auto click=[&](const std::string& id) {
@@ -834,6 +848,22 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
     }
     if(frame==359) click("about");
     if(frame==362) snapshot("dark-about");
+    if(frame==364) click("port");
+    if(frame==367) {snapshot("server-device");click("server.device.2");}
+    if(frame==369) click("option.2");
+    if(frame==371) {
+        if(overlay.devices.monitor!=8) throw std::runtime_error("monitor not selected");
+        click("server.start");
+        if(!overlay.confirmStart || client.view.running) throw std::runtime_error("missing mic confirmation");
+        setLanguage(client.desktop.language=2);
+    }
+    if(frame==373) {snapshot("server-confirm-en"); click("server.device.0.less");}
+    if(frame==375) {
+        if(overlay.confirmStart || overlay.devices.inputGain!=.95) throw std::runtime_error("unsafe confirmation");
+        setLanguage(client.desktop.language=1);
+        client.desktop.theme=vc::ThemeMode::Light;
+    }
+    if(frame==379) {snapshot("server-device-ja");click("server.done");}
     if(frame==310 || frame==321) click("about");
     if(frame==314) click("info.choose");
     if(frame==324) click("info.ok");

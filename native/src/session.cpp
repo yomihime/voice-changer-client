@@ -183,7 +183,7 @@ void convertFile(const Options& o, const Stop& stop, const Notify& report) {
     InputProcessor dsp(o.processing);
     Writer writer(o.port);
     Wav wav(o.source, o.destination);
-    BackendClient client(o.port, stop);
+    BackendClient client(o.port, stop, o.target);
     auto p = prepare(client, stop, report, o);
     p.dsp = dsp.stats();
     p.totalFrames = wav.length();
@@ -227,7 +227,7 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
     // Cancel an in-flight /test on mute but never cancel reset's own begin().
     std::atomic<bool> converting{false};
     LiveBacklog backlog{gate};
-    BackendClient client(o.port, [&]{ return done.load() || stop() || (converting.load() && backlog.expired()); });
+    BackendClient client(o.port, [&]{ return done.load() || stop() || (converting.load() && backlog.expired()); }, o.target);
     auto p = prepare(client, stop, report, o);
     p.dsp = dsp.stats();
     p.bufferLimitMs = bufferLimit(o, p.host);

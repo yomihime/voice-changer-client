@@ -6,7 +6,7 @@ Windows 用の C++ ネイティブクライアントと、WebView2 を利用す�
 
 | 使い方 | 起動方法 | 詳細 |
 | --- | --- | --- |
-| C++ / WASAPI | ローカルの Host を起動してから <code>native\Start.bat</code> | [モデル管理、リアルタイム変換、録音・トレイ操作](native/README.md) |
+| C++ / WASAPI | <code>native\Start.bat</code> またはポータブル ZIP の EXE | [モデル管理、リアルタイム変換、録音・トレイ操作](native/README.md) |
 | Tauri 2 / WebView2 | <code>npm run desktop:dev</code> またはビルド済みの EXE | [起動オプション、接続と音声の設定](TAURI.md) |
 | ブラウザーで開発 | <code>npm run dev</code> | [開発用サーバー](#ブラウザーで開発する) |
 
@@ -28,6 +28,8 @@ native\Start.bat
 ビルド時に CTest が実行されます。出力先は `build/native-x64/` です。設定と録音は実行ファイルの隣に保存されます。ソースを更新した場合は再ビルドしてください。親リポジトリでは `StartServer.bat` → `StartClient.bat` の順に起動できます。
 
 サーバーを画面から管理する場合は、親リポジトリの `StartServerGUI.bat` を開き、ローカルモードでサービスを起動します。準備ができたら「打开 C++ 客户端」を選びます。管理画面から起動すると、設定したポートがクライアントに渡されます。
+
+親リポジトリで `Build.bat -NativeOnly` を実行すると C++ 版のポータブル ZIP が生成されます。LAN 接続とサーバー側の実機入出力については[サーバー接続と音声デバイス](native/README.md#サーバー接続と音声デバイス)を参照してください。
 
 ### 最初に確認する設定
 
