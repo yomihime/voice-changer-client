@@ -36,6 +36,7 @@ struct TrayTest {
         {
             Tray t(window,action,[&]{++saves;},[&]{++exits;},[]{return "Live";},notify,show,ask);
             current=&t;
+            assert(t.icon_ && t.data_.hIcon==t.icon_);
             assert(t.installed_ && adds==1);
             remember=true;
             close(); // Cancel, even with remember checked.

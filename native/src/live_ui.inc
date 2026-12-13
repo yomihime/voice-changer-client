@@ -132,5 +132,5 @@ void liveBar(Layout& l,float w,const View& v) {
     else if (copying==2) info=tr("文件已保存");
     else if (!last.empty()) info=tr("上次录音 ")+last.filename().u8string();
     else info=tr("直通会将原声送到主输出，录音也会包含原声");
-    l.text("rec.info",1,42,w-2,27,info,14,warning?red:muted,warning?600:450);
+    l.text("rec.info",1,42,w-2,27,info,14,warning?palette.red:palette.muted,warning?600:450);
 }

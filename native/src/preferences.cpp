@@ -69,9 +69,10 @@ int integer(const Json& j,int low,int high) {
 
 Json desktop(const DesktopSettings& d) {
     auto b=d.bounds;
+    const char* theme=d.theme==ThemeMode::Dark?"dark":d.theme==ThemeMode::Light?"light":"system";
     const char* close=d.closeAction==CloseAction::Tray?"tray":d.closeAction==CloseAction::Exit?"exit":"ask";
     return {{"format","vc-client-1"},{"host","127.0.0.1"},{"port",d.port},{"page",d.page},
-            {"language",d.language},{"closeAction",close},{"window",{b.x,b.y,b.width,b.height}}};
+            {"language",d.language},{"theme",theme},{"closeAction",close},{"window",{b.x,b.y,b.width,b.height}}};
 }
 
 DesktopSettings readDesktop(const Json& j) {
@@ -81,11 +82,16 @@ DesktopSettings readDesktop(const Json& j) {
     auto close=CloseAction::Ask;
     if (it!=j.end() && *it=="tray") close=CloseAction::Tray;
     if (it!=j.end() && *it=="exit") close=CloseAction::Exit;
+    auto theme=ThemeMode::System;
+    if (const auto value=j.find("theme"); value!=j.end()) {
+        if (*value=="dark") theme=ThemeMode::Dark;
+        if (*value=="light") theme=ThemeMode::Light;
+    }
     auto& b=j.at("window");
     return {static_cast<unsigned short>(integer(j.at("port"),1,65535)),integer(j.at("page"),0,3),
             {integer(b.at(0),-100000,100000),integer(b.at(1),-100000,100000),
              integer(b.at(2),0,32768),integer(b.at(3),0,32768)},
-            j.contains("language")?integer(j.at("language"),0,2):0,close};
+            j.contains("language")?integer(j.at("language"),0,2):0,close,theme};
 }
 
 const ModelSlot* slot(const ServerInfo& info) {

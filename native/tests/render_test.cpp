@@ -65,7 +65,25 @@ void snapshot(const std::string& name) {
 void compose(eui::Ui& ui,const eui::Screen& screen) {
     static unsigned frame=0;
     if (++frame==5) {
+        if(!logo || !GetClassLongPtrW(glfwGetWin32Window(glfwGetCurrentContext()),GCLP_HICON))
+            throw std::runtime_error("Missing embedded application branding");
         snapshot("home");
+        const HWND hwnd=glfwGetWin32Window(glfwGetCurrentContext());
+        const auto hit=[hwnd](LONG x,LONG y) {
+            POINT pt{x,y};
+            ClientToScreen(hwnd,&pt);
+            return SendMessageW(hwnd,WM_NCHITTEST,0,MAKELPARAM(pt.x,pt.y));
+        };
+        RECT box{},area{};
+        GetWindowRect(hwnd,&box);
+        GetClientRect(hwnd,&area);
+        if(glfwGetWindowAttrib(glfwGetCurrentContext(),GLFW_DECORATED) ||
+           area.right!=box.right-box.left || area.bottom!=box.bottom-box.top ||
+           hit(1,1)!=HTTOPLEFT || hit(area.right-1,area.bottom-1)!=HTBOTTOMRIGHT ||
+           hit(30,app::frame.height/2)!=HTCAPTION ||
+           hit(app::frame.tools.left+15,app::frame.tools.top+15)!=HTCLIENT ||
+           hit(app::frame.buttons.left+14,app::frame.buttons.top+12)!=HTCLIENT)
+            throw std::runtime_error("Invalid window frame hit regions");
         checkVolumes();
         client.setMode(true);
         client.options.inGain=1.25f;
@@ -163,6 +181,11 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
         auto lib=std::make_shared<vc::Catalog>();
         lib->gpus={{-1,"CPU"},{0,"NVIDIA GeForce RTX"}};
         lib->models={{10,48000,"sample_voice","","sample_voice.pth","sample_voice.index",true,false}};
+        lib->models[0].canOverride=true;
+        lib->models[0].channels=768;
+        lib->models[0].layer=12;
+        lib->models[0].embedder="hubert_base";
+        lib->models[0].embedders={"hubert_base_l12","contentvec","whisper"};
         lib->rvcFormats={"pth","onnx"};
         lib->models[0].descriptor={"RVC","pth","v2.1","auto",{"legacy","official"},
             {"pitch","index","protect","detector"},{"fp32","fp16","int8"}};
@@ -181,8 +204,26 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
         glfwGetWindowSize(window,&width,&height);
         glfwSetWindowSize(window,int(940*width/screen.width),int(640*height/screen.height));
     }
-    if(frame==54) {
+    if(frame==57) {
         snapshot("settings");
+        // A joinable stand-in holds the request pending without contacting any user Host.
+        client.reader=std::thread([]{});
+        onKey({eui::InputKey::F5});
+        if(!client.probing || !client.requested || client.view.running || !client.view.model() ||
+           client.view.draft.tran!=4 || !client.view.canApply())
+            throw std::runtime_error("F5 disrupted the displayed model or its controls");
+    }
+    if(frame==60) {
+        snapshot("checking");
+        client.completed=std::move(client.requested);
+        client.requested.reset();
+        client.completed->info=client.view.connection;
+        client.reader.join();
+    }
+    if(frame==63) {
+        snapshot("refreshed");
+        if(client.probing || client.view.running || client.view.draft.tran!=4 || !client.view.canApply())
+            throw std::runtime_error("Refresh discarded the draft");
         client.settings(true);
         if(!client.processing || client.read().draft.tran!=4 || !client.read().canApply())
             throw std::runtime_error("Switching to Audio lost the draft");
@@ -194,7 +235,7 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
         glfwGetWindowSize(window,&width,&height);
         glfwSetWindowSize(window,int(760*width/screen.width),int(600*height/screen.height));
     }
-    if(frame==64) {
+    if(frame==67) {
         snapshot("settings-small");
         client.studio=false;
         client.live=true;
@@ -671,8 +712,53 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
         onKey({K::Enter});
         if(overlay.active() || client.view.form.target!=vacant(client.view).back())
             throw std::runtime_error("Slot menu failed");
-        glfwSetWindowShouldClose(glfwGetCurrentContext(),1);
+        client.studio=true;
+        client.processing=false;
     }
+    if(frame==310) snapshot("unified-settings");
+    if(frame==314) {
+        if(overlay.panel!=Panel::About) throw std::runtime_error("Missing about panel");
+        snapshot("about");
+        onKey({K::PageDown});
+        if(overlay.page!=1) throw std::runtime_error("License page was not changed");
+    }
+    if(frame==316) {
+        snapshot("license-menu");
+        onKey({K::Down}); onKey({K::Enter});
+        if(overlay.page || overlay.notice!=1) throw std::runtime_error("License selection failed");
+        setLanguage(client.desktop.language=2);
+    }
+    if(frame==320) {
+        snapshot("about-en");
+        onKey({K::Escape});
+        if(overlay.active()) throw std::runtime_error("About did not close");
+        setLanguage(client.desktop.language=1);
+    }
+    if(frame==324) snapshot("about-ja");
+    if(frame==325) {
+        client.probing=true;
+        auto old=client.view;
+        client.completed=Controller::Probe{client.options.port};
+        client.completed->info=old.connection;
+        client.completed->info.slot=855;
+        client.invalidateProbe();
+        client.publishProbe();
+        if(client.view.running || client.view.connection.slot!=old.connection.slot ||
+           client.view.draft.tran!=old.draft.tran || client.probing)
+            throw std::runtime_error("A connection refresh disturbed the visible model");
+    }
+    if(frame==326) {
+        if(overlay.active()) throw std::runtime_error("About confirmation failed");
+        setLanguage(client.desktop.language=0);
+        client.studio=client.live=false;
+        client.options.source.clear();
+        client.view={};
+        client.desktop.theme=vc::ThemeMode::System;
+        // Exercise system notifications without changing Windows personalization.
+        app::frame.themeChanged=[] {systemDark=!systemDark; requestUpdate();};
+        systemDark=false;
+    }
+    if(frame==363) glfwSetWindowShouldClose(glfwGetCurrentContext(),1);
     composeClient(ui,screen);
     // Exercise the rendered controls directly, without sending OS input to the desktop.
     auto click=[&](const std::string& id) {
@@ -681,6 +767,90 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
             throw std::runtime_error("Inactive control "+id);
         button->onClick();
     };
+    if(frame==6) {
+        // Inspect posted commands without displaying or changing the hidden window.
+        auto hwnd=glfwGetWin32Window(glfwGetCurrentContext());
+        const WPARAM commands[]={SC_MINIMIZE,SC_MAXIMIZE,0};
+        for(int i=0;i<3;++i) {
+            click("window."+std::to_string(i));
+            MSG msg{};
+            const UINT kind=i==2?WM_CLOSE:WM_SYSCOMMAND;
+            if(!PeekMessageW(&msg,hwnd,kind,kind,PM_REMOVE) || msg.wParam!=commands[i])
+                throw std::runtime_error("Window command not routed");
+        }
+    }
+    if(frame==326) click("preferences");
+    if(frame==329) {
+        snapshot("theme-system");
+        click("theme.2");
+    }
+    if(frame==332) {
+        if(!palette.dark || client.desktop.theme!=vc::ThemeMode::Dark) throw std::runtime_error("Dark selection failed");
+        snapshot("theme-dark");
+        click("pref.lang");
+    }
+    if(frame==335) {
+        snapshot("theme-menu");
+        click("option.1");
+    }
+    if(frame==338) {
+        snapshot("theme-ja");
+        click("pref.done");
+    }
+    if(frame==341) {
+        snapshot("dark-file");
+        setLanguage(client.desktop.language=0);
+        client.live=true;
+        client.view.running=client.view.streaming=true;
+    }
+    if(frame==344) {
+        snapshot("dark-live");
+        click("preferences");
+    }
+    if(frame==346) click("theme.1");
+    if(frame==348) {
+        if(palette.dark || !client.view.streaming) throw std::runtime_error("Live theme switch failed");
+        SendMessageW(glfwGetWin32Window(glfwGetCurrentContext()),WM_SETTINGCHANGE,0,0);
+    }
+    if(frame==350) {
+        if(palette.dark || !systemDark) throw std::runtime_error("System change overrode manual preference");
+        click("theme.0");
+    }
+    if(frame==352) {
+        if(!palette.dark) throw std::runtime_error("System dark mode missing");
+        SendMessageW(glfwGetWin32Window(glfwGetCurrentContext()),WM_THEMECHANGED,0,0);
+    }
+    if(frame==354) {
+        if(palette.dark || client.desktop.theme!=vc::ThemeMode::System)
+            throw std::runtime_error("System light mode missing");
+        click("theme.2");
+        onKey({K::Escape});
+        client.view.running=client.view.streaming=false;
+        overlay.begin(Panel::Close);
+    }
+    if(frame==358) {
+        snapshot("dark-close");
+        onKey({K::Escape});
+    }
+    if(frame==359) click("about");
+    if(frame==362) snapshot("dark-about");
+    if(frame==310 || frame==321) click("about");
+    if(frame==314) click("info.choose");
+    if(frame==324) click("info.ok");
+    if(frame==47) click("embedder");
+    if(frame==50) {
+        if(overlay.panel!=Panel::Embedder) throw std::runtime_error("No embedder panel");
+        snapshot("embedder");
+        click("emb.choose");
+    }
+    if(frame==53) {
+        snapshot("embedder-choices");
+        onKey({K::Down});onKey({K::Down});onKey({K::Enter});
+        if(overlay.embedder!="contentvec") throw std::runtime_error("Embedder selection failed");
+        onKey({K::Escape});
+        if(overlay.active() || client.view.model()->overrideEmbedder!="")
+            throw std::runtime_error("Embedder cancel wrote state");
+    }
     if(frame==263) click("pick0");
     if(frame==271) {click("close.exit"); click("remember");}
     if(frame==283) click("binding.0.main");

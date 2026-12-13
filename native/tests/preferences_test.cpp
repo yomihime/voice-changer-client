@@ -34,7 +34,8 @@ int main() {
         {
             Preferences p(root);
             auto d=p.load(o);
-            CHECK(d.port==18888 && d.closeAction==CloseAction::Ask);
+            CHECK(d.port==18888 && d.closeAction==CloseAction::Ask && d.theme==ThemeMode::System);
+            d.theme=ThemeMode::Dark;
             d.closeAction=CloseAction::Tray;
             CHECK(o.autoClear && o.bufferLimitMs==600);
             o.autoClear=false;
@@ -61,7 +62,7 @@ int main() {
         {
             Preferences p(root);
             auto d=p.load(fresh);
-            CHECK(d.closeAction==CloseAction::Tray);
+            CHECK(d.closeAction==CloseAction::Tray && d.theme==ThemeMode::Dark);
             CHECK(d.port==19489 && d.bounds.x==-100 && d.page==1 && d.bounds.height==650);
             CHECK(fresh.source.empty() && fresh.input==o.input && fresh.dry && fresh.monitorGain==10 && fresh.inGain==10);
             CHECK(fresh.output==o.output && fresh.monitor==o.monitor);
@@ -194,6 +195,21 @@ int main() {
             auto d=p.load(fresh);
             CHECK(d.port==18777 && d.closeAction==(value=="exit"?CloseAction::Exit:CloseAction::Ask));
             p.close();
+        }
+        for (auto value:nlohmann::json::array({nullptr,"light","dark","system","other",42})) {
+            const auto path=dir/"client.json";
+            auto data=nlohmann::json::parse(std::ifstream(path));
+            if(value.is_null()) data.erase("theme");
+            else data["theme"]=value;
+            std::ofstream(path)<<data;
+            Preferences p(root);
+            auto d=p.load(fresh);
+            CHECK(d.port==18777 && d.theme==(value=="light"?ThemeMode::Light:
+                                           value=="dark"?ThemeMode::Dark:ThemeMode::System));
+            d.theme=ThemeMode::Light;
+            p.capture(d,fresh);
+            p.close();
+            CHECK(nlohmann::json::parse(std::ifstream(path)).at("theme")=="light");
         }
         CHECK(appDirectory()==fs::canonical(appDirectory()));
         fs::remove_all(root);

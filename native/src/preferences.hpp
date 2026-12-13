@@ -16,12 +16,15 @@ struct WindowBounds {
     }
 };
 
+enum class ThemeMode { System, Light, Dark };
+
 struct DesktopSettings {
     unsigned short port=18888;
     int page=0;
     WindowBounds bounds;
     int language=0; // 0 zh-CN, 1 ja, 2 en
     CloseAction closeAction=CloseAction::Ask;
+    ThemeMode theme=ThemeMode::System;
 };
 
 nlohmann::json routeProfile(const Options&);

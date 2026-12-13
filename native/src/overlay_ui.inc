@@ -8,7 +8,7 @@ constexpr auto exitPath="M12 3v9M6 6a9 9 0 1 0 12 0";
 
 void iconButton(Layout& l,std::string id,float x,float y,const char* svg,std::string name,Action action,bool enabled=true) {
     l.button(id,x,y,32,32,"",std::move(action),enabled,Style::Plain,name);
-    l.icon(id+".icon",x+7,y+7,18,svg,enabled?ink:muted);
+    l.icon(id+".icon",x+7,y+7,18,svg,enabled?palette.ink:palette.muted);
 }
 
 void closePanel(Layout& l,float width) {
@@ -19,29 +19,29 @@ void closePanel(Layout& l,float width) {
         const bool selected=(i==int(exit));
         const auto title=tr(i?"退出客户端":"最小化到系统托盘");
         const auto tip=tr(i?"停止变声并保存录音，服务端继续运行。":"变声、录音和快捷键将继续运行。");
-        const auto color=i?red:accent;
-        const auto bg=i?rgb(0xfff2f4):tint;
+        const auto color=i?palette.red:palette.accent;
+        const auto bg=i?palette.dangerTile:palette.tint;
         l.ui.rect(id).position(l.left+26*l.s,l.top+y*l.s).size(w*l.s,76*l.s).radius(12*l.s)
-            .border((selected?1.7f:1.f)*l.s,selected?color:line)
-            .states(selected?bg:paper,bg,bg)
+            .border((selected?1.7f:1.f)*l.s,selected?color:palette.line)
+            .states(selected?bg:palette.paper,bg,bg)
             .accessible(eui::AccessibleRole::Radio,title+"  "+tip).accessibleChecked(selected)
             .focusGroup("close.action").activateOnFocus(true)
             .onClick([i]{overlay.close=i?vc::CloseAction::Exit:vc::CloseAction::Tray;requestUpdate();}).build();
-        l.icon(std::string(id)+".icon",42,y+24,26,i?exitPath:trayPath,selected?color:muted);
-        l.text(std::string(id)+".label",81,y+8,w-93,30,title,17,selected?color:ink,650);
+        l.icon(std::string(id)+".icon",42,y+24,26,i?exitPath:trayPath,selected?color:palette.muted);
+        l.text(std::string(id)+".label",81,y+8,w-93,30,title,17,selected?color:palette.ink,650);
         l.ui.text(std::string(id)+".desc").position(l.left+81*l.s,l.top+(y+36)*l.s).size((w-95)*l.s,35*l.s)
-            .text(tip).fontSize(14.6f*l.s).color(muted).maxLines(2).build();
-        l.box(std::string(id)+".radio",width-65,y+28,20,20,selected?color:paper,10,!selected);
-        if(selected) l.icon(std::string(id)+".tick",width-63,y+30,16,tickPath,paper);
+            .text(tip).fontSize(14.6f*l.s).color(palette.muted).maxLines(2).build();
+        l.box(std::string(id)+".radio",width-65,y+28,20,20,selected?color:palette.paper,10,!selected);
+        if(selected) l.icon(std::string(id)+".tick",width-63,y+30,16,tickPath,palette.onSolid);
     }
     const auto check=tr("记住我的选择（可在托盘菜单修改）");
     l.ui.rect("remember").position(l.left+24*l.s,l.top+249*l.s).size((width-48)*l.s,40*l.s)
-        .states(paper,subtle,tint).radius(8*l.s).accessible(eui::AccessibleRole::CheckBox,check)
+        .states(palette.paper,palette.subtle,palette.tint).radius(8*l.s).accessible(eui::AccessibleRole::CheckBox,check)
         .accessibleChecked(overlay.remember).onClick([]{overlay.remember=!overlay.remember;requestUpdate();}).build();
-    l.box("remember.box",30,260,18,18,overlay.remember?accent:paper,5,!overlay.remember);
-    if(overlay.remember) l.icon("remember.tick",31,261,16,tickPath,paper);
-    l.text("remember.label",58,249,width-86,40,check,14,muted,500);
-    l.box("confirm.line",26,298,width-52,1,line);
+    l.box("remember.box",30,260,18,18,overlay.remember?palette.accent:palette.paper,5,!overlay.remember);
+    if(overlay.remember) l.icon("remember.tick",31,261,16,tickPath,palette.onSolid);
+    l.text("remember.label",58,249,width-86,40,check,14,palette.muted,500);
+    l.box("confirm.line",26,298,width-52,1,palette.line);
     l.button("close.cancel",width-276,316,92,42,tr("取消"),[]{overlay.dismiss();});
     l.button("close.ok",width-172,316,146,42,exit?tr("退出客户端"):tr("收起到托盘"),[]{
         const auto choice=overlay.close;
@@ -67,13 +67,13 @@ void commitDetails() {
 
 void detailsPanel(Layout& l,float width) {
     components::InputStyle field;
-    field.background=subtle; field.focused=paper; field.text=ink; field.placeholder=muted;
-    field.border=line; field.focusBorder=field.cursor=accent; field.radius=9*l.s; field.shadow={};
+    field.background=palette.subtle; field.focused=palette.paper; field.text=palette.ink; field.placeholder=palette.muted;
+    field.border=palette.line; field.focusBorder=field.cursor=palette.accent; field.radius=9*l.s; field.shadow={};
     for(int i=0;i<2;++i) {
         const auto id=i?"details.desc":"details.name";
         const auto label=tr(i?"描述":"名称");
         const float y=i?161.f:68.f;
-        l.text(std::string(id)+".caption",26,y,width-52,29,label,15,ink,550);
+        l.text(std::string(id)+".caption",26,y,width-52,29,label,15,palette.ink,550);
         components::input(l.ui,id).position(l.left+26*l.s,l.top+(y+32)*l.s)
             .size((width-52)*l.s,(i?133:44)*l.s).style(field).fontSize(17*l.s).inset(12*l.s)
             .value(i?overlay.description:overlay.name).accessibleName(label)
@@ -83,7 +83,7 @@ void detailsPanel(Layout& l,float width) {
                 overlay.error.clear();
             }).build();
     }
-    l.text("details.warning",26,329,width-52,30,overlay.error,14,red);
+    l.text("details.warning",26,329,width-52,30,overlay.error,14,palette.red);
     l.button("details.cancel",width-252,365,102,42,tr("取消"),[]{overlay.dismiss();});
     l.button("details.confirm",width-138,365,112,42,tr("确定"),commitDetails,true,Style::Primary);
 }
@@ -98,7 +98,7 @@ void shortcutsPanel(Layout& l,float width) {
         const float y=70+i*47.f;
         const auto action=vc::Hotkeys::actionName(i,lang);
         auto chord=overlay.keys[i];
-        l.text(id+".name",26,y,width-391,38,action,15,ink,550);
+        l.text(id+".name",26,y,width-391,38,action,15,palette.ink,550);
         for(int part=0;part<2;++part) {
             const auto key=id+(part?".main":".mod");
             const auto& choices=part?keys:mods;
@@ -122,15 +122,15 @@ void shortcutsPanel(Layout& l,float width) {
                     overlay.error.clear();
                 });
             },writable,Style::Outline,action+"  "+label);
-            l.text(key+".value",x+12,y,w-38,38,label,14,value?ink:muted,500);
-            l.icon(key+".arrow",x+w-25,y+11,16,downPath,muted);
+            l.text(key+".value",x+12,y,w-38,38,label,14,value?palette.ink:palette.muted,500);
+            l.icon(key+".arrow",x+w-25,y+11,16,downPath,palette.muted);
         }
         iconButton(l,id+".clear",width-58,y+3,closePath,tr("清除绑定")+"  "+action,[i]{
             overlay.keys[i]=0; overlay.error.clear();
         },chord && writable);
     }
     l.text("keys.tip",26,445,width-52,32,overlay.error.empty()?tr("切换到其他应用时，快捷键仍然生效"):overlay.error,
-           14,overlay.error.empty()?muted:red);
+           14,overlay.error.empty()?palette.muted:palette.red);
     l.button("keys.cancel",width-252,486,102,42,tr("取消"),[]{overlay.dismiss();});
     l.button("keys.save",width-138,486,112,42,tr("保存"),[]{
         auto bindings=overlay.keys;
@@ -140,21 +140,116 @@ void shortcutsPanel(Layout& l,float width) {
     },writable,Style::Primary);
 }
 
+#include "about_ui.inc"
+
+std::string embedderName(const std::string& key) {
+    if(key=="hubert_base_l9fp") return "HuBERT · L9 + FP";
+    if(key=="hubert_base_l12") return "HuBERT · L12";
+    if(key=="hubert_base_japanese_l9fp") return "HuBERT JP · L9 + FP";
+    if(key=="hubert_base_japanese_l12") return "HuBERT JP · L12";
+    if(key=="contentvec") return "ContentVec 500";
+    if(key=="whisper") return "Whisper Tiny";
+    if(key=="applio_chinese_hubert_base_l12") return "Applio ZH · L12";
+    if(key=="applio_korean_hubert_base_l12") return "Applio KO · L12";
+    if(key=="applio_japanese_hubert_base_l12") return "Applio JA · L12";
+    return key;
+}
+
+void embedderPanel(Layout& l,float w) {
+    const auto view=client.read();
+    const auto* model=view.model();
+    if(!model) return;
+    const auto& m=*model;
+    const auto base=m.embedder+"   ·   L"+std::to_string(m.layer)+(m.projection?" + FP":"");
+    l.box("emb.card",24,66,w-48,84,navy,12);
+    l.text("emb.slot",42,74,w-84,34,"#"+std::to_string(m.slot)+"   "+m.name,18,mint,650);
+    l.text("emb.desc",42,108,w-84,30,"RVC   /   "+std::to_string(m.channels)+" D   ·   "+tr("默认")+"   "+base,14,white);
+    std::vector<std::string> keys{""},names{tr("默认")+"   ·   "+base};
+    for(const auto& k:m.embedders) {keys.push_back(k);names.push_back(embedderName(k));}
+    auto it=std::find(keys.begin(),keys.end(),overlay.embedder);
+    const int index=it==keys.end()?-1:int(it-keys.begin());
+    const auto value=index<0?tr("覆盖不可用，使用默认"):names[index];
+    l.button("emb.choose",24,166,w-48,44,"",[keys,names,index]{
+        menuChoice(names,std::max(index,0),[keys](int choice){overlay.embedder=keys.at(choice);});
+    },true,Style::Outline,value);
+    l.text("emb.value",40,166,w-112,44,value,16,palette.ink,550);
+    l.icon("emb.arrow",w-55,179,18,downPath,palette.muted);
+    l.text("emb.availability",26,216,w-52,30,tr("仅列出已安装且维度匹配的嵌入器。"),14,palette.muted);
+    l.ui.text("emb.warning").position(l.left+26*l.s,l.top+257*l.s).size((w-52)*l.s,75*l.s)
+        .text(tr("更换会影响发音和索引匹配。确认后将测试推理，成功才保存到当前模型槽。"))
+        .fontSize(16*l.s).color(palette.ink).maxLines(3).build();
+    l.button("emb.cancel",w-300,337,110,42,tr("取消"),[]{overlay.dismiss();});
+    l.button("emb.apply",w-176,337,152,42,tr("验证并保存"),[]{
+        overlay.dismiss();
+        client.run(Job::Embedder,overlay.embedder);
+    },index>=0 && (overlay.embedder!=m.overrideEmbedder || m.activeOverride!=m.overrideEmbedder),Style::Primary);
+}
+
+void preferencesPanel(Layout& l,float w) {
+    l.text("pref.theme",26,68,w-52,30,tr("界面主题"),16,palette.ink,650);
+    const float width=(w-76)/3;
+    for(int i=0;i<3;++i) {
+        const auto mode=static_cast<vc::ThemeMode>(i);
+        const auto id="theme."+std::to_string(i);
+        const auto label=tr(i==0?"跟随系统":i==1?"浅色":"深色");
+        const float x=26+i*(width+12);
+        const bool selected=mode==client.desktop.theme;
+        l.ui.rect(id).position(l.left+x*l.s,l.top+106*l.s).size(width*l.s,106*l.s)
+            .radius(12*l.s).border((selected?2.f:1.f)*l.s,selected?palette.accent:palette.line)
+            .states(selected?palette.tint:palette.paper,palette.hover,palette.pressed)
+            .accessible(eui::AccessibleRole::Radio,label).accessibleChecked(selected)
+            .focusGroup("theme").activateOnFocus(true).cursor(eui::CursorShape::Hand)
+            .onClick([mode]{client.desktop.theme=mode; requestUpdate();}).build();
+        // Preview both surfaces together for System, independent of the currently active mode.
+        const float half=(width-24)/2;
+        for(int j=0;j<2;++j) {
+            const auto& p=(i==2 || (i==0 && j==1))?darkPalette:lightPalette;
+            const float left=x+12+j*half;
+            const auto base=id+".sample."+std::to_string(j);
+            l.box(base,left,120,half,52,p.canvas);
+            l.box(base+".bar",left,120,half,10,navy);
+            l.box(base+".card",left+5,136,half-10,30,p.paper,4);
+            l.box(base+".text",left+11,144,half-26,4,p.muted,2);
+            l.box(base+".fill",left+11,154,half-36,5,p.accent,2);
+        }
+        l.text(id+".label",x+6,175,width-12,33,label,15,selected?palette.accent:palette.ink,selected?650:500,1);
+        if(selected) l.icon(id+".check",x+width-28,182,18,tickPath,palette.accent);
+    }
+    l.text("pref.language",26,231,178,38,tr("界面语言"),16,palette.ink,550);
+    const bool idle=!client.read().running;
+    l.button("pref.lang",w-286,231,260,38,client.desktop.language==0?"简体中文":client.desktop.language==1?"日本語":"English",[]{
+        menuChoice({"简体中文","日本語","English"},client.desktop.language,
+                   [](int i){setLanguage(client.desktop.language=i);});
+    },idle);
+    l.icon("pref.lang.arrow",w-56,241,18,downPath,palette.muted);
+    l.text("pref.close",26,283,w-324,38,tr("关闭窗口时"),16,palette.ink,550);
+    l.button("pref.action",w-286,283,260,38,closeChoices().at(static_cast<int>(client.desktop.closeAction)),
+             chooseCloseAction,bool(client.tray));
+    l.icon("pref.action.arrow",w-56,293,18,downPath,palette.muted);
+    l.box("pref.rule",26,341,w-52,1,palette.line);
+    l.button("pref.done",w-138,360,112,42,tr("完成"),[]{overlay.dismiss();},true,Style::Primary);
+}
+
 void modal(eui::Ui& ui,const eui::Screen& screen,float scale) {
     const bool close=overlay.panel==Panel::Close, keys=overlay.panel==Panel::Keys;
-    const float w=close?508.f:keys?646.f:550.f,h=close?380.f:keys?548.f:430.f;
-    const auto title=tr(close?"关闭 Voice Changer":keys?"全局快捷键":"编辑模型资料");
+    const bool about=overlay.panel==Panel::About, preferences=overlay.panel==Panel::Preferences;
+    const bool embedding=overlay.panel==Panel::Embedder;
+    const float w=embedding?570.f:about?674.f:close?508.f:keys?646.f:550.f,h=embedding?405.f:about?562.f:close?380.f:keys?548.f:430.f;
+    const auto title=tr(preferences?"客户端设置":embedding?"嵌入器覆盖":about?"关于与许可证":close?"关闭 Voice Changer":keys?"全局快捷键":"编辑模型资料");
     ui.stack("modal").stackingContext().focusScope().zIndex(50).size(screen.width,screen.height)
         .accessible(eui::AccessibleRole::Dialog,title).onDismiss([]{overlay.dismiss();}).content([&]{
-        const Color shade{.06f,.07f,.16f,.39f};
+        const Color shade{.03f,.06f,.12f,palette.dark?.65f:.39f};
         ui.rect("shade").size(screen.width,screen.height).color(shade)
             .onClick([]{}).tabStop(false).cursor(eui::CursorShape::Arrow).build();
         Layout l{ui,scale,(screen.width-w*scale)*.5f,(screen.height-h*scale)*.5f};
-        ui.rect("modal.surface").position(l.left,l.top).size(w*scale,h*scale).color(paper)
+        ui.rect("modal.surface").position(l.left,l.top).size(w*scale,h*scale).color(palette.paper)
             .shadow(28*scale,9*scale,{.06f,.07f,.18f,.18f}).radius(20*scale).build();
-        l.text("modal.title",26,16,w-94,44,title,21,ink,680);
-        iconButton(l,"modal.dismiss",w-58,22,closePath,tr("取消"),[]{overlay.dismiss();});
-        if(close) closePanel(l,w);
+        l.text("modal.title",26,16,w-94,44,title,21,palette.ink,680);
+        iconButton(l,"modal.dismiss",w-58,22,closePath,tr(preferences?"完成":about?"关闭信息窗口":"取消"),[]{overlay.dismiss();});
+        if(preferences) preferencesPanel(l,w);
+        else if(embedding) embedderPanel(l,w);
+        else if(about) aboutPanel(l,w);
+        else if(close) closePanel(l,w);
         else if(keys) shortcutsPanel(l,w);
         else detailsPanel(l,w);
     }).build();
@@ -190,7 +285,7 @@ void dropdown(eui::Ui& ui,const eui::Screen& screen,float s) {
         ui.rect("dropdown.shade").size(screen.width,screen.height).color({0,0,0,.035f})
             .onClick([]{overlay.dismiss();}).tabStop(false).focusable(false).cursor(eui::CursorShape::Arrow).build();
         Layout l{ui,s,x,y};
-        ui.rect("dropdown.list").position(x,y).size(width*s,height*s).color(paper).border(s,line)
+        ui.rect("dropdown.list").position(x,y).size(width*s,height*s).color(palette.paper).border(s,palette.line)
             .radius(14*s).shadow(20*s,6*s,{.06f,.07f,.18f,.18f})
             .onClick([]{}).tabStop(false).focusable(false).cursor(eui::CursorShape::Arrow)
             .onScroll([](const core::ScrollEvent& event){
@@ -208,39 +303,39 @@ void dropdown(eui::Ui& ui,const eui::Screen& screen,float s) {
             const float top=6+j*row,w=width-(paged?18:12);
             auto b=ui.rect(id);
             b.position(x+6*s,y+top*s).size(w*s,(row-2)*s).radius(9*s)
-                .states(selected?tint:paper,rgb(0xedeaff),rgb(0xe2ddff))
+                .states(selected?palette.tint:palette.paper,palette.hover,palette.pressed)
                 .accessible(eui::AccessibleRole::ListItem,m.items[i]).accessibleSelected(selected)
                 .onClick([i]{overlay.choose(i);}).focusable(false).tabStop(false).cursor(eui::CursorShape::Hand);
-            if(m.current==i && !selected) b.border(s,rgb(0xbfb6fa));
+            if(m.current==i && !selected) b.border(s,rgb(0x47abbe));
             b.build();
             if(m.models) {
                 const auto& model=m.models->models.at(i);
-                l.box(id+".badge",16,top+11,53,32,selected?paper:subtle,8);
-                l.text(id+".slot",16,top+11,53,32,"#"+std::to_string(model.slot),14,accent,600,1);
-                l.text(id+".name",81,top+3,w-113,26,model.name.empty()?model.modelFile:model.name,16,selected?accent:ink,600);
-                l.text(id+".format",81,top+28,w-113,21,modelFormat(model),13,muted);
-            } else l.text(id+".name",18,top,w-45,row-2,m.items[i],15,selected?accent:ink,selected?620:450);
-            if(selected) l.icon(id+".tick",w-23,top+row/2-11,20,tickPath,accent);
+                l.box(id+".badge",16,top+11,53,32,selected?palette.paper:palette.subtle,8);
+                l.text(id+".slot",16,top+11,53,32,"#"+std::to_string(model.slot),14,palette.accent,600,1);
+                l.text(id+".name",81,top+3,w-113,26,model.name.empty()?model.modelFile:model.name,16,selected?palette.accent:palette.ink,600);
+                l.text(id+".format",81,top+28,w-113,21,modelFormat(model),13,palette.muted);
+            } else l.text(id+".name",18,top,w-45,row-2,m.items[i],15,selected?palette.accent:palette.ink,selected?620:450);
+            if(selected) l.icon(id+".tick",w-23,top+row/2-11,20,tickPath,palette.accent);
         }
         if(paged) {
             const float track=row*m.visible-8;
             const float thumb=std::max(18.f,track*m.visible/count);
-            l.box("scroll",width-8,10+(track-thumb)*m.first/(count-m.visible),3,thumb,rgb(0xc3bce6),1.5f);
-            l.box("page.line",10,height-42,width-20,1,line);
+            l.box("scroll",width-8,10+(track-thumb)*m.first/(count-m.visible),3,thumb,rgb(0x94b8ba),1.5f);
+            l.box("page.line",10,height-42,width-20,1,palette.line);
             l.text("range",10,height-40,width-20,36,std::to_string(m.first+1)+"–"+
-                   std::to_string(m.first+m.visible)+" / "+std::to_string(count),13,muted,500,1);
+                   std::to_string(m.first+m.visible)+" / "+std::to_string(count),13,palette.muted,500,1);
             for(int i=0;i<2;++i) {
                 const float left=i?width-42:10;
                 const bool active=i?m.first+m.visible<count:m.first>0;
                 const auto id=i?"next.page":"prev.page";
                 ui.rect(id).position(x+left*s,y+(height-37)*s).size(32*s,32*s).radius(8*s)
-                    .states(paper,tint,subtle).accessible(eui::AccessibleRole::Button,tr(i?"下一页":"上一页"))
+                    .states(palette.paper,palette.tint,palette.subtle).accessible(eui::AccessibleRole::Button,tr(i?"下一页":"上一页"))
                     .onClick([i]{
                         auto& menu=overlay.menu;
                         menu.move(i?menu.first+2*menu.visible-1:menu.first-menu.visible);
                         requestUpdate();
                     }).disabled(!active).tabStop(false).focusable(false).build();
-                l.icon(std::string(id)+".icon",left+7,height-30,18,i?downPath:"M6 15l6-6 6 6",active?accent:line);
+                l.icon(std::string(id)+".icon",left+7,height-30,18,i?downPath:"M6 15l6-6 6 6",active?palette.accent:palette.line);
             }
         }
     }).build();

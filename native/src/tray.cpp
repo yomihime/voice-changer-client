@@ -1,8 +1,6 @@
 #include "tray.hpp"
 #include "locale.hpp"
 #include <commctrl.h>
-#include <algorithm>
-#include <cstdint>
 #include <filesystem>
 #include <utility>
 
@@ -12,39 +10,6 @@ std::wstring label(const char* source) {
     return std::filesystem::u8path(app::tr(source)).wstring();
 }
 
-// Match the purple equalizer in the client header without an external icon file.
-HICON makeIcon() {
-    constexpr int size=32;
-    BITMAPINFO info{};
-    auto& h=info.bmiHeader;
-    h.biSize=sizeof h;
-    h.biWidth=size;
-    h.biHeight=-size;
-    h.biPlanes=1;
-    h.biBitCount=32;
-    void* bits=nullptr;
-    auto color=CreateDIBSection(nullptr,&info,DIB_RGB_COLORS,&bits,nullptr,0);
-    BYTE maskBits[size*size/8]{};
-    auto mask=CreateBitmap(size,size,1,1,maskBits);
-    HICON icon=nullptr;
-    if (color && mask && bits) {
-        constexpr int bars[]={4,8,11,8,4};
-        auto out=static_cast<std::uint32_t*>(bits);
-        for(int y=0;y<size;++y) for(int x=0;x<size;++x) {
-            const int dx=std::max(0,std::abs(2*x-31)-15);
-            const int dy=std::max(0,std::abs(2*y-31)-15);
-            bool white=false;
-            for(int i=0;i<5;++i)
-                if(std::abs(x-6-i*5)<=1 && std::abs(2*y-31)<2*bars[i]) white=true;
-            *out++=dx*dx+dy*dy>256?0u:white?0xffffffffu:0xff6045dfu;
-        }
-        ICONINFO ii{TRUE,0,0,mask,color};
-        icon=CreateIconIndirect(&ii);
-    }
-    if(mask) DeleteObject(mask);
-    if(color) DeleteObject(color);
-    return icon;
-}
 }
 
 Tray::Tray(HWND hwnd,CloseAction& action,std::function<void()> save,
@@ -65,7 +30,8 @@ Tray::Tray(HWND hwnd,CloseAction& action,std::function<void()> save,
     data_.uID=1;
     data_.uCallbackMessage=callback;
     data_.uFlags=NIF_ICON|NIF_TIP|NIF_MESSAGE;
-    icon_=makeIcon();
+    icon_=static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr),L"GLFW_ICON",IMAGE_ICON,
+                                       GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON),0));
     data_.hIcon=icon_?icon_:LoadIconW(nullptr,IDI_APPLICATION);
     updateIcon(true);
     timer_=SetTimer(hwnd,reinterpret_cast<UINT_PTR>(this),1000,nullptr);

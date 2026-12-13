@@ -5,8 +5,11 @@
 #include "cover.hpp"
 #include "hotkeys.hpp"
 #include "tray.hpp"
+#include "window_frame.hpp"
 #include "recorder.hpp"
 #include "locale.hpp"
+#include "notices.hpp"
+#include <sstream>
 #include <chrono>
 #include <cstdio>
 #include <array>
@@ -32,7 +35,7 @@ namespace app {
 namespace {
 using Color = eui::Color;
 namespace fs = std::filesystem;
-enum class Job { Probe, Scan, File, Live, Preview, Apply, Library };
+enum class Job { Scan, File, Live, Preview, Apply, Library, Embedder };
 enum class LibraryAction { Import, Edit, Move, Delete, Download, Export, Convert };
 struct LibraryForm {
     LibraryAction action=LibraryAction::Edit;
@@ -209,12 +212,146 @@ struct Controller {
         if (!first && prefs && p.commandError.empty()) prefs->remember(sessionPort,h);
     }
     bool settingsUnavailable=false;
-    std::atomic<bool> retryDue{false};
-    std::condition_variable retry;
-    std::chrono::steady_clock::time_point retryUntil{};
+    // Read-only probes never enter the file/audio operation state machine.
+    struct Probe {
+        unsigned short port=0;
+        bool scan=false, artwork=false;
+        int cachedSlot=-1;
+        std::string cachedRevision, cachedInstance;
+        vc::ServerInfo info;
+        std::vector<vc::Endpoint> devices;
+        std::shared_ptr<core::render::ImageStream> cover;
+        std::string error;
+    };
+    std::thread reader;
+    std::condition_variable wake;
+    std::atomic<unsigned> epoch{0};
+    std::optional<Probe> requested, completed;
+    bool shutdown=false, probing=false;
+
+    void readProbes() {
+        std::unique_lock lock(mutex);
+        while(!shutdown) {
+            wake.wait(lock,[&]{return shutdown || requested.has_value();});
+            if(shutdown) break;
+            const auto id=epoch.load();
+            auto job=std::move(*requested);
+            requested.reset();
+            const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(120);
+            do {
+                lock.unlock();
+                const auto stale=[&]{return epoch.load()!=id;};
+                Probe result;
+                result.port=job.port;
+                bool retry=false;
+                try {
+                    if(job.scan) {
+                        result.devices=vc::Devices().list();
+                        job.scan=false;
+                    }
+                    result.info=vc::BackendClient(job.port,stale).probe();
+                    if(!stale() && job.artwork && result.info.catalog) {
+                        const auto& items=result.info.catalog->models;
+                        auto it=std::find_if(items.begin(),items.end(),[&](auto& m){return m.slot==result.info.slot;});
+                        if(it==items.end()) it=items.begin();
+                        if(it!=items.end()) {
+                            if(job.cover && job.cachedSlot==it->slot && job.cachedInstance==result.info.instance &&
+                               !job.cachedRevision.empty() && job.cachedRevision==it->revision)
+                                result.cover=job.cover;
+                            else result.cover=vc::cover(job.port,*it);
+                        }
+                    }
+                } catch(const std::exception& e) {
+                    result.error=e.what();
+                    retry=result.error.find("WinHTTP")!=std::string::npos ||
+                          result.error=="VCC Worker not ready" || result.error=="Stale VCC telemetry";
+                }
+                lock.lock();
+                if(stale()) break;
+                completed=std::move(result);
+                lock.unlock();
+                requestUpdate();
+                lock.lock();
+                if(!retry || std::chrono::steady_clock::now()>=until ||
+                   wake.wait_for(lock,std::chrono::seconds(3),stale)) break;
+            } while(!shutdown);
+        }
+    }
+    void invalidateProbe() {
+        std::lock_guard lock(mutex);
+        ++epoch;
+        requested.reset();
+        completed.reset();
+        probing=false;
+        wake.notify_one();
+    }
+    void closeReader() {
+        invalidateProbe();
+        { std::lock_guard lock(mutex); shutdown=true; }
+        wake.notify_one();
+        if(reader.joinable()) reader.join();
+    }
     void probe() {
-        retryUntil=std::chrono::steady_clock::now()+std::chrono::seconds(120);
-        run(Job::Probe);
+        if(read().running) return;
+        const int number=port.empty()?0:std::stoi(port);
+        if(number<1 || number>65535) {
+            update([](View& v){v.error=tr("请输入 1 到 65535 之间的端口");});
+            return;
+        }
+        editing=false;
+        options.port=static_cast<unsigned short>(number);
+        {
+            std::lock_guard lock(mutex);
+            if(!reader.joinable()) reader=std::thread([this]{readProbes();});
+            ++epoch;
+            completed.reset();
+            requested=Probe{options.port,live&&!studio&&view.endpoints.empty(),studio};
+            if(studio && view.image && view.model()) {
+                requested->cachedInstance=view.connection.instance;
+                requested->cachedRevision=view.model()->revision;
+                requested->cachedSlot=view.selected;
+                requested->cover=view.image;
+            }
+            probing=true;
+        }
+        wake.notify_one();
+        requestUpdate();
+    }
+    void publishProbe() {
+        std::lock_guard lock(mutex);
+        if(!completed) return;
+        auto result=std::move(*completed);
+        completed.reset();
+        probing=false;
+        if(view.running || result.port!=options.port) return;
+        auto& v=view;
+        if(!result.devices.empty()) v.endpoints=std::move(result.devices);
+        if(!result.error.empty()) {
+            v.connection={};
+            v.error=result.error;
+            return;
+        }
+        auto& info=result.info;
+        const bool same=v.connection.instance==info.instance && v.connection.modelInstance==info.modelInstance &&
+                        v.connection.slot==info.slot && v.connection.backend==info.backend;
+        const bool keep=same && (managing || v.switching() || v.changed());
+        v.connection=info;
+        v.error.clear();
+        if(v.progress.phase!="complete") {
+            v.progress={};
+            v.progress.host=info;
+            v.progress.phase="probed";
+        }
+        if(!keep) {
+            v.selected=info.slot;
+            v.requestedEngine.clear();
+            v.draft=prefs?prefs->recall(result.port,info):info.tuning;
+            v.preset=v.draft;
+            if(studio && !v.model() && info.catalog && !info.catalog->models.empty())
+                v.selected=info.catalog->models.front().slot;
+            resetForm(v);
+        }
+        if(!keep || v.selected==info.slot) v.image=std::move(result.cover);
     }
     void captureSettings() {
         if (!prefs) return;
@@ -242,11 +379,10 @@ struct Controller {
     }
     void stop() {
         { std::lock_guard lock(mutex); cancel.store(true); }
-        retry.notify_one();
+        invalidateProbe();
         if (thread.joinable()) thread.join();
-        retryDue=false;
     }
-    ~Controller() { stop(); if(exportThread.joinable()) exportThread.join(); }
+    ~Controller() { closeReader(); stop(); if(exportThread.joinable()) exportThread.join(); }
 
     void resetTask() {
         editing=false;
@@ -291,7 +427,7 @@ struct Controller {
         if (control && v.adjustable() && !control->pending())
             control->requestReset();
     }
-    void run(Job mode) {
+    void run(Job mode, std::string embedder={}) {
         const auto initial=read();
         if (initial.running) {
             if (mode==Job::Apply && studio && !managing && initial.canApply()) {
@@ -311,6 +447,9 @@ struct Controller {
             return;
         }
         if (mode==Job::Apply && (!studio || managing || !initial.canApply())) return;
+        if (mode==Job::Embedder && (!studio || managing || initial.switching() || !initial.model() ||
+            !initial.model()->canOverride || !initial.connection.modelManagement || !initial.connection.ready ||
+            initial.connection.backend!="legacy" || initial.connection.busy || initial.connection.passthrough)) return;
         if (mode==Job::Library && (!managing || !initial.connection.modelManagement)) return;
         if (mode!=Job::Scan) options.port=static_cast<unsigned short>(number);
         if (prefs) options.restore=[this,number](vc::BackendClient& backend,const vc::ServerInfo& info) {
@@ -326,14 +465,13 @@ struct Controller {
             v.commandPending=false;
             command.reset();
             v.result.clear();
-            if (mode==Job::Probe) {v.connection={};v.selected=-1;v.requestedEngine.clear();v.draft={};v.preset.reset();v.image.reset();}
             v.error.clear();
             v.history={};
             v.progress={};
-            v.progress.phase=mode==Job::Library?"library":mode==Job::Scan?"scanning":mode==Job::Apply?"applying":
+            v.progress.phase=mode==Job::Library?"library":mode==Job::Scan?"scanning":(mode==Job::Apply || mode==Job::Embedder)?"applying":
                              mode==Job::Preview?"preview":"connecting";
         });
-        thread=std::thread([this,mode,config=options,inStudio=studio,scan=live&&!studio&&initial.endpoints.empty()] {
+        thread=std::thread([this,mode,config=options,inStudio=studio,embedder=std::move(embedder)] {
             auto report=[this,mode,sessionPort=config.port](const vc::Progress& p){
                 using namespace std::chrono;
                 const auto tick=duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count()/200;
@@ -356,13 +494,7 @@ struct Controller {
                 requestUpdate();
             };
             auto stopped=[this]{return cancel.load();};
-            bool reconnect=mode==Job::Scan && read().connection.instance.empty() &&
-                           std::chrono::steady_clock::now()<retryUntil;
             try {
-                if (mode==Job::Probe && scan) {
-                    auto devices=vc::Devices().list();
-                    update([&](View& v){v.endpoints=std::move(devices);});
-                }
                 if (mode==Job::Scan) {
                     auto devices=vc::Devices().list();
                     update([&](View& v){v.endpoints=std::move(devices);v.progress.phase="scanned";});
@@ -404,9 +536,13 @@ struct Controller {
                                 } else info=backend.applySettings(before.connection,before.draft);
                                 if (prefs && recovered.empty()) prefs->remember(config.port,info);
                             });
-                        } else info=backend.probe();
+                        } else if (mode==Job::Embedder) {
+                            auto before=read();
+                            vc::withWriter(config.port,[&]{info=backend.changeEmbedder(before.connection,embedder);});
+                        }
                         update([&](View& v){
                             v.connection=v.progress.host=info;
+                            if(mode==Job::Embedder) return;
                             v.draft=prefs && recovered.empty()?prefs->recall(config.port,info):info.tuning;
                             v.progress.commandError=recovered;
                             v.preset=v.draft;
@@ -419,20 +555,17 @@ struct Controller {
                             resetForm(v);
                         });
                     }
-                    if (inStudio && !stopped()) {
+                    if (inStudio && mode!=Job::Embedder && !stopped()) {
                         auto current=read();
                         if (auto model=current.model()) {
                             auto image=vc::cover(config.port,*model);
                             update([&](View& v){v.image=std::move(image);});
                         }
                     }
-                    update([&](View& v){v.progress.phase=mode==Job::Apply?"applied":"probed";});
+                    update([&](View& v){v.progress.phase=(mode==Job::Apply || mode==Job::Embedder)?"applied":"probed";});
                 }
             } catch (const std::exception& ex) {
                 const std::string message=ex.what();
-                reconnect=mode==Job::Probe && !cancel.load() &&
-                    (message.find("WinHTTP")!=std::string::npos || message=="VCC Worker not ready" ||
-                     message=="Stale VCC telemetry") && std::chrono::steady_clock::now()<retryUntil;
                 update([&](View& v){
                     v.progress.phase="stopped";
                     if (mode==Job::Library) {
@@ -441,7 +574,9 @@ struct Controller {
                         v.error=cancel.load()?"operation_cancelled":uncertain?"transfer_interrupted":message;
                         if (v.form.action==LibraryAction::Download || v.form.action==LibraryAction::Export)
                             v.form.action=LibraryAction::Edit;
-                    } else if (mode==Job::Apply) {
+                    } else if (mode==Job::Embedder && message.find("embedder_")!=std::string::npos) {
+                        v.error=message;
+                    } else if (mode==Job::Apply || mode==Job::Embedder) {
                         v.connection={};v.image.reset();
                         v.error=std::string(tr("设置可能部分生效，请按 F5 重新读取。"))+ex.what();
                     } else if (!cancel.load()) {
@@ -458,15 +593,6 @@ struct Controller {
                 command.reset();
             });
             if (mode==Job::Live) { recorder.stop(); requestUpdate(); }
-            if (reconnect) {
-                // Only retry a read-only probe. No replay of a user action.
-                std::unique_lock lock(mutex);
-                if (!retry.wait_for(lock,std::chrono::seconds(3),[this]{return cancel.load();})) {
-                    retryDue=true;
-                    lock.unlock();
-                    requestUpdate();
-                }
-            }
         });
     }
     void preview(int slot) {
@@ -478,7 +604,7 @@ struct Controller {
 };
 Controller client;
 
-enum class Panel { None, Close, Details, Keys };
+enum class Panel { None, Preferences, Close, Details, Keys, About, Embedder };
 struct Anchor { float x=0,y=0,w=0,h=0; };
 struct ChoiceList {
     std::vector<std::string> items;
@@ -493,6 +619,9 @@ struct ChoiceList {
     bool open() const { return !items.empty(); }
 };
 struct Overlay {
+    int notice=0, page=0;
+    std::shared_ptr<core::render::ImageStream> aboutLogo;
+    std::string embedder;
     Panel panel=Panel::None;
     Anchor anchor;
     ChoiceList menu;
@@ -506,6 +635,7 @@ struct Overlay {
         else {
             if(panel==Panel::Keys && client.hotkeys) client.hotkeys->editing(false);
             panel=Panel::None;
+            aboutLogo.reset();
             error.clear();
         }
         requestUpdate();
@@ -515,6 +645,8 @@ struct Overlay {
         if(panel!=Panel::None) dismiss();
         client.editing=false;
         panel=next;
+        if(next==Panel::About) aboutLogo=vc::brand();
+        notice=page=0;
         remember=false;
         close=vc::CloseAction::Tray;
         error.clear();
@@ -536,6 +668,10 @@ struct Overlay {
         using K=eui::InputKey;
         if(!active()) return false;
         if(key.key==K::Escape && key.action==eui::KeyAction::Press) dismiss();
+        else if(panel==Panel::About && !menu.open()) {
+            if(key.key==K::PageDown || key.key==K::Right) ++page;
+            if(key.key==K::PageUp || key.key==K::Left) page=std::max(0,page-1);
+        }
         else if(menu.open()) {
             switch(key.key) {
             case K::Up: menu.move(menu.current-1); break;
@@ -607,6 +743,7 @@ void onKey(const eui::KeyEvent& key) {
                 c.port += char('0' + int(key.key) - int(K::Numpad0));
         }
         if (oldPort != c.port) {
+            c.invalidateProbe();
             c.update([](View& v){v.progress={};v.connection={};v.image.reset();v.draft={};v.selected=-1;v.requestedEngine.clear();v.error.clear();});
         }
     }
@@ -645,9 +782,29 @@ void captureWindow(GLFWwindow* window) {
     glfwGetWindowSize(window,&b.width,&b.height);
 }
 
+vc::WindowFrame frame;
+bool systemDark=false;
+void refreshSystemTheme() {
+    DWORD light=1, size=sizeof(light);
+    const bool dark=RegGetValueW(HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        L"AppsUseLightTheme",RRF_RT_REG_DWORD,nullptr,&light,&size)==ERROR_SUCCESS && light==0;
+    if(systemDark!=dark) {
+        systemDark=dark;
+        if(client.desktop.theme==vc::ThemeMode::System) requestUpdate();
+    }
+}
+std::shared_ptr<core::render::ImageStream> logo;
 void startWindow() {
     auto* window=glfwGetCurrentContext();
-    if (window) glfwSetDropCallback(window,dropFile);
+    if (window) {
+        logo=vc::brand();
+        frame.themeChanged=refreshSystemTheme;
+        refreshSystemTheme();
+        glfwSetDropCallback(window,dropFile);
+        if(!frame.attach(glfwGetWin32Window(window)))
+            glfwSetWindowAttrib(window,GLFW_DECORATED,GLFW_TRUE);
+    }
 #ifdef VC_RENDER_FIXTURE
     return; // No settings, device queries or network I/O in the framebuffer test.
 #endif
@@ -699,9 +856,9 @@ void startWindow() {
             glfwGetMonitorWorkarea(monitors[i],&x,&y,&w,&h);
             if (b.x+100<=x || b.x>=x+w-100 || b.y<y || b.y>=y+h-60) continue;
             b.width=std::min(w,b.width);
-            b.height=std::min(std::max(1,h-48),b.height);
+            b.height=std::min(std::max(1,h),b.height);
             glfwSetWindowPos(window,std::clamp(b.x,x,x+w-b.width),
-                             std::clamp(b.y,y+32,std::max(y+32,y+h-b.height)));
+                             std::clamp(b.y,y,std::max(y,y+h-b.height)));
             glfwSetWindowSize(window,b.width,b.height);
             break;
         }
@@ -832,12 +989,40 @@ void selectEndpoint(std::string& id, bool capture, bool optional) {
 constexpr Color rgb(unsigned n) {
     return {((n>>16)&255)/255.f, ((n>>8)&255)/255.f, (n&255)/255.f, 1};
 }
-constexpr auto canvas=rgb(0xf5f6fa), paper=rgb(0xffffff), ink=rgb(0x1b2037), muted=rgb(0x5c657f);
-constexpr auto line=rgb(0xe0e3ee), accent=rgb(0x6045df), tint=rgb(0xf0edff);
-constexpr auto green=rgb(0x087957), red=rgb(0xb32e49), subtle=rgb(0xf7f8fc);
+// The palette is only used on the UI thread. Keep the brand bar dark in both modes.
+struct Palette {
+    bool dark;
+    Color canvas=rgb(dark?0x101b26:0xf2f7fc);
+    Color paper=rgb(dark?0x192836:0xffffff);
+    Color ink=rgb(dark?0xeff6ff:0x142e47);
+    Color muted=rgb(dark?0xacbfd0:0x536b81);
+    Color line=rgb(dark?0x324a5d:0xdce8f1);
+    Color accent=rgb(dark?0x67e8f2:0x00788a);
+    Color tint=rgb(dark?0x164555:0xdff6f8);
+    Color green=rgb(dark?0x60dfbc:0x087957);
+    Color red=rgb(dark?0xff8da4:0xb32e49);
+    Color subtle=rgb(dark?0x122131:0xf2f8fc);
+    Color disabled=rgb(dark?0x273947:0xe7edf3);
+    Color onSolid=rgb(dark?0x092536:0xffffff);
+    Color hover=rgb(dark?0x254b60:0xd6f2f7);
+    Color pressed=rgb(dark?0x285a6e:0xbfe8ef);
+    Color primaryHover=rgb(dark?0x9ff6fc:0x006476);
+    Color primaryPressed=rgb(dark?0x44c5d2:0x005565);
+    Color dangerHover=rgb(dark?0xffb0c0:0x99203c);
+    Color dangerPressed=rgb(dark?0xf57992:0x802039);
+    Color dangerTile=rgb(dark?0x462939:0xffeff3);
+    Color successTile=rgb(dark?0x143e39:0xe5f8f0);
+    Color drop=rgb(dark?0x102332:0xedf9fc);
+};
+constexpr Palette lightPalette{false}, darkPalette{true};
+Palette palette=lightPalette;
+constexpr auto white=rgb(0xffffff);
 
 std::string userError(const std::string& error) {
     auto has=[&](const char* term){return error.find(term)!=std::string::npos;};
+    if (has("embedder_failed")) return tr("嵌入器验证失败，已保留原设置");
+    if (has("embedder_incompatible")) return tr("嵌入器维度不兼容或缺少权重");
+    if (has("embedder_inactive")) return tr("请先停止服务端音频并关闭直通模式");
     if (has("Previous model could not be restored")) return tr("回退失败，已停止输出。按 F5 重新检查模型");
     if (has("VCC rejected setting") || has("VCC backend error")) return tr("服务端未能加载模型或参数");
     if (has("new destination")) return tr("请指定尚不存在的新文件或文件夹");
@@ -929,18 +1114,19 @@ std::string stateText(const View& v) {
 }
 
 using Action=std::function<void()>;
-enum class Style { Plain, Outline, Primary, Soft, Danger, Selected };
+constexpr auto navy=rgb(0x10253d), mint=rgb(0x67e8f2), navActive=rgb(0x134961);
+enum class Style { Plain, Outline, Primary, Soft, Danger, Selected, Nav, Current };
 struct Layout {
     eui::Ui& ui;
     float s, left, top;
     void box(const std::string& id,float x,float y,float w,float h,Color fill,float r=0,bool stroke=false) {
         auto b=ui.rect(id);
         b.position(left+x*s,top+y*s).size(w*s,h*s).color(fill).radius(r*s);
-        if(stroke) b.border(s,line);
+        if(stroke) b.border(s,palette.line);
         b.build();
     }
     void text(const std::string& id,float x,float y,float w,float h,const std::string& value,
-              float size=15,Color color=ink,int weight=400,int align=0) {
+              float size=15,Color color=palette.ink,int weight=400,int align=0) {
         ui.text(id).position(left+x*s,top+y*s).size(w*s,h*s).text(value)
           .horizontalAlign(align==1?eui::HorizontalAlign::Center:align==2?eui::HorizontalAlign::Right:eui::HorizontalAlign::Left)
           .verticalAlign(eui::VerticalAlign::Center).fontSize(size*s*1.13f).fontWeight(weight).color(color)
@@ -954,17 +1140,21 @@ struct Layout {
     void button(const std::string& id,float x,float y,float w,float h,const std::string& title,Action fn,
                 bool enabled=true,Style style=Style::Outline,const std::string& name={}) {
         const bool solid=style==Style::Primary || style==Style::Danger;
-        const bool selected=style==Style::Selected;
-        Color bg=style==Style::Danger?red:solid?accent:style==Style::Soft?tint:style==Style::Plain?canvas:paper;
-        Color fg=solid?paper:selected || style==Style::Soft?accent:style==Style::Plain?muted:ink;
-        if (!enabled && !selected && style!=Style::Soft) {bg=rgb(0xe9ebf3);fg=muted;}
-        if (style==Style::Plain && (id=="file" || id=="live" || id=="studio")) bg=rgb(0xe9ebf3);
+        const bool selected=style==Style::Selected || style==Style::Current;
+        const bool nav=style==Style::Nav || style==Style::Current;
+        Color bg=style==Style::Danger?palette.red:solid?palette.accent:style==Style::Soft?palette.tint:style==Style::Plain?palette.canvas:palette.paper;
+        Color fg=solid?palette.onSolid:selected || style==Style::Soft?palette.accent:style==Style::Plain?palette.muted:palette.ink;
+        if (!enabled && !selected && style!=Style::Soft) {bg=palette.disabled;fg=palette.muted;}
+        if(nav) {
+            bg=selected?navActive:navy;
+            fg=selected?mint:enabled?rgb(0xdcebf2):rgb(0x88a0b2);
+        }
         auto b=ui.rect(id);
         b.position(left+x*s,top+y*s).size(w*s,h*s).radius(9*s)
-         .states(bg,!enabled?bg:style==Style::Danger?rgb(0x99203c):solid?rgb(0x4b31c5):rgb(0xe9e5ff),
-                    !enabled?bg:solid?rgb(0x4123ac):rgb(0xded7ff))
+         .states(bg,!enabled?bg:nav?rgb(0x1a3c55):style==Style::Danger?palette.dangerHover:solid?palette.primaryHover:palette.hover,
+                    !enabled?bg:nav?navActive:style==Style::Danger?palette.dangerPressed:solid?palette.primaryPressed:palette.pressed)
          .accessible(eui::AccessibleRole::Button,name.empty()?title:name).accessibleSelected(selected);
-        if (style==Style::Outline || selected) b.border(s,line);
+        if (style==Style::Outline || (selected && !nav)) b.border(s,palette.line);
         const Anchor anchor{left+x*s,top+y*s,w*s,h*s};
         if(enabled) b.cursor(eui::CursorShape::Hand).onClick([fn,anchor]{
             overlay.anchor=anchor;
@@ -973,7 +1163,8 @@ struct Layout {
             requestUpdate();
         });
         b.build();
-        text(id+".label",x+4,y,w-8,h,title,solid?18:16,fg,solid||selected?650:500,1);
+        if(style==Style::Current) box(id+".marker",x+w/2-10,y+h-3,20,3,mint,1.5f);
+        text(id+".label",x+4,y,w-8,h,title,nav?14:solid?18:16,fg,solid||selected?650:500,1);
     }
 };
 
@@ -994,8 +1185,12 @@ void waveform(Layout& l,float x,float y,float w,bool compact) {
         const float b=std::exp(-std::pow((edge-.26f)/.043f,2.f));
         const float h=3+(compact?.58f:1.f)*(106*a+35*b)*(.61f+.29f*std::sin(i*1.71f)+.1f*std::cos(i*.63f));
         const float m=.88f*a+.3f*b;
-        l.box("wave."+std::to_string(i),x+t*w-1.6f,y-h/2,3.2f,h,
-              Color{.85f-.34f*m,.82f-.46f*m,.995f-.07f*m,1},1.6f);
+        const Color wave=palette.dark
+            ? (t<.5f?Color{.39f+.68f*m,.23f+.21f*m,.36f+.24f*m,1}
+                    :Color{.08f+.19f*m,.31f+.61f*m,.41f+.62f*m,1})
+            : (t<.5f?Color{1.f,.84f-.50f*m,.87f-.37f*m,1}
+                    :Color{.67f-.72f*m,.92f-.21f*m,.96f-.18f*m,1});
+        l.box("wave."+std::to_string(i),x+t*w-1.6f,y-h/2,3.2f,h,wave,1.6f);
     }
 }
 
@@ -1014,32 +1209,32 @@ void files(Layout& l,float w,const View& v) {
     const bool idle=!v.running;
     auto& o=client.options;
     const bool empty=o.source.empty();
-    l.box("source",0,0,w,256,paper,17,true);
-    l.text("source.title",22,12,132,38,tr("输入音频"),20,ink,650);
-    l.text("privacy",158,12,w-180,38,tr("不使用麦克风和扬声器"),14,muted,400,2);
+    l.box("source",0,0,w,256,palette.paper,17,true);
+    l.text("source.title",22,12,132,38,tr("输入音频"),20,palette.ink,650);
+    l.text("privacy",158,12,w-180,38,tr("不使用麦克风和扬声器"),14,palette.muted,400,2);
     auto zone=l.ui.rect("drop");
     zone.position(l.left+18*l.s,l.top+60*l.s).size((w-36)*l.s,178*l.s).radius(12*l.s)
-        .states(rgb(0xf3f1ff),idle?rgb(0xedeaff):tint,tint);
+        .states(palette.drop,idle?palette.hover:palette.tint,palette.tint);
     if (idle) zone.cursor(eui::CursorShape::Hand).onClick([]{chooseFile(false);})
                   .focusable(false).accessibleHidden();
     zone.build();
     const bool compact=!empty || w<500;
     waveform(l,34,compact?102:125,w-68,compact);
-    l.icon("audio.file",w/2-20,80,40,filePath,accent);
-    l.text("drop.hint",28,131,w-56,34,empty?tr("拖入 WAV 音频"):o.source.filename().u8string(),19,ink,650,1);
+    l.icon("audio.file",w/2-20,80,40,filePath,palette.accent);
+    l.text("drop.hint",28,131,w-56,34,empty?tr("拖入 WAV 音频"):o.source.filename().u8string(),19,palette.ink,650,1);
     l.button("choose",w/2-70,175,140,40,empty?tr("选择文件"):tr("更换文件"),[]{chooseFile(false);},idle,
              empty?Style::Primary:Style::Outline);
-    l.box("output",0,272,w,148,paper,17,true);
-    l.text("output.title",22,281,114,38,tr("保存位置"),18,ink,650);
-    l.text("format",142,281,w-164,38,tr("WAV   /   48 kHz   /   单声道"),14,muted,400,2);
-    l.box("folder",22,332,40,40,subtle,10);
-    l.icon("folder.icon",31,341,22,folderPath,muted);
-    l.text("destination",74,325,w-202,26,empty?tr("默认保存到原文件夹"):o.destination.filename().u8string(),16,ink,550);
-    l.text("location",74,351,w-202,24,empty?tr("选择音频后可更改路径"):o.destination.parent_path().u8string(),14,muted);
+    l.box("output",0,272,w,148,palette.paper,17,true);
+    l.text("output.title",22,281,114,38,tr("保存位置"),18,palette.ink,650);
+    l.text("format",142,281,w-164,38,tr("WAV   /   48 kHz   /   单声道"),14,palette.muted,400,2);
+    l.box("folder",22,332,40,40,palette.subtle,10);
+    l.icon("folder.icon",31,341,22,folderPath,palette.muted);
+    l.text("destination",74,325,w-202,26,empty?tr("默认保存到原文件夹"):o.destination.filename().u8string(),16,palette.ink,550);
+    l.text("location",74,351,w-202,24,empty?tr("选择音频后可更改路径"):o.destination.parent_path().u8string(),14,palette.muted);
     if (v.progress.phase=="complete")
         l.button("reveal",w-112,331,90,38,tr("定位文件"),revealOutput,idle,Style::Soft);
     else l.button("save.as",w-112,331,90,38,tr("另存为"),[]{chooseFile(true);},idle&&!empty);
-    l.text("file.safe",22,384,w-44,24,tr("自动保留尾音，已有文件不会被覆盖"),14,muted);
+    l.text("file.safe",22,384,w-44,24,tr("自动保留尾音，已有文件不会被覆盖"),14,palette.muted);
 }
 
 
@@ -1061,21 +1256,26 @@ void chooseGain(float& gain) {
     menuChoice(std::move(choices),selected,[&gain](int i){setPercent(gain,presets[i]);});
 }
 
+std::vector<std::string> closeChoices() {
+    return {tr("每次询问"),tr("最小化到系统托盘"),tr("退出客户端")};
+}
+
+void chooseCloseAction() {
+    if (!client.tray) return;
+    menuChoice(closeChoices(),static_cast<int>(client.desktop.closeAction),[](int choice) {
+        client.tray->setAction(static_cast<vc::CloseAction>(choice));
+    });
+}
+
 void routes(Layout& l,float w,const View& v) {
     auto& o=client.options;
     const bool idle=!v.running;
-    l.box("routes",0,0,w,420,paper,17,true);
-    l.text("routes.title",22,12,119,40,tr("音频设备"),20,ink,650);
+    l.box("routes",0,0,w,420,palette.paper,17,true);
+    l.text("routes.title",22,12,119,40,tr("音频设备"),20,palette.ink,650);
     l.button("config.menu",w-217,14,98,36,tr("配置管理"),[]{
-        menuChoice({tr("导入旧设备配置…"),tr("导出设备副本…"),tr("打开配置目录"),tr("关闭窗口时")},-1,[](int item){
-            if (item==3 && client.tray) {
-                using A=vc::CloseAction;
-                const auto selected=client.desktop.closeAction;
-                menuChoice({tr("每次询问"),tr("最小化到系统托盘"),tr("退出客户端")},
-                                            selected==A::Ask?0:selected==A::Tray?1:2,[](int choice){
-                    client.tray->setAction(choice==0?A::Ask:choice==1?A::Tray:A::Exit);
-                });
-            }
+        menuChoice({tr("导入旧设备配置…"),tr("导出设备副本…"),tr("打开配置目录"),tr("关闭窗口时"),tr("客户端设置")},-1,[](int item){
+            if (item==3) chooseCloseAction();
+            if (item==4) overlay.begin(Panel::Preferences);
             if (item==0 || item==1) profile(item==1);
             if (item==2) {
                 try {
@@ -1095,8 +1295,8 @@ void routes(Layout& l,float w,const View& v) {
         auto& gain=i==0?o.inGain:i==1?o.outGain:o.monitorGain;
         const std::string title=i==0?tr("麦克风"):i==1?tr("主输出"):tr("耳机监听");
         const bool on=i!=2 || !id.empty();
-        l.icon(key+".icon",22,y+5,20,i==0?micPath:i==1?speakerPath:headsetPath,accent);
-        l.text(key+".title",50,y,103,30,title,17,ink,600);
+        l.icon(key+".icon",22,y+5,20,i==0?micPath:i==1?speakerPath:headsetPath,palette.accent);
+        l.text(key+".title",50,y,103,30,title,17,palette.ink,600);
         if(i==2) {
             l.button("dry",w-193,y-2,82,32,tr("原声"),[]{client.options.dry=true;},idle&&on,
                      o.dry&&on?Style::Soft:Style::Outline,tr("监听原声"));
@@ -1107,21 +1307,21 @@ void routes(Layout& l,float w,const View& v) {
             const auto db=[](float rms){return int(std::clamp(20.f*std::log10(std::max(.0001f,rms)),-80.f,0.f));};
             const float left=136, width=w-left-117;
             l.text("in.level",left,y-4,width,22,std::to_string(db(meter.inputRms))+" dB"+
-                  (meter.threshold>0?(meter.gateOpen?tr("  通"):tr("  静音")):""),13,muted);
-            l.box("in.track",left,y+21,width,5,line,2);
-            l.box("in.value",left,y+21,std::max(1.f,width*(80+db(meter.inputRms))/80),5,meter.gateOpen?green:muted,2);
-            if(meter.threshold>0) l.box("in.threshold",left+width*(80+db(meter.threshold))/80,y+18,2,11,red);
+                  (meter.threshold>0?(meter.gateOpen?tr("  通"):tr("  静音")):""),13,palette.muted);
+            l.box("in.track",left,y+21,width,5,palette.line,2);
+            l.box("in.value",left,y+21,std::max(1.f,width*(80+db(meter.inputRms))/80),5,meter.gateOpen?palette.green:palette.muted,2);
+            if(meter.threshold>0) l.box("in.threshold",left+width*(80+db(meter.threshold))/80,y+18,2,11,palette.red);
             l.button("calibrate",w-107,y-3,86,33,meter.calibrating?tr("请安静"):tr("校准"),[]{
                 if(client.control) client.control->requestCalibration();
             },!meter.calibrating,Style::Soft,tr("安静一秒，按底噪校准噪声门"));
         } else {
-            l.text(key+".hint",153,y,w-175,30,i?(v.progress.passthrough?tr("直通已开启"):tr("将变声发送至此设备")):tr("选择声音来源"),14,muted,400,2);
+            l.text(key+".hint",153,y,w-175,30,i?(v.progress.passthrough?tr("直通已开启"):tr("将变声发送至此设备")):tr("选择声音来源"),14,palette.muted,400,2);
         }
         const auto name=endpointName(v,id,i==0,i==2);
         l.button(key+".select",22,y+38,w-220,43,"",[&id,i]{selectEndpoint(id,i==0,i==2);},idle,
                  Style::Outline,title+" "+name);
-        l.text(key+".value",35,y+38,w-268,43,name,15,on&&!id.empty()?ink:muted);
-        l.icon(key+".arrow",w-228,y+51,17,"M6 9l6 6 6-6",muted);
+        l.text(key+".value",35,y+38,w-268,43,name,15,on&&!id.empty()?palette.ink:palette.muted);
+        l.icon(key+".arrow",w-228,y+51,17,"M6 9l6 6 6-6",palette.muted);
         const int percent=gainPercent(gain);
         const auto label=on?std::to_string(percent)+"%":"—";
         l.button(key+".minus",w-182,y+39,39,41,"−",[&gain]{setPercent(gain,gainPercent(gain)-5);},
@@ -1130,11 +1330,11 @@ void routes(Layout& l,float w,const View& v) {
                  (idle||v.streaming)&&on,Style::Soft,title+tr("音量 ")+label+tr("，选择预设"));
         l.button(key+".plus",w-61,y+39,39,41,"+",[&gain]{setPercent(gain,gainPercent(gain)+5);},
                  (idle||v.streaming)&&on&&gain<vc::maxGain,Style::Outline,tr("提高")+title+tr("音量"));
-        if(i<2) l.box(key+".line",22,y+96,w-44,1,line);
+        if(i<2) l.box(key+".line",22,y+96,w-44,1,palette.line);
     }
     const bool boosted=o.inGain>1 || o.outGain>1 || (!o.monitor.empty() && o.monitorGain>1);
     l.text("safety",22,382,w-44,26,boosted?tr("超过 100% 可能削波失真，请先调低设备音量"):
-           idle||v.streaming?tr("点百分比选预设，建议从低音量开始监听"):tr("停止变声后可调整音量"),14,boosted?red:muted);
+           idle||v.streaming?tr("点百分比选预设，建议从低音量开始监听"):tr("停止变声后可调整音量"),14,boosted?palette.red:palette.muted);
 }
 
 void edit(const std::function<void(vc::Tuning&)>& fn) {
@@ -1235,8 +1435,8 @@ void studio(Layout& l,float w,const View& v) {
     const bool idle=!v.running || v.adjustable(), pending=v.switching();
     const bool canEdit=idle && m && !pending && h.ready && h.tuningAvailable && !h.busy && !h.passthrough;
     const float side=std::clamp(w*.395f,302.f,380.f), x=side+18, rw=w-x;
-    l.box("library",0,0,side,420,paper,17,true);
-    l.text("library.title",20,13,158,38,tr("我的模型"),20,ink,650);
+    l.box("library",0,0,side,420,palette.paper,17,true);
+    l.text("library.title",20,13,158,38,tr("我的模型"),20,palette.ink,650);
     auto count=h.catalog?h.catalog->models.size():0;
     l.button("manage",side-134,14,114,36,tr("模型管理"),[]{
         client.managing=true;
@@ -1245,38 +1445,38 @@ void studio(Layout& l,float w,const View& v) {
     auto pick=[&](int i,float left,float y,float width,const std::string& name,bool enabled) {
         auto key="pick"+std::to_string(i);
         l.button(key,left,y,width,40,"",[i]{selectSetting(i);},enabled,Style::Outline,name);
-        l.text(key+".name",left+12,y,width-44,40,name,16,enabled?ink:muted,500);
-        l.icon(key+".arrow",left+width-30,y+11,18,"M6 9l6 6 6-6",muted);
+        l.text(key+".name",left+12,y,width-44,40,name,16,enabled?palette.ink:palette.muted,500);
+        l.icon(key+".arrow",left+width-30,y+11,18,"M6 9l6 6 6-6",palette.muted);
     };
     std::string name=m?"#"+std::to_string(m->slot)+"   "+(m->name.empty()?m->modelFile:m->name):tr("暂无可选模型");
     pick(0,20,60,side-40,name,idle&&count>0);
-    l.box("cover",20,124,88,88,tint,14);
+    l.box("cover",20,124,88,88,palette.tint,14);
     if (v.image) l.ui.image("art").stream(v.image).position(l.left+20*l.s,l.top+124*l.s)
          .size(88*l.s,88*l.s).cover().radius(14*l.s).build();
-    else l.icon("model.wave",39,143,50,"M3 10v4 M7.5 6v12 M12 3v18 M16.5 8v8 M21 10v4",accent);
+    else l.icon("model.wave",39,143,50,"M3 10v4 M7.5 6v12 M12 3v18 M16.5 8v8 M21 10v4",palette.accent);
     const bool beatrice=m&&m->beatrice();
     const auto target=v.targetBackend();
     const bool compatible=m&&(m->supportsBackend(target)||(m->descriptor.playbackOnly&&!pending&&h.ready));
-    l.text("format",122,122,side-142,30,m?modelFormat(*m):"—",17,ink,600);
+    l.text("format",122,122,side-142,30,m?modelFormat(*m):"—",17,palette.ink,600);
     const auto version=m&&!m->descriptor.version.empty()?" · "+m->descriptor.version:"";
-    l.text("sample",122,153,side-142,27,m&&m->samplingRate?std::to_string(m->samplingRate)+" Hz"+version:"—",15,muted);
-    l.text("backends",122,182,side-142,27,m?backendLabel(*m):"—",15,m&&!compatible?red:muted);
-    l.text("weights",20,219,side-40,28,beatrice?m->modelFile:m?(m->indexFile.empty()?tr("无索引"):tr("已配索引"))+" · "+m->modelFile:"",14,muted);
-    l.box("library.rule",20,258,side-40,1,line);
-    l.text("gpu.title",20,268,side-40,33,beatrice?tr("推理引擎"):tr("推理设备"),16,ink,600);
+    l.text("sample",122,153,side-142,27,m&&m->samplingRate?std::to_string(m->samplingRate)+" Hz"+version:"—",15,palette.muted);
+    l.text("backends",122,182,side-142,27,m?backendLabel(*m):"—",15,m&&!compatible?palette.red:palette.muted);
+    l.text("weights",20,219,side-40,28,beatrice?m->modelFile:m?(m->indexFile.empty()?tr("无索引"):tr("已配索引"))+" · "+m->modelFile:"",14,palette.muted);
+    l.box("library.rule",20,258,side-40,1,palette.line);
+    l.text("gpu.title",20,268,side-40,33,beatrice?tr("推理引擎"):tr("推理设备"),16,palette.ink,600);
     std::string device=d.gpu<0?"CPU":"GPU "+std::to_string(d.gpu);
     if(h.catalog) for(auto& gpu:h.catalog->gpus) if(gpu.id==d.gpu && gpu.id>=0) device+="   "+gpu.name;
     if(beatrice) {
         const bool dual=vc::isBeatriceBackend(h.beatricePreference)&&m->supportsBackend("beatrice")&&m->supportsBackend("beatrice-open");
         if(dual) pick(5,20,305,side-40,beatriceLabel(target),idle&&!h.busy&&!h.passthrough);
-        else l.text("cpu",20,305,side-40,40,compatible?beatriceLabel(target):"—",17,ink,550);
+        else l.text("cpu",20,305,side-40,40,compatible?beatriceLabel(target):"—",17,palette.ink,550);
     }
     else pick(1,20,305,side-40,h.tuningAvailable&&!pending?device:"—",canEdit&&h.catalog&&!h.catalog->gpus.empty());
     l.text("state",20,362,side-40,35,v.running||!v.error.empty()?stateText(v):
            m&&!compatible?tr("当前后端不支持此模型"):m&&pending?tr("待切换，参数将重新读取"):v.progress.phase=="applied"?(v.progress.commandError.empty()?tr("已应用并核对设置"):tr("已恢复原设置")):stateText(v),
-           15,!v.error.empty()||(m&&!compatible)?red:h.ready&&!pending?green:muted,550);
-    l.box("settings",x,0,rw,420,paper,17,true);
-    l.text("tuning",x+20,13,165,38,tr("变声参数"),20,ink,650);
+           15,!v.error.empty()||(m&&!compatible)?palette.red:h.ready&&!pending?palette.green:palette.muted,550);
+    l.box("settings",x,0,rw,420,palette.paper,17,true);
+    l.text("tuning",x+20,13,165,38,tr("变声参数"),20,palette.ink,650);
     l.button("undo",w-129,14,109,35,tr("撤销修改"),[]{
         auto current=client.read();
         if(current.switching()) client.preview(current.connection.slot);
@@ -1290,7 +1490,7 @@ void studio(Layout& l,float w,const View& v) {
         const bool supported=i==0?parameter("pitch"):i==1?parameter("index"):parameter("protect")&&d.indexRatio>0;
         const std::string title=i==0?tr("音调 · 半音"):i==1?tr("索引混合"):tr("辅音保护");
         const std::string key="adjust"+std::to_string(i);
-        l.text(key+".name",x+20,y,rw-194,38,title,16,supported?ink:muted);
+        l.text(key+".name",x+20,y,rw-194,38,title,16,supported?palette.ink:palette.muted);
         for(int delta:{-1,1}) {
             l.button(key+(delta<0?"-":"+"),w-(delta<0?176:60),y,40,38,delta<0?"−":"+",
                 [i,n,delta]{edit([=](auto& t){
@@ -1302,14 +1502,14 @@ void studio(Layout& l,float w,const View& v) {
                     if (i==2) t.protect=std::clamp(n+5*delta,0,50)/100.;
                 });},canEdit&&supported&&(delta<0?n>lo:n<hi),Style::Outline,(delta<0?tr("降低"):tr("提高"))+title);
         }
-        l.text(key+".value",w-136,y,76,38,supported?(i==0&&n>0?"+":"")+std::to_string(n)+(i?"%":""):"—",17,ink,550,1);
+        l.text(key+".value",w-136,y,76,38,supported?(i==0&&n>0?"+":"")+std::to_string(n)+(i?"%":""):"—",17,palette.ink,550,1);
     }
     if(beatrice) {
         const bool valid=parameter("speaker")&&d.speaker>=0&&d.speaker<int(m->speakers.size());
         l.text("speaker",x+20,122,113,40,tr("说话人"),16);
         pick(4,x+133,122,rw-153,valid?m->speakers[d.speaker]:"—",valid&&canEdit&&m->speakers.size()>1);
-        l.text("speaker.hint",x+20,169,rw-40,32,tr("说话人列表由模型提供。"),14,muted);
-        l.box("speaker.rule",x+20,231,rw-40,1,line);
+        l.text("speaker.hint",x+20,169,rw-40,32,tr("说话人列表由模型提供。"),14,palette.muted);
+        l.box("speaker.rule",x+20,231,rw-40,1,palette.line);
     } else {
         l.text("pitch",x+20,222,113,40,tr("音高提取"),16);
         pick(2,x+133,222,rw-153,parameter("detector")&&!d.f0Detector.empty()?d.f0Detector:"—",
@@ -1331,7 +1531,19 @@ void studio(Layout& l,float w,const View& v) {
     const auto advice=m&&!compatible?tr("请选择兼容的模型"):
         pending&&v.selected==h.slot?tr("切换引擎后可调整参数"):pending?tr("切换后再调整新模型参数"):
         d.indexRatio==0&&parameter("protect")?tr("启用索引混合后可调辅音保护"):tr("声音断续时，请尝试更长的分块");
-    l.text("advice",x+20,374,rw-40,36,advice,14,muted);
+    if(m && !beatrice && m->canOverride && !pending && h.backend=="legacy") {
+        const auto title=tr("嵌入器覆盖");
+        const bool fallback=m->overrideEmbedder!=m->activeOverride;
+        const auto value=fallback?tr("覆盖不可用，使用默认"):m->activeOverride.empty()?
+            tr("默认")+" · "+m->embedder:embedderName(m->activeOverride);
+        l.button("embedder",x+20,375,rw-40,36,"",[key=m->overrideEmbedder]{
+            overlay.begin(Panel::Embedder);
+            overlay.embedder=key;
+        },!v.running && canEdit && h.modelManagement,Style::Soft,title+" "+value);
+        l.text("embedder.caption",x+30,375,122,36,title,14,!v.running?palette.accent:palette.muted,600);
+        l.text("embedder.value",x+154,375,rw-204,36,value,14,fallback?palette.red:palette.ink,500,2);
+        l.icon("embedder.arrow",w-46,385,16,"M9 5l7 7-7 7",palette.accent);
+    } else l.text("advice",x+20,374,rw-40,36,advice,14,palette.muted);
 }
 
 void selectBufferLimit() {
@@ -1356,20 +1568,20 @@ void queuePlot(Layout& l,float w,const View& v,unsigned chunk) {
     const auto& bars=v.history.bars;
     const auto& observed=v.history.observed;
     const bool monitor=!client.options.monitor.empty();
-    const Color colors[]={accent,green,rgb(0xc16a18)};
+    const Color colors[]={rgb(palette.dark?0x8cb2ff:0x4480dc),palette.accent,rgb(palette.dark?0xffbd79:0xc16a18)};
     const std::size_t values[]={e.inputQueued,e.mainQueued,e.monitorQueued};
     unsigned ceiling=chunk+100;
     for(const auto& bar:bars) for(auto ms:bar) ceiling=std::max(ceiling,ms);
     ceiling=((ceiling+49)/50)*50;
-    l.text("queues",18,86,w-126,26,tr("排队峰值 · 10 秒"),14,ink,600);
-    l.text("scale",w-108,86,90,26,"0–"+std::to_string(ceiling)+" ms",13,muted,400,2);
-    l.box("plot",18,116,w-36,80,subtle,5);
+    l.text("queues",18,86,w-126,26,tr("排队峰值 · 10 秒"),14,palette.ink,600);
+    l.text("scale",w-108,86,90,26,"0–"+std::to_string(ceiling)+" ms",13,palette.muted,400,2);
+    l.box("plot",18,116,w-36,80,palette.subtle,5);
     const float step=(w-44)/float(bars.size()-1);
     const auto y=[ceiling](unsigned ms){return 192.f-72.f*ms/ceiling;};
     for (int n=1;n<5;++n)
-        l.box("grid."+std::to_string(n),22+(w-44)*n/5,120,1,72,line);
+        l.box("grid."+std::to_string(n),22+(w-44)*n/5,120,1,72,palette.line);
     if (chunk) for (int n=0;n<20;++n)
-        l.box("chunk."+std::to_string(n),22+(w-44)*n/20,y(chunk)-.75f,(w-44)/32,1.5f,muted);
+        l.box("chunk."+std::to_string(n),22+(w-44)*n/20,y(chunk)-.75f,(w-44)/32,1.5f,palette.muted);
     // Use straight segments rather than splines: no artificial peaks.
     // The wider monitor line remains visible under coincident output samples.
     for (int row=2;row>=0;--row) {
@@ -1377,7 +1589,7 @@ void queuePlot(Layout& l,float w,const View& v,unsigned chunk) {
         const bool off=row==2&&!monitor;
         const float col=(w-36)/3;
         const float x=18+row*col;
-        const auto color=off?muted:colors[row];
+        const auto color=off?palette.muted:colors[row];
         l.text(key+".title",x,198,col,21,row==0?tr("输入"):row==1?tr("主输出"):tr("监听"),13,color,500,1);
         l.text(key+".now",x,219,col,24,off?tr("关闭"):v.history.tick<0?"—":
                std::to_string((values[row]+24)/48)+" ms",15,color,600,1);
@@ -1409,32 +1621,32 @@ void bufferPanel(Layout& l,float w,const View& v) {
     const bool clearing=v.running && (p.phase=="resetting" || (client.control && client.control->pending()));
     const auto& h=v.connection;
     const auto chunk=unsigned((h.blockFrames+47)/48);
-    l.box("live.status",0,0,w,420,paper,17,true);
+    l.box("live.status",0,0,w,420,palette.paper,17,true);
     l.text("live.state",18,6,w-104,32,v.commandPending?tr("正在应用设置"):clearing?tr("正在清理缓冲"):stateText(v),18,
-           !v.error.empty()?red:active?green:ink,600);
-    l.text("clock",w-94,6,76,32,timeText(p.outputFrames),16,muted,500,2);
+           !v.error.empty()?palette.red:active?palette.green:palette.ink,600);
+    l.text("clock",w-94,6,76,32,timeText(p.outputFrames),16,palette.muted,500,2);
     const auto name=h.modelName.empty()?"#"+std::to_string(h.slot):h.modelName;
     const bool beatrice=vc::isBeatriceBackend(h.backend);
     l.text("live.model",18,36,w-(chunk?(beatrice?122:154):36),24,h.slot<0?tr("连接后显示当前模型"):
-        beatrice?beatriceLabel(h.backend):name+" / "+h.device,beatrice?13:14,muted);
+        beatrice?beatriceLabel(h.backend):name+" / "+h.device,beatrice?13:14,palette.muted);
     if (chunk) {
-        if(!beatrice) for(int i=0;i<3;++i) l.box("dash."+std::to_string(i),w-113+i*7,47,4,1.5f,muted);
-        l.text("chunk",w-109,36,91,24,tr("分块 ")+std::to_string(chunk)+" ms",13,muted,400,2);
+        if(!beatrice) for(int i=0;i<3;++i) l.box("dash."+std::to_string(i),w-113+i*7,47,4,1.5f,palette.muted);
+        l.text("chunk",w-109,36,91,24,tr("分块 ")+std::to_string(chunk)+" ms",13,palette.muted,400,2);
     }
     const int db=p.peak>0?std::max(-60,int(std::round(20*std::log10(p.peak)))):-60;
-    l.text("level.db",18,60,107,24,active&&p.peak>0?tr("电平 ")+std::to_string(db)+" dBFS":tr("变声电平"),13,muted);
+    l.text("level.db",18,60,107,24,active&&p.peak>0?tr("电平 ")+std::to_string(db)+" dBFS":tr("变声电平"),13,palette.muted);
     for(int i=0;i<25;++i) {
         float d=(w-142)/25;
         l.box("level"+std::to_string(i),126+i*d,68,d-1.5f,8,
-              active&&!clearing&&(db+60)*25>60*i?(i>22?red:i>18?rgb(0xe69c29):green):line,2);
+              active&&!clearing&&(db+60)*25>60*i?(i>22?palette.red:i>18?rgb(0xe69c29):palette.green):palette.line,2);
     }
     queuePlot(l,w,v,chunk);
     const auto drops=e.inputDropped+e.mainDropped+e.monitorDropped;
     const auto under=e.mainUnderruns+e.monitorUnderruns;
     const bool slow=p.rtf>1.;
     const auto load=p.overloaded?tr("持续过载"):slow?tr("负载偏高"):p.rtf>0?tr("正常"):tr("等待推理");
-    l.text("rtf",18,247,96,26,"RTF "+rtfText(p.rtf),15,slow||p.overloaded?red:ink,600);
-    l.text("rtf.state",107,247,w-125,26,active?load:tr("RTF 低于 1 为佳"),14,active&&(slow||p.overloaded)?red:muted,500,2);
+    l.text("rtf",18,247,96,26,"RTF "+rtfText(p.rtf),15,slow||p.overloaded?palette.red:palette.ink,600);
+    l.text("rtf.state",107,247,w-125,26,active?load:tr("RTF 低于 1 为佳"),14,active&&(slow||p.overloaded)?palette.red:palette.muted,500,2);
     const auto count=[](std::uint64_t n) {
         if (n>=1000000) return std::to_string(n/1000000)+"M";
         if (n>=10000) return std::to_string(n/1000)+"k";
@@ -1442,7 +1654,7 @@ void bufferPanel(Layout& l,float w,const View& v) {
     };
     const auto loss=drops ? tr("输入丢帧 ")+count(e.inputDropped)+tr("  输出丢帧 ")+count(e.mainDropped+e.monitorDropped)
                           : tr("丢帧 0   ·   清理 ")+count(p.resets);
-    l.text("loss",18,273,w-36,24,tr("欠载 ")+count(under)+"   ·   "+loss,13,under||drops?red:muted);
+    l.text("loss",18,273,w-36,24,tr("欠载 ")+count(under)+"   ·   "+loss,13,under||drops?palette.red:palette.muted);
     const auto& o=client.options;
     const int limit=v.running&&p.bufferLimitMs>0?p.bufferLimitMs:std::max(o.bufferLimitMs,int(chunk)+100);
     const float half=(w-44)/2;
@@ -1452,43 +1664,43 @@ void bufferPanel(Layout& l,float w,const View& v) {
     const auto threshold=std::to_string(o.bufferLimitMs)+" ms";
     l.button("auto.limit",26+half,304,half,36,threshold,selectBufferLimit,
              !v.running&&o.autoClear,Style::Outline,tr("自动清理阈值 ")+threshold);
-    if (!v.running&&o.autoClear) l.icon("auto.arrow",w-39,315,14,"M6 9l6 6 6-6",muted);
+    if (!v.running&&o.autoClear) l.icon("auto.arrow",w-39,315,14,"M6 9l6 6 6-6",palette.muted);
     const bool canClear=active&&!clearing&&!client.cancel.load();
     l.button("flush",18,348,w-36,36,clearing?tr("正在清理…"):tr("清理缓冲    F7"),[]{client.resetBuffer();},
              canClear,canClear?Style::Soft:Style::Outline);
     const std::string note=o.autoClear&&limit>o.bufferLimitMs?tr("受分块限制，实际阈值 ")+std::to_string(limit)+" ms":
         o.autoClear?tr("超过阈值自动丢弃积压，短暂静音"):tr("关闭后仍保留 3 秒保护上限");
-    l.text("flush.note",12,386,w-24,27,note,13,muted,400,1);
+    l.text("flush.note",12,386,w-24,27,note,13,palette.muted,400,1);
 }
 
 void status(Layout& l,float w,const View& v) {
     const auto& h=v.connection;
     const auto& p=v.progress;
     const bool done=p.phase=="complete", active=p.phase=="running";
-    const auto color=!v.error.empty()?red:done||active?green:ink;
-    l.box("status",0,0,w,420,paper,17,true);
-    l.text("status.title",22,12,w-44,38,tr("转换状态"),20,ink,650);
-    l.box("status.tile",20,60,w-40,88,!v.error.empty()?rgb(0xffeff3):done?rgb(0xe5f8f0):subtle,12);
+    const auto color=!v.error.empty()?palette.red:done||active?palette.green:palette.ink;
+    l.box("status",0,0,w,420,palette.paper,17,true);
+    l.text("status.title",22,12,w-44,38,tr("转换状态"),20,palette.ink,650);
+    l.box("status.tile",20,60,w-40,88,!v.error.empty()?palette.dangerTile:done?palette.successTile:palette.subtle,12);
     l.text("status.phase",36,68,w-72,36,stateText(v),20,color,650);
     const auto model=h.modelName.empty()?tr("模型 ")+std::to_string(h.slot):h.modelName;
-    l.text("model",36,103,w-72,32,!v.error.empty()?v.error:h.slot<0?tr("连接后显示当前模型"):model+"   /   "+h.device+"   /   #"+std::to_string(h.slot),14,muted);
+    l.text("model",36,103,w-72,32,!v.error.empty()?v.error:h.slot<0?tr("连接后显示当前模型"):model+"   /   "+h.device+"   /   #"+std::to_string(h.slot),14,palette.muted);
     const auto percent=done?100:p.totalFrames?int(std::min<std::uint64_t>(99,100*p.inputFrames/p.totalFrames)):0;
-    l.text("progress.title",22,163,96,30,tr("转换进度"),15,ink,550);
-    l.text("progress.value",115,163,w-137,30,done||p.totalFrames?std::to_string(percent)+"%":"—",16,done?green:accent,600,2);
-    l.box("track",22,203,w-44,8,line,4);
-    if(percent) l.box("progress",22,203,(w-44)*percent/100,8,done?green:accent,4);
+    l.text("progress.title",22,163,96,30,tr("转换进度"),15,palette.ink,550);
+    l.text("progress.value",115,163,w-137,30,done||p.totalFrames?std::to_string(percent)+"%":"—",16,done?palette.green:palette.accent,600,2);
+    l.box("track",22,203,w-44,8,palette.line,4);
+    if(percent) l.box("progress",22,203,(w-44)*percent/100,8,done?palette.green:palette.accent,4);
     auto pair=[&](int i,const std::string& title,const std::string& value) {
         auto key="metric."+std::to_string(i);
-        l.text(key,22,228+i*35,108,32,title,15,muted);
-        l.text(key+".value",122,228+i*35,w-144,32,value,15,ink,550,2);
+        l.text(key,22,228+i*35,108,32,title,15,palette.muted);
+        l.text(key+".value",122,228+i*35,w-144,32,value,15,palette.ink,550,2);
     };
     pair(0,tr("输出时长"),timeText(p.outputFrames));
     pair(1,tr("最近往返"),p.blocks?std::to_string(int(std::round(p.lastMs)))+" ms":"—");
     pair(2,tr("已处理"),p.blocks?std::to_string(p.blocks)+tr(" 块"):"—");
     pair(3,tr("处理分块"),h.blockFrames?std::to_string(h.blockFrames/48)+" ms":"—");
-    l.box("rule",22,374,w-44,1,line);
+    l.box("rule",22,374,w-44,1,palette.line);
     l.text("backend",22,379,w-44,36,h.backend.empty()?tr("本机处理  ·  48 kHz"):
-           vc::isBeatriceBackend(h.backend)?beatriceLabel(h.backend)+" / CPU / 48 kHz":"RVC   /   "+h.backend+"   /   48 kHz",14,muted);
+           vc::isBeatriceBackend(h.backend)?beatriceLabel(h.backend)+" / CPU / 48 kHz":"RVC   /   "+h.backend+"   /   48 kHz",14,palette.muted);
 }
 
 void footer(Layout& l,float w,const View& v) {
@@ -1510,8 +1722,8 @@ void footer(Layout& l,float w,const View& v) {
     else if (idle && !complete && v.error.empty() && usable)
         status=tr("已就绪    ")+h.modelName+"   ·   "+h.device+"   ·   "+std::to_string(h.blockFrames/48)+" ms";
     const bool ok=complete || streaming || (idle && usable && v.error.empty());
-    l.box("action.light",1,12,10,10,!v.error.empty()||v.progress.passthrough?red:ok?green:muted,5);
-    l.text("action.status",21,0,textWidth,34,status,17,v.progress.passthrough?red:ok?green:ink,600);
+    l.box("action.light",1,12,10,10,!v.error.empty()||v.progress.passthrough?palette.red:ok?palette.green:palette.muted,5);
+    l.text("action.status",21,0,textWidth,34,status,17,v.progress.passthrough?palette.red:ok?palette.green:palette.ink,600);
     using S=vc::Preferences::Status;
     const auto saved=c.settingsUnavailable?S::WriteError:c.prefs?c.prefs->status():S::Saved;
     const bool issue=saved==S::WriteError || saved==S::Invalid || saved==S::ReadOnly;
@@ -1575,7 +1787,7 @@ void footer(Layout& l,float w,const View& v) {
     else if(saved==S::Recovered) next=tr("已从备份恢复配置");
     else if(saved==S::Pending) next=tr("正在自动保存设置…");
     else next=c.live?tr("设置已自动保存，开始后将开启麦克风"):tr("开始时会自动检查本机服务");
-    l.text("action.hint",21,34,textWidth,30,next,15,v.error.empty()&&!issue&&v.progress.commandError.empty()?muted:red);
+    l.text("action.hint",21,34,textWidth,30,next,15,v.error.empty()&&!issue&&v.progress.commandError.empty()?palette.muted:palette.red);
     const bool liveEdit=v.streaming && c.studio;
     if(liveEdit) l.button("stop.live",w-119,6,119,52,tr("停止    Esc"),[]{client.cancel.store(true);},!c.cancel.load(),Style::Danger);
     if (!idle && !liveEdit) l.button("stop",w-201,6,201,52,c.cancel.load()?tr("正在停止"):tr("停止    Esc"),
@@ -1592,10 +1804,11 @@ void footer(Layout& l,float w,const View& v) {
 
 const DslAppConfig& dslAppConfig() {
     static const auto config = DslAppConfig{}.title("Voice Changer   /   Native")
-        .pageId("vc.native").clearColor(canvas).logicalWindowSize(940,640)
+        .pageId("vc.native").decorated(false).clearColor(lightPalette.canvas).logicalWindowSize(940,640)
         .minWindowSize(740,590).fps(30.0).onKeyEvent(onKey).onStart(startWindow).onShutdown([]{
             client.tray.reset();
             client.hotkeys.reset();
+            client.closeReader();
             client.stop();
             if(client.exportThread.joinable()) client.exportThread.join();
             client.editing=false;
@@ -1606,7 +1819,12 @@ const DslAppConfig& dslAppConfig() {
 }
 
 void compose(eui::Ui& ui,const eui::Screen& screen) {
-    if (!overlay.active() && !client.editing && !client.read().running && client.retryDue.exchange(false)) client.run(Job::Probe);
+    const auto mode=client.desktop.theme;
+    const bool dark=mode==vc::ThemeMode::Dark || (mode==vc::ThemeMode::System && systemDark);
+    if(palette.dark!=dark) palette=dark?darkPalette:lightPalette;
+    // EUI captures the clear color once at startup. Repaint the entire client area on a theme change.
+    ui.rect("window.background").size(screen.width,screen.height).color(palette.canvas).build();
+    if (!overlay.active() && !client.editing) client.publishProbe();
     const auto v=client.read();
     if (client.live&&!client.studio&&v.progress.dsp.calibrated)
         client.options.processing.gate=v.progress.dsp.threshold;
@@ -1622,31 +1840,66 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
     const float top=(screen.height-(602+extra)*s)/2;
     Layout l{ui,s,(screen.width-w*s)/2,top};
     const bool idle=!v.running;
-    l.box("logo",0,4,40,40,accent,12);
-    constexpr float bars[]={8,18,27,15,9};
-    for(int i=0;i<5;++i) l.box("logo."+std::to_string(i),8.5f+i*5,24-bars[i]/2,3,bars[i],paper,1.5f);
-    if(w>=820) l.text("brand",51,0,147,48,w<870?"VC Native":"Voice Changer",20,ink,700);
-    const float tabX=w<820?54.f:w<870?160.f:203.f;
-    const float tabWidth=std::min(116.f,(w-296-tabX)/4);
-    l.box("tabs",tabX,1,4*tabWidth+6,46,rgb(0xe9ebf3),12);
+    const float inset=std::min(24.f,top/s);
+    l.top=inset*s;
+    l.box("navigation",-l.left/s,-inset,screen.width/s,inset+58,navy);
+    if(logo) ui.image("logo").stream(logo).position(l.left-2*s,l.top-s).size(50*s,50*s).contain().build();
+    // Reserve the right end of the existing navigation row for the window controls.
+    const float buttons=w-108+(l.left/s-24), tools=w-376;
+    const bool showName=w>=876;
+    if(showName) {
+        l.text("brand",55,0,122,26,"Voice Changer",17,white,700);
+        l.text("product",55,26,122,18,"N A T I V E",12,mint,650);
+    }
+    const float tabX=showName?178.f:55.f;
+    // Keep language selection in Settings when a separate shortcut would compress the tabs.
+    const bool quickLanguage=tools-tabX>=330;
+    const float gear=tools-(quickLanguage?38.f:0.f);
+    const float tabWidth=std::min(116.f,(gear-tabX-6)/4);
     for(int i=0;i<4;++i) {
         bool selected=client.studio?(client.processing?i==3:i==2):int(client.live)==i;
         l.button(i==3?"audio":i==2?"studio":i?"live":"file",tabX+4+i*tabWidth,5,tabWidth-2,38,
                  i==3?tr("音频处理"):i==2?tr("模型设置"):i?tr("实时变声"):tr("文件变声"),
                  [i]{if(i>=2) client.settings(i==3);else client.setMode(i!=0);},
-                 (idle || (v.streaming && i!=0))&&!selected,selected?Style::Selected:Style::Plain);
+                 (idle || (v.streaming && i!=0))&&!selected,selected?Style::Current:Style::Nav);
     }
     const bool linked=!v.connection.instance.empty();
-    l.button("lang",w-279,5,46,38,client.desktop.language==0?"中":client.desktop.language==1?"JA":"EN",[]{
+    l.button("preferences",gear,5,38,38,"",[]{overlay.begin(Panel::Preferences);},true,Style::Nav,tr("客户端设置"));
+    l.icon("preferences.glyph",gear+8,13,22,
+           "M10 1.5h4l.5 2.4 1.5.6 2-1.3 2.8 2.8-1.3 2 .6 1.5 2.4.5v4l-2.4.5-.6 1.5 1.3 2-2.8 2.8-2-1.3-1.5.6-.5 2.4h-4l-.5-2.4-1.5-.6-2 1.3-2.8-2.8 1.3-2-.6-1.5-2.4-.5v-4l2.4-.5.6-1.5-1.3-2 2.8-2.8 2 1.3 1.5-.6z M15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0",mint);
+    l.button("about",gear+38,5,38,38,"",[]{overlay.begin(Panel::About);},true,Style::Nav,tr("关于与许可证"));
+    l.icon("about.glyph",gear+46,13,22,"M12 2a10 10 0 1 1 0 20a10 10 0 1 1 0-20 M12 11v6 M12 7v.4",mint);
+    if(quickLanguage) l.button("lang",tools+39,5,36,38,client.desktop.language==0?"中":client.desktop.language==1?"JA":"EN",[]{
         menuChoice({"简体中文","日本語","English"},client.desktop.language,
                    [](int choice){setLanguage(client.desktop.language=choice);});
-    },idle,Style::Outline,"Language");
+    },idle,Style::Nav,"Language");
     const bool editing=client.editing;
-    l.box("signal",w-225,20,9,9,linked?green:rgb(0x929bb2),5);
-    l.button("port",w-210,5,97,38,editing?client.port+"|":tr("端口 ")+client.port,
-             [editing]{client.editing=!editing;},idle,editing?Style::Soft:Style::Plain,tr("修改本机端口 ")+client.port);
-    l.button("probe",w-108,5,108,38,linked?tr("已连接  F5"):tr("检查连接  F5"),
-             []{client.probe();},idle,Style::Outline,tr("检查本机服务连接"));
+    l.box("signal",tools+80,20,9,9,linked?mint:rgb(0x93afbf),5);
+    l.button("port",tools+91,5,61,38,editing?client.port+"|":client.port,
+             [editing]{client.editing=!editing;},idle,editing?Style::Current:Style::Nav,tr("修改本机端口 ")+client.port);
+    l.button("probe",tools+152,5,108,38,client.probing?tr("正在连接"):linked?tr("已连接  F5"):tr("检查连接  F5"),
+             []{client.probe();},idle,Style::Nav,tr("检查本机服务连接"));
+    const HWND hwnd=glfwGetWin32Window(glfwGetCurrentContext());
+    const bool zoomed=IsZoomed(hwnd);
+    frame.layout(hwnd,screen.width,l.top+58*s,l.left+tabX*s,l.top+5*s,l.left+(tools+260)*s,
+                 l.top+43*s,l.left+buttons*s);
+    l.box("window.line",buttons-3,14,1,20,rgb(0x38505f));
+    auto caption=[&](int i,const char* title,const char* path,UINT action) {
+        const float x=buttons+2+i*37;
+        const auto id="window."+std::to_string(i);
+        ui.rect(id).position(l.left+x*s,l.top+5*s).size(36*s,38*s).radius(8*s)
+            .states(navy,i==2?rgb(0xc53a52):rgb(0x1a3c55),i==2?rgb(0x99203c):navActive)
+            .accessible(eui::AccessibleRole::Button,tr(title)).cursor(eui::CursorShape::Hand)
+            .onClick([hwnd,action]{
+                if(action==SC_CLOSE) PostMessageW(hwnd,WM_CLOSE,0,0);
+                else PostMessageW(hwnd,WM_SYSCOMMAND,action,0);
+            }).build();
+        l.icon(id+".icon",x+9,15,18,path,rgb(0xdcebf2));
+    };
+    caption(0,"最小化窗口","M5 12h14",SC_MINIMIZE);
+    caption(1,zoomed?"还原窗口":"最大化窗口",zoomed?"M8 8V4H20V16H16 M4 8H16V20H4Z":"M5 5H19V19H5Z",
+            zoomed?SC_RESTORE:SC_MAXIMIZE);
+    caption(2,"关闭窗口","M5 5L19 19 M19 5L5 19",SC_CLOSE);
     const float right=std::clamp(.34f*w,260.f,345.f);
     const float gap=18;
     l.top=top+74*s;
@@ -1669,7 +1922,7 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
         liveBar(l,w,v);
     }
     l.top=top+(518+extra)*s;
-    l.box("footer.rule",0,0,w,1,line);
+    l.box("footer.rule",0,0,w,1,palette.line);
     l.top=top+(534+extra)*s;
     footer(l,w,v);
     drawOverlays(ui,screen,s);

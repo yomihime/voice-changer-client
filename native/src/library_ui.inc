@@ -129,22 +129,22 @@ void manageModels(Layout& l,float w,const View& v) {
     const bool movable=ready&&m&&v.selected!=h.slot;
     auto slots=vacant(v);
     const float side=std::clamp(.39f*w,302.f,390.f),x=side+18,rw=w-x;
-    l.box("shelf",0,0,side,420,paper,17,true);
-    l.text("shelf.title",20,11,side-156,42,tr("模型管理"),20,ink,650);
-    l.text("shelf.count",side-134,14,114,36,std::to_string(h.catalog?h.catalog->models.size():0)+" / 500",15,muted,500,2);
+    l.box("shelf",0,0,side,420,palette.paper,17,true);
+    l.text("shelf.title",20,11,side-156,42,tr("模型管理"),20,palette.ink,650);
+    l.text("shelf.count",side-134,14,114,36,std::to_string(h.catalog?h.catalog->models.size():0)+" / 500",15,palette.muted,500,2);
     auto name=m?"#"+std::to_string(m->slot)+"   "+(m->name.empty()?m->modelFile:m->name):tr("暂无可选模型");
     l.button("list",20,68,side-40,43,"",[]{selectSetting(0);},idle&&editing&&m,Style::Outline,name);
-    l.text("list.slot",32,68,side-80,43,name,16,ink,550);
-    l.icon("list.arrow",side-50,80,18,"M6 9l6 6 6-6",muted);
-    l.box("thumb",20,132,70,70,tint,12);
+    l.text("list.slot",32,68,side-80,43,name,16,palette.ink,550);
+    l.icon("list.arrow",side-50,80,18,"M6 9l6 6 6-6",palette.muted);
+    l.box("thumb",20,132,70,70,palette.tint,12);
     if(v.image) l.ui.image("thumbnail").stream(v.image).position(l.left+20*l.s,l.top+132*l.s)
         .size(70*l.s,70*l.s).cover().radius(12*l.s).build();
-    else l.icon("thumb.placeholder",35,147,40,"M3 10v4 M8 6v12 M12 3v18 M16 6v12 M21 10v4",accent);
-    l.text("shelf.format",104,128,side-124,26,m?modelFormat(*m):"—",15,ink,550);
-    l.text("shelf.weights",104,154,side-124,26,m?m->modelFile:"—",14,muted);
+    else l.icon("thumb.placeholder",35,147,40,"M3 10v4 M8 6v12 M12 3v18 M16 6v12 M21 10v4",palette.accent);
+    l.text("shelf.format",104,128,side-124,26,m?modelFormat(*m):"—",15,palette.ink,550);
+    l.text("shelf.weights",104,154,side-124,26,m?m->modelFile:"—",14,palette.muted);
     l.text("shelf.index",104,180,side-124,26,m&&m->beatrice()?m->descriptor.version:
-           m&&!m->indexFile.empty()?m->indexFile:tr("无索引"),14,muted);
-    l.box("shelf.rule",20,222,side-40,1,line);
+           m&&!m->indexFile.empty()?m->indexFile:tr("无索引"),14,palette.muted);
+    l.box("shelf.rule",20,222,side-40,1,palette.line);
     const float col=(side-50)/2;
     bool active=ready&&m&&!m->descriptor.playbackOnly&&!modified&&editing;
     l.button("download",20,243,col,39,tr("下载权重"),[]{saveCopy(false);},active);
@@ -164,17 +164,17 @@ void manageModels(Layout& l,float w,const View& v) {
     const bool importEnabled=ready&&canImport&&!modified&&editing&&!slots.empty();
     l.button("import",precisions.empty()?20:30+col,355,precisions.empty()?side-40:col,44,tr("＋  导入模型"),newImport,
              importEnabled,importEnabled?Style::Soft:Style::Outline);
-    l.box("details",x,0,rw,420,paper,17,true);
+    l.box("details",x,0,rw,420,palette.paper,17,true);
     l.text("details.title",x+20,12,rw-156,40,converting?tr("转为 ONNX"):adding?tr("导入模型"):moving?tr("移动槽位"):removing?tr("删除模型"):tr("模型资料"),
-           20,removing?red:ink,650);
+           20,removing?palette.red:palette.ink,650);
     l.button("cancel.form",w-126,14,106,35,editing?tr("撤销修改"):tr("取消"),cancelForm,idle,Style::Soft);
     auto row=[&](int i,const std::string& label,const std::string& value,Action fn,bool on=true) {
         const float y=63+53.f*i;
         const auto id="row."+std::to_string(i);
-        l.text(id+".caption",x+20,y,105,40,label,15,muted,500);
+        l.text(id+".caption",x+20,y,105,40,label,15,palette.muted,500);
         l.button(id,x+128,y,rw-148,40,"",fn,editable&&on,Style::Outline,label+" "+value);
-        l.text(id+".value",x+140,y,rw-190,40,value,15,on?ink:muted);
-        if(on) l.icon(id+".edit",w-49,y+11,17,"M9 18l6-6-6-6",accent);
+        l.text(id+".value",x+140,y,rw-190,40,value,15,on?palette.ink:palette.muted);
+        if(on) l.icon(id+".edit",w-49,y+11,17,"M9 18l6-6-6-6",palette.accent);
     };
     if(converting) {
         row(0,tr("当前模型"),name,[]{},false);
@@ -198,18 +198,18 @@ void manageModels(Layout& l,float w,const View& v) {
                 auto wav=selectPath(tr("选择校准 WAV"),L"WAV\0*.wav\0\0");
                 if(!wav.empty()) changeForm([&](auto& form){form.calibration=wav;});
             });
-            l.text("convert.wav",x+20,268,rw-40,26,tr("16 位 PCM，单声道或立体声，16–96 kHz"),14,muted);
-            l.text("convert.length",x+20,294,rw-40,26,tr("语音 3–30 秒，最大 16 MiB"),14,muted);
-            l.text("convert.copy",x+20,320,rw-40,26,tr("保留原模型，新模型使用 Legacy。"),14,muted);
+            l.text("convert.wav",x+20,268,rw-40,26,tr("16 位 PCM，单声道或立体声，16–96 kHz"),14,palette.muted);
+            l.text("convert.length",x+20,294,rw-40,26,tr("语音 3–30 秒，最大 16 MiB"),14,palette.muted);
+            l.text("convert.copy",x+20,320,rw-40,26,tr("保留原模型，新模型使用 Legacy。"),14,palette.muted);
         } else {
-            l.text("convert.copy",x+20,233,rw-40,32,tr("原模型保留，索引和封面一并复制。"),14,muted);
-            l.text("convert.backend",x+20,270,rw-40,32,tr("新模型使用 Legacy 后端。"),14,muted);
+            l.text("convert.copy",x+20,233,rw-40,32,tr("原模型保留，索引和封面一并复制。"),14,palette.muted);
+            l.text("convert.backend",x+20,270,rw-40,32,tr("新模型使用 Legacy 后端。"),14,palette.muted);
         }
     } else if(moving||removing) {
         row(0,tr("当前模型"),name,[]{},false);
         if(moving) row(1,tr("目标空槽"),"#"+std::to_string(f.target),chooseSlot);
-        l.text("confirm.info",x+20,187,rw-40,40,removing?tr("模型会移入服务端回收目录，可手动恢复。"):tr("只移动到空槽，保留模型文件和资料。"),15,removing?red:muted);
-        l.text("confirm.file",x+20,238,rw-40,35,m?m->modelFile:"",15,ink,550);
+        l.text("confirm.info",x+20,187,rw-40,40,removing?tr("模型会移入服务端回收目录，可手动恢复。"):tr("只移动到空槽，保留模型文件和资料。"),15,removing?palette.red:palette.muted);
+        l.text("confirm.file",x+20,238,rw-40,35,m?m->modelFile:"",15,palette.ink,550);
     } else {
         row(0,tr("名称"),f.name.empty()?tr("填写名称"):f.name,editDetails);
         row(1,tr("描述"),f.description.empty()?tr("添加描述"):f.description,editDetails);
@@ -237,10 +237,10 @@ void manageModels(Layout& l,float w,const View& v) {
                 else menuChoice({tr("更换文件"),tr("移除索引")},-1,pick);
             });
             row(4,tr("目标空槽"),"#"+std::to_string(f.target),chooseSlot);
-            l.text("weight",x+20,324,rw-40,28,f.weights.filename().u8string(),14,muted);
+            l.text("weight",x+20,324,rw-40,28,f.weights.filename().u8string(),14,palette.muted);
         } else {
-            l.text("specs",x+20,237,rw-40,31,tr("封面支持 PNG、JPEG、BMP，最大 4 MB"),14,muted);
-            l.text("notes",x+20,279,rw-40,31,m&&m->beatrice()?tr("完整导出包含 ZIP、封面及参数。"):tr("完整导出包含权重、索引、封面及参数。"),14,muted);
+            l.text("specs",x+20,237,rw-40,31,tr("封面支持 PNG、JPEG、BMP，最大 4 MB"),14,palette.muted);
+            l.text("notes",x+20,279,rw-40,31,m&&m->beatrice()?tr("完整导出包含 ZIP、封面及参数。"):tr("完整导出包含权重、索引、封面及参数。"),14,palette.muted);
         }
     }
     l.button("commit",x+20,357,rw-40,43,converting?tr("确认转换"):adding?tr("确认导入"):moving?tr("确认移动"):removing?tr("确认删除"):tr("保存资料"),

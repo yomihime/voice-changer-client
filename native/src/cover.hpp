@@ -3,5 +3,6 @@
 #include "core/render/image_stream.h"
 
 namespace vc {
+std::shared_ptr<core::render::ImageStream> brand();
 std::shared_ptr<core::render::ImageStream> cover(unsigned short port, const ModelSlot&);
 }

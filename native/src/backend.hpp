@@ -36,6 +36,11 @@ struct ModelSlot {
     ModelDescriptor descriptor;
     std::vector<std::string> speakers; // Indexed by the Worker's dstId.
 
+    std::string embedder, overrideEmbedder, activeOverride;
+    int channels=0, layer=0;
+    bool projection=false, canOverride=false;
+    std::vector<std::string> embedders;
+
     bool beatrice() const { return descriptor.family == "BeatriceV2"; }
     bool supportsBackend(const std::string& backend) const;
     bool supportsParameter(const std::string& key, const std::string& backend) const;
@@ -98,6 +103,7 @@ public:
     ServerInfo importModel(const ServerInfo& expected, int slot, const std::filesystem::path& model,
         const std::filesystem::path& index = {}, const std::string& name = {},
         const std::string& description = {}, const std::filesystem::path& icon = {});
+    ServerInfo changeEmbedder(const ServerInfo& expected, const std::string& key);
     ServerInfo editModel(const ServerInfo& expected, int slot, const std::string& name,
         const std::string& description, const std::filesystem::path& icon = {}, bool removeIcon = false);
     ServerInfo moveModel(const ServerInfo& expected, int slot, int target);

@@ -170,6 +170,17 @@ void readCatalog(ServerInfo& result, const Json& info) {
             metadata(field(item, "description"), true), label(field(item, "revision"))});
         auto& entry=catalog->models.back();
         entry.descriptor = descriptor(item, entry, legacyCatalog);
+        if (!entry.beatrice()) {
+            entry.embedder=label(field(item,"embedder"));
+            entry.overrideEmbedder=label(field(item,"override_embedder"));
+            if(integer(field(item,"embChannels"),1,4096)) entry.channels=item.at("embChannels").get<int>();
+            if(integer(field(item,"embOutputLayer"),1,128)) entry.layer=item.at("embOutputLayer").get<int>();
+            entry.projection=field(item,"useFinalProj")==true;
+            entry.canOverride=field(item,"embedderOptions").is_array();
+            if(entry.canOverride) entry.embedders=labels(item.at("embedderOptions"));
+            if(field(info,"modelSlotIndex")==entry.slot)
+                entry.activeOverride=label(field(field(info,"pipelineInfo"),"activeEmbedderOverride"));
+        }
         if (entry.beatrice()) {
             const auto& speakers = field(item, "speakers");
             if (speakers.is_object() && speakers.size() <= 256) {
@@ -962,6 +973,22 @@ ServerInfo BackendClient::importModel(const ServerInfo& expected, int slot, cons
             && item->iconFile == icon.filename().u8string() && item->name == title
             && item->description == description && !item->revision.empty()
             && item->descriptor.format == format, "Model import readback failed");
+    return now;
+}
+
+ServerInfo BackendClient::changeEmbedder(const ServerInfo& expected, const std::string& key) {
+    auto prior=modelPreflight(expected,expected.slot);
+    const auto& old=*findSlot(prior,expected.slot);
+    require(prior.ready && prior.backend=="legacy" && old.canOverride && !old.beatrice() &&
+            (key.empty() || std::find(old.embedders.begin(),old.embedders.end(),key)!=old.embedders.end()),
+            "embedder_incompatible");
+    connection_->models({{"op","embedder"},{"slot",prior.slot},{"revision",old.revision},
+                         {"override_embedder",key.empty()?Json(nullptr):Json(key)}},120000);
+    auto now=probe();
+    checkWriter(expected,now);
+    auto* item=findSlot(now,expected.slot);
+    require(item && now.slot==expected.slot && now.ready && now.backend=="legacy" && item->modelFile==old.modelFile &&
+            item->overrideEmbedder==key && item->activeOverride==key, "Embedder readback failed");
     return now;
 }
 

@@ -56,14 +56,12 @@ Pixels fetch(unsigned short port,const std::wstring& path) {
     }
     return {};
 }
-}
 
-std::shared_ptr<core::render::ImageStream> cover(unsigned short port,const ModelSlot& model) {
-    auto path=resource(model);
-    if (path.empty()) return {};
-    auto bytes=fetch(port,path);
-    if (bytes.empty() || FAILED(CoInitializeEx(nullptr,COINIT_MULTITHREADED))) return {};
-    struct Cleanup { ~Cleanup(){CoUninitialize();} } cleanup;
+std::shared_ptr<core::render::ImageStream> decode(BYTE* bytes,DWORD length,UINT limit) {
+    if (!bytes || !length) return {};
+    const auto init=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+    if (FAILED(init) && init!=RPC_E_CHANGED_MODE) return {};
+    struct Cleanup { bool owns; ~Cleanup(){if(owns) CoUninitialize();} } cleanup{SUCCEEDED(init)};
     ComPtr<IWICImagingFactory> factory;
     ComPtr<IWICStream> data;
     ComPtr<IWICBitmapDecoder> decoder;
@@ -74,15 +72,15 @@ std::shared_ptr<core::render::ImageStream> cover(unsigned short port,const Model
     GUID type{};
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory)))
         || FAILED(factory->CreateStream(&data))
-        || FAILED(data->InitializeFromMemory(bytes.data(),static_cast<DWORD>(bytes.size())))
+        || FAILED(data->InitializeFromMemory(bytes,length))
         || FAILED(factory->CreateDecoderFromStream(data.Get(),nullptr,WICDecodeMetadataCacheOnDemand,&decoder))
         || FAILED(decoder->GetContainerFormat(&type))
         || (type!=GUID_ContainerFormatPng && type!=GUID_ContainerFormatJpeg && type!=GUID_ContainerFormatBmp)
         || FAILED(decoder->GetFrame(0,&frame)) || FAILED(frame->GetSize(&w,&h))
         || !w || !h || w>4096 || h>4096 || w*h>8388608) return {};
     const auto longest=std::max(w,h);
-    w=std::max(1u,w*192/longest);
-    h=std::max(1u,h*192/longest);
+    w=std::max(1u,w*limit/longest);
+    h=std::max(1u,h*limit/longest);
     auto pixels=std::make_shared<Pixels>(4*w*h);
     if (FAILED(factory->CreateBitmapScaler(&scaler))
         || FAILED(scaler->Initialize(frame.Get(),w,h,WICBitmapInterpolationModeLinear))
@@ -94,5 +92,23 @@ std::shared_ptr<core::render::ImageStream> cover(unsigned short port,const Model
     core::render::ImageFrame result{pixels,w,h,4*w};
     result.sequence=1;
     return stream->submit(result)?stream:nullptr;
+}
+}
+
+std::shared_ptr<core::render::ImageStream> cover(unsigned short port,const ModelSlot& model) {
+    auto path=resource(model);
+    if (path.empty()) return {};
+    auto bytes=fetch(port,path);
+    return decode(bytes.data(),static_cast<DWORD>(bytes.size()),192);
+}
+
+std::shared_ptr<core::render::ImageStream> brand() {
+    const auto exe=GetModuleHandleW(nullptr);
+    const auto resource=FindResourceW(exe,MAKEINTRESOURCEW(101),RT_RCDATA);
+    if (!resource) return {};
+    const auto raw=LoadResource(exe,resource);
+    if (!raw) return {};
+    // WIC reads the embedded PNG synchronously. Each view owns a single-frame stream.
+    return decode(static_cast<BYTE*>(LockResource(raw)),SizeofResource(exe,resource),128);
 }
 }
