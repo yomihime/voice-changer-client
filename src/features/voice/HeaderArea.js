@@ -44,7 +44,10 @@ const HeaderArea = () => {
         overflowY: "auto"
       },
       children: currentSlotInfo.description
-    }), currentSlotInfo?.voice_changer_type === "Beatrice_v2" && jsxRuntime.jsx("div", {
+    }),
+    // このフォークに対する Project Beatrice の許諾は未確認のため、上流の許諾表示を無効化。
+    /*
+    currentSlotInfo?.voice_changer_type === "Beatrice_v2" && jsxRuntime.jsx("div", {
       children: jsxRuntime.jsxs("div", {
         children: [jsxRuntime.jsx("span", {
           children: t("common.copyright.beatrice_lib_license")
@@ -52,7 +55,9 @@ const HeaderArea = () => {
           children: t("common.copyright.beatrice_lib_license2")
         })]
       })
-    })]
+    })
+    */
+    ]
   }), [currentSlotInfo, t]);
 };
 export { HeaderArea };

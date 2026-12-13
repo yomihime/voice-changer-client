@@ -1,4 +1,6 @@
 // Extracted from the preserved 2.1.4-alpha baseline; editable application source.
+import { OutputDeviceRouter, silenceOutput } from "../../audio/device-routing.js";
+import { capabilityProps } from "../../components/common/backend-capabilities.js";
 import { jsxRuntimeExports as jsxRuntime, reactExports as ReactRuntime, useTranslation, useTheme, Tooltip, IconButton, Button, FormControl, MenuItem, Select, Stack } from "../../vendor/recovered-runtime.js";
 import { useAppRoot } from "../../state/app-root-context.js";
 import { useAppState } from "../../state/app-state-context.js";
@@ -9,6 +11,14 @@ const isDesktopApp = () => navigator.userAgent.indexOf("Electron") >= 0;
 const InputControls = () => {
   const {
       setInputAudio,
+      inputAudio,
+      isStarted,
+      isClientInitialized,
+      setIsStarted,
+      monitorAudio,
+      outputAudio,
+      getAudioMetrics,
+      failSession,
       inputAudioType,
       setInputAudioType,
       selectedInputAudioDeviceId,
@@ -19,13 +29,15 @@ const InputControls = () => {
       serverConfiguration,
       serverAudioInputDevices,
       audioInputs,
-      setLocalVoiceChangerDummyInput
+      setLocalVoiceChangerDummyInput,
+      triggerToast
     } = useAppRoot(),
     theme = useTheme(),
     {
       t
     } = useTranslation(),
     te = ReactRuntime.useRef(null),
+    captureGeneration = ReactRuntime.useRef(0),
     [ie, ne] = ReactRuntime.useState(false),
     [isEchobackEnabled, setEchobackEnabled] = ReactRuntime.useState(false),
     [isLoopEnabled, setLoopEnabled] = ReactRuntime.useState(false),
@@ -50,42 +62,91 @@ const InputControls = () => {
   const selectedServerInputDevice = serverAudioInputDevices.find(Ie => Ie.index === serverConfiguration.audio_input_device_index),
     selectedBrowserInputDevice = audioInputs.find(Ie => Ie.deviceId === selectedInputAudioDeviceId);
   ReactRuntime.useEffect(() => {
-    if (console.log(t("common.controls.useeffect_log"), audioFile, inputAudioType), audioContext == null || audioFile == null || inputAudioType !== InputAudioType.FILE) return;
-    const Ie = document.getElementById(AUDIO_ELEMENT_FOR_INPUT_MEDIA);
-    if (Ie == null) return;
-    Ie.pause();
-    Ie.srcObject = null;
-    Ie.src = URL.createObjectURL(audioFile);
-    Ie.play();
-    mediaElementSourceRef.current || (mediaElementSourceRef.current = audioContext.createMediaElementSource(Ie));
-    mediaElementSourceRef.current.mediaElement != Ie && (mediaElementSourceRef.current = audioContext.createMediaElementSource(Ie));
-    const $e = audioContext.createMediaStreamDestination();
-    mediaElementSourceRef.current.connect($e);
-    setInputAudio($e.stream);
-    const Me = document.getElementById(AUDIO_ELEMENT_FOR_INPUT_MEDIA_ECHOBACK);
-    Me.srcObject = $e.stream;
-    Me.play();
-  }, [audioFile, audioContext, setInputAudio, inputAudioType, t]);
-  ReactRuntime.useEffect(() => {
-    if (audioContext == null || inputAudioType !== InputAudioType.SAMPLE || selectedSampleVoice.length == 0 || sampleVoices[selectedSampleVoice] == null) return;
-    const Ie = document.getElementById(AUDIO_ELEMENT_FOR_INPUT_MEDIA);
-    if (Ie == null) {
-      console.error(t("common.controls.audio_element_null"));
+    const fileMode = inputAudioType === InputAudioType.FILE;
+    const sampleMode = inputAudioType === InputAudioType.SAMPLE;
+    if (isServerInputMode || !isStarted || !audioContext || (!fileMode && !sampleMode)) return;
+    if (fileMode ? !audioFile : !sampleVoices[selectedSampleVoice]) {
+      failSession(new Error(fileMode ? "音声ファイルを選んでから開始してください。" : "サンプル音声を選んでから開始してください。"));
       return;
     }
-    Ie.pause();
-    Ie.srcObject = null;
-    inputAudioType === InputAudioType.SAMPLE ? Ie.src = sampleVoices[selectedSampleVoice] : Ie.src = "";
-    Ie.play();
-    mediaElementSourceRef.current || (mediaElementSourceRef.current = audioContext.createMediaElementSource(Ie));
-    mediaElementSourceRef.current.mediaElement != Ie && (mediaElementSourceRef.current = audioContext.createMediaElementSource(Ie));
-    const $e = audioContext.createMediaStreamDestination();
-    mediaElementSourceRef.current.connect($e);
-    setInputAudio($e.stream);
-    const Me = document.getElementById(AUDIO_ELEMENT_FOR_INPUT_MEDIA_ECHOBACK);
-    Me.srcObject = $e.stream;
-    Me.play();
-  }, [audioContext, selectedSampleVoice, sampleVoices, setInputAudio, inputAudioType, t]);
+    const element = document.getElementById(AUDIO_ELEMENT_FOR_INPUT_MEDIA);
+    if (!element) return;
+    const uri = fileMode ? URL.createObjectURL(audioFile) : sampleVoices[selectedSampleVoice];
+    const onError = () => failSession(new Error("音声ファイルを読み込めません。形式を確認して選び直してください。"));
+    element.addEventListener?.("error", onError);
+    element.pause();
+    element.srcObject = null;
+    element.src = uri;
+    let destination;
+    let source;
+    const cleanup = () => {
+      element.removeEventListener?.("error", onError);
+      element.pause();
+      element.removeAttribute?.("src");
+      element.load?.();
+      source?.disconnect();
+      destination?.stream.getTracks().forEach(track => track.stop());
+      destination?.disconnect();
+      if (destination) setInputAudio(current => current === destination.stream ? 'none' : current);
+      if (fileMode) URL.revokeObjectURL(uri);
+    };
+    try {
+      const previous = mediaElementSourceRef.current;
+      if (!previous || previous.context !== audioContext || previous.element !== element) {
+        previous?.node.disconnect();
+        mediaElementSourceRef.current = { context: audioContext, element,
+          node: audioContext.createMediaElementSource(element) };
+      }
+      source = mediaElementSourceRef.current.node;
+      destination = audioContext.createMediaStreamDestination();
+      source.connect(destination);
+      setInputAudio(destination.stream);
+      return cleanup;
+    } catch {
+      cleanup();
+      failSession(new Error("入力音声を準備できません。ファイルを選び直すか、画面を再読み込みしてください。"));
+    }
+  }, [audioFile, audioContext, setInputAudio, inputAudioType, selectedSampleVoice, sampleVoices,
+    isServerInputMode, isStarted, failSession]);
+  ReactRuntime.useEffect(() => {
+    if (isServerInputMode || !isStarted || !isClientInitialized
+        || ![InputAudioType.FILE, InputAudioType.SAMPLE].includes(inputAudioType)) return;
+    const element = document.getElementById(AUDIO_ELEMENT_FOR_INPUT_MEDIA);
+    let active = true;
+    let timer;
+    const playWhenRouted = () => {
+      if (!active) return;
+      const routes = getAudioMetrics();
+      const wanted = [[outputAudio, routes.output], [monitorAudio, routes.monitor]]
+        .filter(([deviceId]) => deviceId && deviceId !== 'none');
+      if (wanted.some(([, route]) => route?.active)
+          && wanted.every(([deviceId, route]) => route?.deviceId === deviceId && (route.active || route.error))) {
+        element?.play().catch(failure => {
+          if (!active) return;
+          failSession(new Error('入力音声を再生できません。形式を確認して選び直してください。 ' + failure.message));
+        });
+      } else timer = setTimeout(playWhenRouted, 50);
+    };
+    playWhenRouted();
+    return () => { active = false; clearTimeout(timer); element?.pause(); };
+  }, [isServerInputMode, isStarted, isClientInitialized, inputAudioType, audioFile, selectedSampleVoice,
+    failSession, outputAudio, monitorAudio, getAudioMetrics]);
+  ReactRuntime.useEffect(() => {
+    if (!isServerInputMode && isStarted) return;
+    captureGeneration.current++;
+    const captured = te.current;
+    captured?.getTracks().forEach(track => track.stop());
+    if (captured) setInputAudio(current => current === captured ? "none" : current);
+    te.current = null;
+    ne(false);
+    silenceOutput(document.getElementById(AUDIO_ELEMENT_FOR_INPUT_MEDIA_ECHOBACK));
+    document.getElementById(AUDIO_ELEMENT_FOR_INPUT_MEDIA)?.pause();
+  }, [isServerInputMode, isStarted, setInputAudio]);
+  ReactRuntime.useEffect(() => () => {
+    captureGeneration.current++;
+    te.current?.getTracks().forEach(track => track.stop());
+    silenceOutput(document.getElementById(AUDIO_ELEMENT_FOR_INPUT_MEDIA_ECHOBACK));
+  }, []);
   const sendSampleToServer = ReactRuntime.useCallback(async Ie => {
     try {
       let $e = Ie;
@@ -96,10 +157,14 @@ const InputControls = () => {
     }
   }, [setLocalVoiceChangerDummyInput, t]);
   ReactRuntime.useEffect(() => {
-    const Ie = document.getElementById(AUDIO_ELEMENT_FOR_INPUT_MEDIA_ECHOBACK);
-    console.log("Echoback muted:::", isEchobackEnabled, audioContext);
-    Ie != null && (isEchobackEnabled ? Ie.muted = false : Ie.muted = true);
-  }, [isEchobackEnabled, audioContext, audioFile, selectedSampleVoice, inputAudioType]);
+    const element = document.getElementById(AUDIO_ELEMENT_FOR_INPUT_MEDIA_ECHOBACK);
+    if (!element) return;
+    const router = new OutputDeviceRouter(element);
+    if (!isServerInputMode && isStarted && isEchobackEnabled && inputAudio instanceof MediaStream) {
+      router.route(monitorAudio, inputAudio).catch(error => triggerToast('error', error.message));
+    }
+    return () => router.clear();
+  }, [isEchobackEnabled, isServerInputMode, isStarted, inputAudio, monitorAudio, triggerToast]);
   ReactRuntime.useEffect(() => {
     const Ie = document.getElementById(AUDIO_ELEMENT_FOR_INPUT_MEDIA);
     Ie != null && (Ie.loop = isLoopEnabled);
@@ -128,7 +193,7 @@ const InputControls = () => {
           marginBottom: "5px",
           fontSize: "12px"
         },
-        children: [t("common.controls.mic_device"), ":", " ", selectedBrowserInputDevice ? `${selectedBrowserInputDevice.label} (ID: ${selectedBrowserInputDevice.deviceId})` : selectedInputAudioDeviceId]
+        children: [t("common.controls.mic_device"), ":", " ", selectedBrowserInputDevice?.label || "音声設定で入力デバイスを確認してください。"]
       })
     }), [t, isServerInputMode, selectedServerInputDevice, selectedBrowserInputDevice, selectedInputAudioDeviceId, inputAudioType]),
     loopToggleButton = ReactRuntime.useMemo(() => jsxRuntime.jsx(Tooltip, {
@@ -189,7 +254,7 @@ const InputControls = () => {
           Ie.type = "file";
           Ie.onchange = $e => {
             const Me = $e.target.files;
-            Me && setAudioFile(Me[0]);
+            if (Me?.length) { setIsStarted(false); setAudioFile(Me[0]); }
           };
           Ie.click();
         },
@@ -201,7 +266,7 @@ const InputControls = () => {
           Ie.preventDefault();
           Ie.stopPropagation();
           const $e = Ie.dataTransfer.files;
-          $e.length > 0 && setAudioFile($e[0]);
+          if ($e.length > 0) { setIsStarted(false); setAudioFile($e[0]); }
         },
         style: {
           width: "100%",
@@ -222,6 +287,9 @@ const InputControls = () => {
           },
           children: [jsxRuntime.jsx("div", {
             children: t("common.controls.drop_files")
+          }), audioFile && jsxRuntime.jsx("div", {
+            style: { fontSize: "13px", overflowWrap: "anywhere" },
+            children: "選択中 · " + audioFile.name
           }), jsxRuntime.jsx("div", {
             style: {
               fontSize: "12px",
@@ -254,18 +322,25 @@ const InputControls = () => {
         },
         hidden: true
       })]
-    }), [t, inputAudioType, echobackToggleButton, loopToggleButton, theme.palette.mode]),
+    }), [t, inputAudioType, audioFile, echobackToggleButton, loopToggleButton, theme.palette.mode, setIsStarted]),
     qe = ReactRuntime.useMemo(() => inputAudioType !== InputAudioType.CAPTURE ? null : jsxRuntime.jsx("div", {
       style: {
         marginBottom: "20px"
       },
       children: jsxRuntime.jsx(IconButton, {
+        disabled: isServerInputMode || !isStarted,
+        title: !isStarted ? "開始後に画面共有を選択してください。" : undefined,
         onClick: () => {
           (async () => {
+            if (isServerInputMode || !isStarted) return;
+            const generation = ++captureGeneration.current;
+            let captured;
             if (te.current && (te.current.getTracks().forEach($e => {
               $e.stop();
             }), te.current = null), ie == true) {
               ne(false);
+              setInputAudio("none");
+              setIsStarted(false);
               return;
             }
             try {
@@ -282,15 +357,20 @@ const InputControls = () => {
                     }
                   }
                 };
-                te.current = await navigator.mediaDevices.getUserMedia($e);
-              } else te.current = await navigator.mediaDevices.getDisplayMedia({
+                captured = await navigator.mediaDevices.getUserMedia($e);
+              } else captured = await navigator.mediaDevices.getDisplayMedia({
                 video: true,
                 audio: true
               });
             } catch ($e) {
-              console.error(t("common.controls.capture_error"), $e);
+              if (generation === captureGeneration.current) failSession(new Error("画面共有を開始できません。音声を共有する画面を選び直してください。"));
               return;
             }
+            if (generation !== captureGeneration.current) {
+              captured?.getTracks().forEach(track => track.stop());
+              return;
+            }
+            te.current = captured;
             if (!te.current) {
               console.error(t("common.controls.capture_no_media_stream"));
               return;
@@ -300,7 +380,7 @@ const InputControls = () => {
                 $e.stop();
               });
               te.current = null;
-              console.error(t("common.controls.capture_no_audio_track"));
+              failSession(new Error("音声トラックがありません。共有する音声を有効にして開始し直してください。"));
               return;
             }
             try {
@@ -338,7 +418,7 @@ const InputControls = () => {
           })]
         })
       })
-    }), [t, inputAudioType, ie, setInputAudio]),
+    }), [t, inputAudioType, ie, setInputAudio, isServerInputMode, isStarted, setIsStarted, failSession]),
     ze = ReactRuntime.useMemo(() => inputAudioType !== InputAudioType.SAMPLE || isServerInputMode != true || selectedSampleVoice == "" ? null : jsxRuntime.jsxs("div", {
       style: {
         display: "flex",
@@ -348,6 +428,8 @@ const InputControls = () => {
       },
       children: [jsxRuntime.jsx(Button, {
         variant: "outlined",
+        disabled: true,
+        title: "Server Device では接続先の音声だけを使用します。",
         startIcon: jsxRuntime.jsx(PlayArrow, {}),
         onClick: () => {
           sampleVoices[selectedSampleVoice] && new Audio(sampleVoices[selectedSampleVoice]).play().catch($e => {
@@ -362,6 +444,7 @@ const InputControls = () => {
       }), jsxRuntime.jsx(Button, {
         variant: "contained",
         startIcon: jsxRuntime.jsx(Send, {}),
+        ...capabilityProps("setLocalVoiceChangerDummyInput"),
         onClick: () => {
           sampleVoices[selectedSampleVoice] && sendSampleToServer(sampleVoices[selectedSampleVoice]);
         },
@@ -402,6 +485,7 @@ const InputControls = () => {
           value: selectedSampleVoice,
           onChange: Ie => {
             const $e = Ie.target.value;
+            setIsStarted(false);
             setSelectedSampleVoice($e);
           },
           displayEmpty: true,
@@ -443,7 +527,7 @@ const InputControls = () => {
       children: [jsxRuntime.jsx(Tooltip, {
         title: t("common.controls.microphone_input"),
         children: jsxRuntime.jsx(IconButton, {
-          onClick: () => setInputAudioType("microphone"),
+          onClick: () => { setIsStarted(false); setInputAudioType("microphone"); },
           color: inputAudioType === "microphone" ? "primary" : "default",
           size: "large",
           sx: {
@@ -482,7 +566,7 @@ const InputControls = () => {
       }), jsxRuntime.jsx(Tooltip, {
         title: t("common.controls.file_input"),
         children: jsxRuntime.jsx(IconButton, {
-          onClick: () => setInputAudioType("file"),
+          onClick: () => { setIsStarted(false); setInputAudioType("file"); },
           color: inputAudioType === "file" ? "primary" : "default",
           size: "large",
           disabled: isServerInputMode,
@@ -522,7 +606,7 @@ const InputControls = () => {
       }), jsxRuntime.jsx(Tooltip, {
         title: t("common.controls.screen_capture"),
         children: jsxRuntime.jsx(IconButton, {
-          onClick: () => setInputAudioType("capture"),
+          onClick: () => { setIsStarted(false); setInputAudioType("capture"); },
           color: inputAudioType === "capture" ? "primary" : "default",
           size: "large",
           disabled: isServerInputMode,
@@ -562,7 +646,7 @@ const InputControls = () => {
       }), showSampleAudioButton && jsxRuntime.jsx(Tooltip, {
         title: t("common.controls.sample_input"),
         children: jsxRuntime.jsx(IconButton, {
-          onClick: () => setInputAudioType("sample"),
+          onClick: () => { setIsStarted(false); setInputAudioType("sample"); },
           color: inputAudioType === "sample" ? "primary" : "default",
           size: "large",
           sx: {

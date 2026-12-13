@@ -16,3 +16,9 @@ __pycache__/
 *.zip
 *.exe
 /public/assets/voices/JVNV/partial/
+/native/config/
+/native/recordings/
+/native/logs/
+/native/*.ppm
+*.pyd
+*.dll

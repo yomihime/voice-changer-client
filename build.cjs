@@ -4,9 +4,20 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const assets = require('./assets.json');
 
+function validateAsset(file) {
+  const entry = fs.lstatSync(file);
+  if (entry.isSymbolicLink() || /^(?:AGENTS(?:\.override)?\.md|\.agent-workspace|\.kagent)$/i.test(path.basename(file))) {
+    throw new Error('Refusing private or linked frontend asset: ' + file);
+  }
+  if (entry.isDirectory()) {
+    for (const name of fs.readdirSync(file)) validateAsset(path.join(file, name));
+  }
+}
+
 function build(destination = path.join(__dirname, 'dist')) {
   const target = path.resolve(destination);
   if (target !== path.join(__dirname, 'dist')) throw new Error('Build output must be frontend/dist');
+  for (const name of [...Object.keys(assets.directories), ...assets.files]) validateAsset(path.join(__dirname, name));
   for (const folder of Object.keys(assets.directories)) {
     for (const name of fs.readdirSync(path.join(__dirname, folder), { recursive: true })) {
       if (!name.endsWith('.js')) continue;

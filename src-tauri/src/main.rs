@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod commands;
+mod connection;
+mod migration;
 mod profile;
 mod server;
 
@@ -10,6 +12,8 @@ use tauri::{Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 #[derive(Debug)]
 struct Options {
     backend: Option<String>,
+    connect: Option<String>,
+    offline: bool,
     port: u16,
     profile_dir: Option<PathBuf>,
     hidden: bool,
@@ -19,7 +23,9 @@ struct Options {
 impl Options {
     fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut result = Self {
-            backend: Some("http://127.0.0.1:18000/".into()),
+            backend: None,
+            connect: None,
+            offline: false,
             port: 21416,
             profile_dir: None,
             hidden: false,
@@ -32,10 +38,21 @@ impl Options {
                 return Err(format!("Duplicate option: {arg}"));
             }
             match arg.as_str() {
-                "--offline" => result.backend = None,
+                "--offline" => result.offline = true,
                 "--hidden" => result.hidden = true,
                 "--deny-media" => result.deny_media = true,
                 "--backend" => result.backend = Some(args.next().ok_or("Missing --backend URL")?),
+                "--connect" => {
+                    let raw = args.next().ok_or("Missing --connect URL")?;
+                    let port = raw
+                        .strip_prefix("http://127.0.0.1:")
+                        .and_then(|value| {
+                            value.strip_suffix('/').unwrap_or(value).parse::<u16>().ok()
+                        })
+                        .filter(|port| *port != 0)
+                        .ok_or("Expected --connect http://127.0.0.1:PORT/")?;
+                    result.connect = Some(format!("http://127.0.0.1:{port}/"));
+                }
                 "--port" => {
                     result.port = args
                         .next()
@@ -53,8 +70,17 @@ impl Options {
                 _ => return Err(format!("Unknown option: {arg}")),
             }
         }
-        if seen.contains("--offline") && seen.contains("--backend") {
-            return Err("Choose --offline or --backend".into());
+        if [
+            result.offline,
+            result.backend.is_some(),
+            result.connect.is_some(),
+        ]
+        .into_iter()
+        .filter(|enabled| *enabled)
+        .count()
+            > 1
+        {
+            return Err("Choose --offline, --backend or --connect".into());
         }
         if result.hidden && !result.deny_media {
             return Err("--hidden requires --deny-media".into());
@@ -65,6 +91,7 @@ impl Options {
 
 pub struct RuntimeState {
     pub origin: String,
+    pub connect: Option<String>,
     pub profile_dir: PathBuf,
     pub hidden: bool,
     pub deny_media: bool,
@@ -171,6 +198,8 @@ async fn set_clear_site_data_and_stop_app(
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let options = Options::parse(std::env::args().skip(1))?;
+    let connection_state =
+        connection::ConnectionState::new(options.backend.clone(), options.offline)?;
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
@@ -181,7 +210,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::update_shortcut_settings,
             commands::register_shortcuts,
             commands::open_browser_url,
-            commands::show_notification_window_with_message
+            commands::show_notification_window_with_message,
+            connection::get_connection_profile,
+            connection::configure_backend,
+            connection::load_global_settings,
+            connection::save_global_settings
         ])
         .setup(move |app| {
             let profile_dir = options
@@ -192,16 +225,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             profile::apply_pending_reset(&profile_dir).map_err(std::io::Error::other)?;
             let server = tauri::async_runtime::block_on(server::start(
                 options.port,
-                options.backend.clone(),
+                if options.offline {
+                    None
+                } else if options.connect.is_some() {
+                    options.connect.clone()
+                } else {
+                    Some("http://localhost:18888/".into())
+                },
             ))
             .map_err(|e| std::io::Error::other(e.to_string()))?;
             app.manage(RuntimeState {
                 origin: server.origin.clone(),
+                connect: options.connect.clone(),
                 profile_dir,
                 hidden: options.hidden,
                 deny_media: options.deny_media,
                 server: Mutex::new(Some(server)),
             });
+            connection_state.initialize(&app.state::<RuntimeState>().profile_dir);
+            app.manage(connection_state);
             commands::initialize(app.handle()).map_err(std::io::Error::other)?;
             open_window(app.handle(), "main")?;
             Ok(())
@@ -266,6 +308,45 @@ mod tests {
         assert!(
             Options::parse(["--hidden", "--deny-media", "--offline"].map(str::to_string)).is_ok()
         );
+    }
+    #[test]
+    fn explicit_connection_accepts_only_the_loopback_host_and_one_mode() {
+        let parse = |url: &str| Options::parse(["--connect", url].map(str::to_string));
+        assert_eq!(
+            parse("http://127.0.0.1:18889").unwrap().connect.as_deref(),
+            Some("http://127.0.0.1:18889/")
+        );
+        for url in [
+            "http://localhost:18889/",
+            "http://127.0.0.1:0/",
+            "http://127.0.0.1:18889/api",
+            "http://127.0.0.1:18889@other/",
+            "http://127.0.0.1:65536/",
+        ] {
+            assert!(parse(url).is_err());
+        }
+        for args in [
+            vec!["--offline", "--connect", "http://127.0.0.1:18889/"],
+            vec![
+                "--backend",
+                "http://localhost/",
+                "--connect",
+                "http://127.0.0.1:18889/",
+            ],
+        ] {
+            assert!(Options::parse(args.into_iter().map(str::to_string)).is_err());
+        }
+    }
+    #[test]
+    fn cli_keeps_default_discovery_separate_from_address_prefill() {
+        let options = Options::parse(Vec::new()).unwrap();
+        assert!(!options.offline);
+        assert!(options.backend.is_none());
+        assert_eq!(options.port, 21416);
+        let options =
+            Options::parse(["--backend", "https://server.local/vcc"].map(str::to_string)).unwrap();
+        assert!(!options.offline);
+        assert_eq!(options.backend.as_deref(), Some("https://server.local/vcc"));
     }
     #[test]
     fn window_navigation_keeps_the_embedded_origin_and_document() {

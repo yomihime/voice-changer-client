@@ -1,0 +1,161 @@
+#pragma once
+
+#include <cstddef>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace vc {
+
+inline bool isBeatriceBackend(const std::string& backend) {
+    return backend == "beatrice" || backend == "beatrice-open";
+}
+
+inline int minimumChunk(const std::string& backend) {
+    if (backend == "beatrice-open") return 30;
+    return backend == "legacy" ? 32 : 8;
+}
+
+struct ModelDescriptor {
+    std::string family, format, version, precision;
+    std::vector<std::string> backends, parameters, convertTo;
+    bool playbackOnly = false; // An unversioned entry can only use its already active runtime.
+    bool legacyCatalog = false;
+
+    bool operator==(const ModelDescriptor& other) const;
+};
+
+struct ModelSlot {
+    int slot = -1, samplingRate = 0;
+    std::string name, iconFile, modelFile, indexFile;
+    bool f0 = false, isONNX = false;
+    std::string description, revision;
+    bool metadataEditable = true;
+    ModelDescriptor descriptor;
+    std::vector<std::string> speakers; // Indexed by the Worker's dstId.
+
+    std::string embedder, overrideEmbedder, activeOverride;
+    int channels=0, layer=0;
+    bool projection=false, canOverride=false;
+    std::vector<std::string> embedders;
+
+    bool beatrice() const { return descriptor.family == "BeatriceV2"; }
+    bool supportsBackend(const std::string& backend) const;
+    bool supportsParameter(const std::string& key, const std::string& backend) const;
+    bool canConvert(const std::string& precision, const std::string& backend) const;
+};
+
+struct Gpu {
+    int id;
+    std::string name;
+};
+
+struct Tuning {
+    int gpu = -1, tran = 0, chunk = 0; // One chunk unit is 128 mono frames.
+    double indexRatio = 0, protect = 0.5;
+    std::string f0Detector;
+    int extraFrames = -1, crossfadeFrames = -1; // 48 kHz input frames, -1 when unsupported.
+    double silentThreshold = 0.00001; // Read-only Worker silence threshold.
+    int speaker = 0;
+};
+
+struct Catalog {
+    std::vector<ModelSlot> models;
+    std::vector<Gpu> gpus;
+    std::vector<std::string> detectors;
+    std::vector<int> occupied; // Includes unsupported models that cannot be overwritten.
+    std::vector<std::string> rvcFormats{"pth"}; // Hosts predating modelFormats only import PTH.
+    std::vector<std::string> beatriceFormats;
+    bool canImport(const std::string& format) const;
+};
+
+struct ServerAudioDevice {
+    int id = -1;
+    std::string name;
+};
+
+struct ServerDeviceInfo {
+    bool available = false, enabled = false, requested = false, active = false, ownsAudio = false;
+    std::string state, error;
+    std::vector<ServerAudioDevice> inputs, outputs;
+    int input = -1, output = -1, monitor = -1, rate = 48000, chunk = 0;
+    double inputGain = 1, outputGain = 1, monitorGain = 0;
+    int inputRate = 0, outputRate = 0; // Actual pipeline rates. Client PCM requires 48 kHz.
+    int epoch = -1; // Increments when the Worker activates a new group of streams.
+    bool hostBusy = false; // Host telemetry can lag the Worker's /info.
+};
+
+struct ServerInfo {
+    std::string instance, device, backend;
+    int slot = -1;
+    bool ready = false, busy = false, passthrough = false;
+    std::size_t blockFrames = 0;
+    std::string modelName;
+    std::shared_ptr<const Catalog> catalog;
+    Tuning tuning;
+    int generation = 0;
+    bool tuningAvailable = false;
+    std::string modelInstance; // Optional Worker runtime UUID, changes even on a same-slot reload.
+    bool modelManagement = false;
+    std::string rvcBackend; // Retained when another family is active.
+    std::string beatricePreference; // Empty on Workers predating atomic engine selection.
+    std::string backendFor(const ModelSlot& model) const;
+    ServerDeviceInfo serverDevice;
+};
+
+// LAN credentials live only for the selected connection, never in client.json.
+struct LanTarget {
+    std::string address, token;
+    bool remote() const { return !address.empty(); }
+    static LanTarget parse(std::string line, unsigned short& port);
+};
+
+// One synchronous connection per worker. Only begin() resets the stream.
+class BackendClient {
+public:
+    explicit BackendClient(unsigned short port, std::function<bool()> stop = {}, const LanTarget& target = {});
+    ~BackendClient();
+    BackendClient(const BackendClient&) = delete;
+    BackendClient& operator=(const BackendClient&) = delete;
+
+    ServerInfo probe();
+    // Only explicit actions change Worker audio ownership. Re-probe on failure.
+    ServerInfo startServerDevice(const ServerInfo& expected, const ServerDeviceInfo& desired);
+    ServerInfo stopServerDevice(const ServerInfo& expected);
+    // Settings are serial, non-transactional writes. Refresh on any error.
+    ServerInfo selectModel(const ServerInfo& expected, int slot, const std::string& engine = {});
+    ServerInfo applySettings(const ServerInfo& expected, const Tuning& desired);
+    ServerInfo importModel(const ServerInfo& expected, int slot, const std::filesystem::path& model,
+        const std::filesystem::path& index = {}, const std::string& name = {},
+        const std::string& description = {}, const std::filesystem::path& icon = {});
+    ServerInfo changeEmbedder(const ServerInfo& expected, const std::string& key);
+    ServerInfo editModel(const ServerInfo& expected, int slot, const std::string& name,
+        const std::string& description, const std::filesystem::path& icon = {}, bool removeIcon = false);
+    ServerInfo moveModel(const ServerInfo& expected, int slot, int target);
+    ServerInfo convertModel(const ServerInfo& expected, int slot, int target, const std::string& precision,
+        const std::filesystem::path& calibration = {});
+    ServerInfo deleteModel(const ServerInfo& expected, int slot);
+    // Both destinations must be new. Downloads publish only the weights, exports the entire slot.
+    void downloadModel(const ServerInfo& expected, int slot, const std::filesystem::path& newFile);
+    void exportModel(const ServerInfo& expected, int slot, const std::filesystem::path& newFolder);
+    // Between packets only, while device output is muted. Drop the local
+    // audio epoch but retain the same writer lease until begin() or teardown.
+    // Acquire the writer and check the prior state before an idle switch.
+    // A stale preview must never become the rollback target.
+    ServerInfo reservePrevious(const ServerInfo& expected);
+    void pauseAudio();
+    ServerInfo restoreAudio(const ServerInfo& verified);
+    void begin();
+    std::vector<float> convert(const float* mono, std::size_t frames);
+
+private:
+    ServerInfo probeForWrite(bool reserve);
+    ServerInfo modelPreflight(const ServerInfo& expected, int slot, bool vacant = false);
+    void saveModel(const ServerInfo& expected, int slot, const std::filesystem::path& path, bool full);
+    struct Connection;
+    std::unique_ptr<Connection> connection_;
+};
+
+} // namespace vc
