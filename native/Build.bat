@@ -14,7 +14,7 @@ if not defined VC_DEPS if exist "..\..\..\.runtime\native-deps" set "VC_DEPS=%~d
 if not defined VC_DEPS set "VC_DEPS=%~dp0..\.runtime\native-deps"
 set "VCPY=-DPython3_FIND_STRATEGY=LOCATION"
 if exist "..\..\..\.venv\Scripts\python.exe" set "VCPY=-DPython3_EXECUTABLE=%~dp0..\..\..\.venv\Scripts\python.exe"
-cmake -S . -B "%NOUT%" -G Ninja -DCMAKE_BUILD_TYPE=Release "-DVC_DEPS=%VC_DEPS%" -DVC_GUI=ON -DVC_RENDER_TEST=OFF -DBUILD_TESTING=ON "%VCPY%" %* || exit /b 1
+cmake -S . -B "%NOUT%" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TRY_COMPILE_CONFIGURATION=Release "-DVC_DEPS=%VC_DEPS%" -DVC_GUI=ON -DVC_RENDER_TEST=OFF -DBUILD_TESTING=ON "%VCPY%" %* || exit /b 1
 cmake --build "%NOUT%" --parallel 6 || exit /b 1
 ctest --test-dir "%NOUT%" --output-on-failure || exit /b 1
 exit /b 0

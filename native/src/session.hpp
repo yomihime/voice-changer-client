@@ -50,6 +50,7 @@ struct Progress {
     std::string transport;
     std::uint64_t autoResets = 0;
     bool overloaded = false;
+    bool monitorOffline = false;
     int bufferLimitMs = 0;
     ProcessingStats dsp;
     bool passthrough = false; // Local main output only. Host passThrough is always forbidden.

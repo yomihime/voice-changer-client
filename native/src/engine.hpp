@@ -60,6 +60,9 @@ public:
     bool take(float* block) noexcept; // Exactly blockFrames, or false with block untouched.
     void publish(const float* converted, std::size_t frames) noexcept;
     void render(bool monitor, float* output, std::size_t frames) noexcept;
+    // After closing the monitor, suspend its producer until the next render
+    // can discard the old queue. Capture and main playback remain live.
+    void detachMonitor() noexcept;
     void setGains(float input, float main, float monitor) noexcept;
     EngineStats stats() const noexcept;
 
@@ -77,6 +80,7 @@ private:
     struct State;
     // Register callback entry before dereferencing state_, even on a muted callback.
     StreamControl* control_ = nullptr;
+    StreamControl monitorWriters_;
     std::function<void(const float*,std::size_t)> recordOutput_;
     mutable std::mutex layout_; // Stats/gains vs. replacement only. Never used by audio callbacks.
     std::unique_ptr<State> state_;

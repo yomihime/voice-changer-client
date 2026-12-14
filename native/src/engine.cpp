@@ -185,11 +185,15 @@ public:
 
     double ppm() const noexcept { return drift_.ppm(); }
 
+    void restart() noexcept {
+        startup_ = margin_ = initial_;
+        drift_.reset();
+    }
+
     void reset(bool clearCounters) noexcept {
         queue.reset(clearCounters);
         if (clearCounters) underruns.store(0);
-        startup_ = margin_ = initial_;
-        drift_.reset();
+        restart();
     }
 
     void render(float* out, size_t frames) noexcept {
@@ -274,7 +278,10 @@ void AudioEngine::capture(const float* input, size_t frames) noexcept {
         const float gain = s.inputGain.load(std::memory_order_relaxed);
         s.input.push(input, frames, gain);
         if (s.passthrough) s.main.queue.push(input, frames, gain);
-        if (s.dry) s.monitor.queue.push(input, frames, gain);
+        if (s.dry) {
+            if (monitorWriters_.enter()) s.monitor.queue.push(input, frames, gain);
+            monitorWriters_.leave();
+        }
     }
     if (control_) control_->leave();
 }
@@ -299,12 +306,31 @@ void AudioEngine::publish(const float* converted, size_t frames) noexcept {
     auto& s = *state_;
     if (control_ && control_->pending()) return;
     if (!s.passthrough) s.main.queue.push(converted, frames, 1);
-    if (s.monitorEnabled && !s.dry) s.monitor.queue.push(converted, frames, 1);
+    if (s.monitorEnabled && !s.dry) {
+        if (monitorWriters_.enter()) s.monitor.queue.push(converted, frames, 1);
+        monitorWriters_.leave();
+    }
+}
+
+void AudioEngine::detachMonitor() noexcept {
+    monitorWriters_.requestReset();
 }
 
 void AudioEngine::render(bool monitor, float* output, size_t frames) noexcept {
     if (!frames) return;
-    const bool enabled = (!control_ || control_->enter()) && (!monitor || state_->monitorEnabled);
+    bool enabled = (!control_ || control_->enter()) && (!monitor || state_->monitorEnabled);
+    if (enabled && monitor && monitorWriters_.pending()) {
+        // A capture/publish may have been interrupted in the middle of a
+        // write. Never wait for it, nor play the previous attachment's tail.
+        if (monitorWriters_.state_.load() == StreamControl::muted) {
+            auto& sink = state_->monitor;
+            const auto stale = sink.queue.view();
+            sink.queue.consume(stale, stale.count);
+            sink.restart();
+            monitorWriters_.state_.fetch_and(~StreamControl::muted);
+        }
+        enabled = false;
+    }
     if (enabled) (monitor ? state_->monitor : state_->main).render(output, frames);
     const bool unmuted = !control_ || control_->leave();
     if (!enabled || !unmuted) std::fill_n(output, frames, 0.f);

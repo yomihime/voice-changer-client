@@ -1,4 +1,5 @@
 #include "tray.hpp"
+#include "desktop.hpp"
 #include "locale.hpp"
 #include <commctrl.h>
 #include <filesystem>
@@ -143,6 +144,7 @@ void Tray::menu() {
 LRESULT CALLBACK Tray::message(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR context) {
     auto& t=*reinterpret_cast<Tray*>(context);
     if(msg==WM_NCDESTROY) RemoveWindowSubclass(hwnd,message,id);
+    if(msg==desktop::activate) { if(!t.exiting_) t.restore(); return 0; }
     if(msg==WM_CLOSE) { t.close(); return 0; }
     if(msg==t.taskbarCreated_ || (msg==WM_TIMER && t.timer_ && wp==t.timer_)) {
         if(msg==t.taskbarCreated_) t.installed_=false;

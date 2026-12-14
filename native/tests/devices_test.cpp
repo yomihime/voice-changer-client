@@ -7,6 +7,8 @@
 #include "ma_config.hpp"
 
 #include <windows.h>
+#include <powrprof.h>
+#include <powerbase.h>
 #include <algorithm>
 #include <cstdlib>
 #include <iostream>
@@ -44,7 +46,9 @@ ma_uint32 outputCount = 2;
 std::vector<ma_device*> live;
 ULONGLONG tick = 1000;
 int contexts = 0, captured = 0;
-bool wrongId = false, failStart = false, failOpen = false;
+int detached = 0;
+DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS power{};
+bool wrongId = false, failStart = false, failOpen = false, badMonitor = false;
 
 void event(ma_device* device, ma_device_notification_type type) {
     ma_device_notification notification{};
@@ -76,7 +80,20 @@ void AudioEngine::capture(const float* samples, std::size_t frames) noexcept {
 void AudioEngine::render(bool monitor, float* samples, std::size_t frames) noexcept {
     std::fill_n(samples, frames, monitor ? 0.25f : 0.5f);
 }
+void AudioEngine::detachMonitor() noexcept { ++detached; }
 } // namespace vc
+
+DWORD WINAPI PowerRegisterSuspendResumeNotification(DWORD flags, HANDLE recipient, PHPOWERNOTIFY handle) {
+    CHECK(flags == DEVICE_NOTIFY_CALLBACK && !power.Callback);
+    power = *static_cast<DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS*>(recipient);
+    *handle = &power;
+    return ERROR_SUCCESS;
+}
+DWORD WINAPI PowerUnregisterSuspendResumeNotification(HPOWERNOTIFY handle) {
+    CHECK(handle == &power && power.Callback);
+    power = {};
+    return ERROR_SUCCESS;
+}
 
 ma_result ma_context_init(const ma_backend* backends, ma_uint32 count, const ma_context_config*, ma_context*) {
     CHECK(count == 1 && backends[0] == ma_backend_wasapi);
@@ -121,6 +138,7 @@ ma_result ma_device_init(ma_context*, const ma_device_config* config, ma_device*
         CHECK(config->deviceType == ma_device_type_playback);
         if (failOpen) return MA_ERROR;
         bind(config->playback, device->playback, 48000);
+        if (badMonitor && live.size() == 2) device->playback.id = outputs[1].id;
         device->wasapi.actualBufferSizeInFramesPlayback = 960;
         if (wrongId) device->playback.id = outputs[0].id;
     }
@@ -230,7 +248,99 @@ static void run() {
     tick += 2001;
     rejects(poll, "stalled");
     checkOutput(live[1], 0.f);
-    // Leave the last session to the destructor.
+    devices.stop();
+
+    // The optional monitor may fail, restart prematurely or disappear.
+    // Keep the same main handles through delayed retries and failed opens.
+    start();
+    auto* mic = live[0];
+    auto* main = live[1];
+    auto advanceMain = [&](unsigned ms) {
+        tick += ms;
+        auto before = captured;
+        sendInput();
+        CHECK(captured == before + 1);
+        CHECK(live[0] == mic && live[1] == main);
+        checkOutput(main, 0.5f);
+    };
+    event(live[2], ma_device_notification_type_stopped);
+    event(live[2], ma_device_notification_type_started);
+    checkOutput(live[2], 0.f);
+    checkOutput(main, 0.5f);
+    CHECK(devices.poll() && live.size() == 2 && detached == 1);
+    // A replacement with the same friendly name is never a fallback.
+    outputs[0] = info(L"other", "USB", false);
+    advanceMain(1001);
+    CHECK(devices.poll() && live.size() == 2);
+    outputs[0] = info(L"speaker", "USB", false);
+    failOpen = true;
+    advanceMain(501);
+    CHECK(devices.poll() && live.size() == 2);
+    failOpen = false;
+    failStart = true;
+    advanceMain(1001);
+    CHECK(devices.poll() && live.size() == 2);
+    failStart = false;
+    advanceMain(1001);
+    CHECK(!devices.poll() && live.size() == 3);
+    CHECK(std::wstring(live[2]->playback.id.wasapi) == L"speaker");
+    checkOutput(live[2], 0.25f);
+    advanceMain(1001);
+    CHECK(!devices.poll());
+    advanceMain(1001);
+    CHECK(devices.poll() && live.size() == 2); // monitor-only stall
+    advanceMain(1001);
+    CHECK(!devices.poll() && live.size() == 3);
+    event(live[0], ma_device_notification_type_interruption_began);
+    event(live[2], ma_device_notification_type_rerouted);
+    checkOutput(main, 0.f);
+    checkOutput(live[2], 0.f);
+    rejects(poll, "input interrupted");
+    devices.stop();
+
+    badMonitor = true;
+    start();
+    CHECK(devices.poll() && live.size() == 2);
+    CHECK(devices.describe().find("monitor speaker") == std::string::npos);
+    badMonitor = false;
+    advanceMain(1001);
+    CHECK(!devices.poll() && live.size() == 3);
+    CHECK(devices.describe().find("monitor speaker") != std::string::npos);
+    devices.stop();
+
+    outputs[0].isDefault = true;
+    outputs[1].isDefault = false;
+    devices.start(engine, "mic", "仮想", "default");
+    outputs[0].isDefault = false;
+    outputs[1].isDefault = true;
+    advanceMain(501);
+    CHECK(devices.poll() && live.size() == 2);
+    advanceMain(1001);
+    CHECK(devices.poll() && live.size() == 2);
+    outputs[0].isDefault = true;
+    outputs[1].isDefault = false;
+    advanceMain(501);
+    CHECK(!devices.poll() && live.size() == 3);
+    devices.stop();
+
+    // Even a short suspend/resume (well below the callback watchdog)
+    // stops both outputs and capture before the next management poll.
+    for (ULONG reason : {PBT_APMSUSPEND, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND}) {
+        vc::Devices watching(true);
+        watching.start(engine, "mic", "仮想", "speaker");
+        power.Callback(power.Context, reason, nullptr);
+        const auto before = captured;
+        sendInput();
+        CHECK(before == captured);
+        checkOutput(live[1], 0.f);
+        checkOutput(live[2], 0.f);
+        rejects([&]{watching.poll();}, "System suspended");
+    }
+    CHECK(!power.Callback && live.empty());
+    vc::Devices warming(true);
+    power.Callback(power.Context, PBT_APMSUSPEND, nullptr);
+    rejects([&]{warming.start(engine, "mic", "仮想", "speaker");}, "System suspended");
+    CHECK(live.empty());
 }
 
 int main() {

@@ -17,7 +17,8 @@ struct Endpoint {
 // alive through stop(). A failed poll requires a fresh session.
 class Devices {
 public:
-    Devices();
+    // Watch for suspend/resume from before warm-up until stream shutdown.
+    explicit Devices(bool watchPower = false);
     ~Devices();
     Devices(const Devices&) = delete;
     Devices& operator=(const Devices&) = delete;
@@ -27,7 +28,8 @@ public:
     // different endpoint from the main output. Leave it empty to disable.
     void start(AudioEngine& engine, const std::string& input, const std::string& output,
                const std::string& monitor);
-    void poll();
+    // True while the optional monitor is offline. Critical faults throw.
+    bool poll();
     std::string describe() const;
     void stop() noexcept;
 

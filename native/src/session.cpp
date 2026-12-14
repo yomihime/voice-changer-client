@@ -235,16 +235,21 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
     std::atomic<bool> converting{false};
     LiveBacklog backlog{gate};
     BackendClient client(o.port, [&]{ return done.load() || stop() || (converting.load() && backlog.expired()); }, o.target);
+    // A suspend even during warm-up cancels the original request to start
+    // capture. Keep the engine alive until the last device callback exits.
+    std::optional<AudioEngine> audio;
+    Devices devices(true);
     auto p = prepare(client, stop, report, o);
     p.dsp = dsp.stats();
     p.bufferLimitMs = bufferLimit(o, p.host);
     backlog.limit = p.bufferLimitMs * 48;
-    AudioEngine engine(p.host.blockFrames, !o.monitor.empty(), o.dry, gate, backlog.limit, o.recordOutput);
+    auto& engine = audio.emplace(p.host.blockFrames, !o.monitor.empty(), o.dry, gate, backlog.limit, o.recordOutput);
     backlog.engine = &engine;
     engine.setGains(o.inGain, o.outGain, o.monitorGain);
-    Devices devices;
     ensureRunning(stop);
     devices.start(engine, o.input, o.output, o.monitor);
+    p.monitorOffline = devices.poll();
+    std::atomic<bool> monitorOffline{p.monitorOffline};
     p.devices = devices.describe();
     report(p);
     ensureRunning(stop);
@@ -253,6 +258,7 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
     // observes a partially updated response during the WinHTTP wait.
     std::mutex progressMutex;
     Progress latest = p;
+    std::string currentDevices = p.devices;
     Clock::time_point flightStart{};
     const auto notify = [&](bool fromWorker) {
         std::lock_guard lock(progressMutex);
@@ -260,6 +266,8 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
         if (!fromWorker && (latest.phase == "resetting") != gate.pending()) return;
         if (fromWorker) latest = p;
         auto snapshot = latest;
+        snapshot.devices = currentDevices;
+        snapshot.monitorOffline = monitorOffline.load();
         snapshot.engine = engine.stats();
         snapshot.inFlight = converting.load();
         if (snapshot.inFlight) {
@@ -364,7 +372,8 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
             try {
                 const auto stats = engine.stats();
                 changed = send(client, samples, p, {-1, float(stats.mainQueued) / 48,
-                    o.monitor.empty() ? -1.f : float(stats.monitorQueued) / 48, float(stats.inputDropped)});
+                    o.monitor.empty() || monitorOffline.load() ? -1.f : float(stats.monitorQueued) / 48,
+                    float(stats.inputDropped)});
             } catch (const std::exception& error) {
                 converting = false;
                 backlog.started = {};
@@ -397,7 +406,12 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
             if (o.seconds && now - started >= std::chrono::seconds(o.seconds)) break;
             if (now - last > 2s) throw std::runtime_error("Clock discontinuity. Restart the session.");
             last = now;
-            devices.poll();
+            const bool offline = devices.poll();
+            if (offline != monitorOffline.load()) {
+                std::lock_guard lock(progressMutex);
+                monitorOffline.store(offline);
+                currentDevices = devices.describe();
+            }
             if (o.liveGains) {
                 float input = o.inGain, main = o.outGain, monitor = o.monitorGain;
                 o.liveGains(input, main, monitor);
@@ -419,6 +433,8 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
         if (std::string(error.what()) != "Cancelled") throw;
     }
     p.engine = engine.stats();
+    p.devices = currentDevices;
+    p.monitorOffline = monitorOffline.load();
     p.phase = "stopped";
     report(p);
 }
