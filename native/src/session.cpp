@@ -74,6 +74,7 @@ Progress prepare(BackendClient& client, const Stop& stop, const Notify& report, 
     progress.phase = "warming";
     report(progress);
     warm(client, stop, progress.host);
+    progress.transport = client.binaryAudio() ? "pcm-v1" : "http";
     progress.phase = "running";
     return progress;
 }
@@ -122,13 +123,19 @@ int bufferLimit(const Options& o, const ServerInfo& host) {
     return o.autoClear ? std::max(o.bufferLimitMs, int((host.blockFrames+47)/48)+100) : 3000;
 }
 
-std::vector<float> send(BackendClient& client, const std::vector<float>& data, Progress& p) {
+std::vector<float> send(BackendClient& client, const std::vector<float>& data, Progress& p,
+                        PlaybackMetrics playback = {}) {
+    if (p.linkRtf >= 0) playback.previousRoundtrip = float(p.lastMs);
+    ServerMetrics server;
     const auto start = Clock::now();
-    auto changed = client.convert(data.data(), data.size());
+    auto changed = client.convert(data.data(), data.size(), playback, &server);
+    // Stop can cancel a pending request. Publish both halves of the same
+    // completed block together, including in the final stopped snapshot.
+    p.server = server;
     p.lastMs = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
     // Input duration determines whether we can keep up with capture. Some
     // backends return a variable number of samples after crossfading.
-    p.rtf = p.lastMs * 48.0 / data.size();
+    p.linkRtf = p.rtf = p.lastMs * 48.0 / data.size();
     ++p.blocks;
     p.outputFrames += changed.size();
     p.peak = 0;
@@ -288,6 +295,9 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
                 backlog.clearedDrops = engine.stats().inputDropped;
                 p.phase = "resetting";
                 p.peak = p.lastMs = p.rtf = 0;
+                p.linkRtf = -1;
+                p.server = {};
+                p.transport.clear();
                 const bool automatic = !command && backlog.automatic;
                 if (automatic) {
                     const auto now = Clock::now();
@@ -326,6 +336,7 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
                 }
                 backlog.automatic=false;
                 backlog.slow=0;
+                p.transport = client.binaryAudio() ? "pcm-v1" : "http";
                 p.phase = "running";
                 engine.resume();
                 notify(true);
@@ -351,7 +362,9 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
                 converting = true;
             }
             try {
-                changed = send(client, samples, p);
+                const auto stats = engine.stats();
+                changed = send(client, samples, p, {-1, float(stats.mainQueued) / 48,
+                    o.monitor.empty() ? -1.f : float(stats.monitorQueued) / 48, float(stats.inputDropped)});
             } catch (const std::exception& error) {
                 converting = false;
                 backlog.started = {};

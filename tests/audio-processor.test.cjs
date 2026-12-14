@@ -63,6 +63,29 @@ test('main-thread input and status backpressure retain one outstanding and one l
   assert.equal(messages.filter(message => message.commandType === 'sendRealtimeOutputStatus').length, 2);
 });
 
+test('worklet counts one underrun per playback gap and excludes startup and reset silence', async () => {
+  const { instance, command, process } = await processor();
+  const play = () => command('sendConvertedVoice', { voice: new Float32Array(128) });
+  command('start', { epoch: 1 });
+  process();
+  assert.equal(instance.metrics().outputUnderruns, 0);
+  play();
+  process();
+  process();
+  process();
+  assert.equal(instance.metrics().outputUnderruns, 1);
+  play();
+  process();
+  command('resetBuffer');
+  command('start', { epoch: 2 });
+  process();
+  assert.equal(instance.metrics().outputUnderruns, 1);
+  play();
+  process();
+  process();
+  assert.equal(instance.metrics().outputUnderruns, 2);
+});
+
 test('output ring is duration bounded and drops the oldest PCM with counters', async () => {
   const { instance, command, process } = await processor(8000);
   command('config', { config: { sendingChunkSec: 0.02, maxOutputBufferSec: 0.02 } });

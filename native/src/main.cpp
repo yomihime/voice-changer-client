@@ -16,7 +16,8 @@ BOOL WINAPI interrupt(DWORD signal) {
 
 Json describe(const vc::ServerInfo& i, int created = -1) {
     Json result={{"instance",i.instance},{"slot",i.slot},{"device",i.device},{"backend",i.backend},
-            {"ready",i.ready},{"busy",i.busy},{"passthrough",i.passthrough},{"blockFrames",i.blockFrames}};
+            {"ready",i.ready},{"busy",i.busy},{"passthrough",i.passthrough},{"blockFrames",i.blockFrames},
+            {"binaryPcm",i.binaryPcm}};
     if (!i.beatricePreference.empty()) result["beatriceBackend"]=i.beatricePreference;
     if (vc::isBeatriceBackend(i.backend)) result["experimental"]=i.backend=="beatrice-open";
     if (i.catalog) for (const auto& model : i.catalog->models) {
@@ -101,7 +102,13 @@ int wmain(int argc, wchar_t** argv) try {
     }
     if (args.count("--port")) o.port = static_cast<unsigned short>(number(args["--port"],65535));
     if (mode == "probe") {
-        emit(describe(vc::BackendClient(o.port).probe()));
+        const auto info = vc::BackendClient(o.port).probe();
+        auto report = describe(info);
+        report["audio_session"] = {
+            {"busy",info.sessionBusy ? Json(*info.sessionBusy) : Json(nullptr)},
+            {"transport",info.sessionTransport.empty() ? Json(nullptr) : Json(info.sessionTransport)},
+            {"binary_pcm",info.binaryPcm},{"metrics",info.sessionMetrics}};
+        emit(report);
         return 0;
     }
     if (mode == "devices") {
@@ -174,6 +181,7 @@ int wmain(int argc, wchar_t** argv) try {
     }
     const auto notify = [](const vc::Progress& p) {
         const auto& e = p.engine;
+        const auto value=[](double v){return v < 0 ? Json(nullptr) : Json(v);};
         emit({{"phase",p.phase},{"server",describe(p.host)},{"devices",p.devices},
             {"blocks",p.blocks},{"inputFrames",p.inputFrames},{"outputFrames",p.outputFrames},
             {"inputRms",p.dsp.inputRms},{"gateOpen",p.dsp.gateOpen},{"threshold",p.dsp.threshold},
@@ -182,6 +190,10 @@ int wmain(int argc, wchar_t** argv) try {
             {"mainUnderruns",e.mainUnderruns},{"monitorUnderruns",e.monitorUnderruns},
             {"mainPpm",e.mainPpm},{"monitorPpm",e.monitorPpm},
             {"rtf",p.rtf},{"overloaded",p.overloaded},{"limitMs",p.bufferLimitMs},
+            {"transport",p.transport.empty() ? Json(nullptr) : Json(p.transport)},
+            {"linkRtf",value(p.linkRtf)},{"serverRtf",value(p.server.rtf)},
+            {"serverProcessingMs",value(p.server.processing)},{"hostQueueMs",value(p.server.hostQueue)},
+            {"workerQueueMs",value(p.server.workerQueue)},
             {"autoResets",p.autoResets},{"resets",p.resets},{"resetDiscarded",p.resetDiscarded},
             {"queuedFrames",{e.inputQueued,e.mainQueued,e.monitorQueued}}});
     };

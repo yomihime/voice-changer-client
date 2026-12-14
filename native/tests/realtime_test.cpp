@@ -228,6 +228,9 @@ int wmain(int argc,wchar_t** argv) try {
             {"slot",p.host.slot},{"backend",p.host.backend},{"chunk",p.host.tuning.chunk},
             {"pitch",p.host.tuning.tran},{"speaker",p.host.tuning.speaker},
             {"rtf",p.rtf},{"overloaded",p.overloaded},{"limitMs",p.bufferLimitMs},{"autoResets",p.autoResets},
+            {"transport",p.transport},{"linkRtf",p.linkRtf},{"serverRtf",p.server.rtf},
+            {"serverProcessingMs",p.server.processing},{"hostQueueMs",p.server.hostQueue},
+            {"workerQueueMs",p.server.workerQueue},
             {"resets",p.resets},{"inFlight",p.inFlight},
             {"input",p.engine.inputQueued},{"main",p.engine.mainQueued},{"monitor",p.engine.monitorQueued}} << '\n';
     },&control);

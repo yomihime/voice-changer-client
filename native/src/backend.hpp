@@ -3,7 +3,9 @@
 #include <cstddef>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -103,6 +105,19 @@ struct ServerInfo {
     std::string beatricePreference; // Empty on Workers predating atomic engine selection.
     std::string backendFor(const ModelSlot& model) const;
     ServerDeviceInfo serverDevice;
+    bool binaryPcm = false;
+    std::optional<bool> sessionBusy;
+    std::string sessionTransport;
+    std::map<std::string, double> sessionMetrics;
+};
+
+// Negative measurements are unavailable. Queue and processing times are ms.
+struct PlaybackMetrics {
+    float previousRoundtrip = -1, playbackQueue = -1, monitorQueue = -1, inputDropped = -1;
+};
+
+struct ServerMetrics {
+    float processing = -1, workerQueue = -1, hostQueue = -1, rtf = -1;
 };
 
 // LAN credentials live only for the selected connection, never in client.json.
@@ -148,7 +163,9 @@ public:
     void pauseAudio();
     ServerInfo restoreAudio(const ServerInfo& verified);
     void begin();
-    std::vector<float> convert(const float* mono, std::size_t frames);
+    bool binaryAudio() const;
+    std::vector<float> convert(const float* mono, std::size_t frames,
+                              PlaybackMetrics playback = {}, ServerMetrics* server = nullptr);
 
 private:
     ServerInfo probeForWrite(bool reserve);

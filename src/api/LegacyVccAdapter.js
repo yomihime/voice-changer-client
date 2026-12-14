@@ -122,7 +122,9 @@ export class LegacyVccAdapter {
           if (!response.ok) {
             const detail = data?.error || data?.detail || data;
             const code = typeof detail?.code === 'string' ? detail.code : 'http_error';
-            throw failure(code, detail?.message || detail?.reason || `HTTP ${response.status}`, {
+            const reason = code === 'session_busy' ? '別の音声セッションが使用中です。'
+              : code === 'session_expired' ? '音声セッションの有効期限が切れました。' : null;
+            throw failure(code, reason || detail?.message || detail?.reason || `HTTP ${response.status}`, {
               status: response.status, statusText: response.statusText || code,
               detail: typeof detail === 'string' ? detail : JSON.stringify(detail),
               result_may_have_applied: options.method === 'POST' && code !== 'slot_occupied'
@@ -235,10 +237,11 @@ export class LegacyVccAdapter {
     this.mutations = result.catch(() => {});
     return result;
   }
-  async form(path, values, generation, options = {}) {
+  async form(path, values, generation, { lease, ...options } = {}) {
     const body = new FormData();
     for (const [key, value] of Object.entries(values)) body.append(key, typeof value === 'boolean' ? String(value) : value);
-    return this.json(path, generation, { method: 'POST', body, ...options });
+    return this.json(lease ? '/api/v1/session' + path : path, generation, { method: 'POST', body, ...options,
+      ...(lease ? lease.authorize() : {}) });
   }
   async setting(key, value, generation, options = {}) {
     const response = await this.form('/update_settings', { key, val: value }, generation, options);
@@ -250,17 +253,23 @@ export class LegacyVccAdapter {
     }
     return info;
   }
-  async audioChange(generation, operation, { reset = true } = {}) {
+  async audioChange(generation, operation, { reset = true, metadata = false } = {}) {
+    const host = this.client.host;
+    const claim = !metadata || host?.extendedSession ? host?.acquire(true) : null;
     const end = this.client.beginAudioChange('音声設定が変更されました。確認後に再開してください。');
     try {
-      const result = await operation();
+      const lease = claim ? await claim.ready : null;
+      if (host && !claim) await host.releasing;
+      this.client.assertGeneration(generation);
+      const result = await operation(lease);
       const info = this.snapshotGeneration === generation ? this.snapshot : null;
       if (reset && info?.clientCapabilities?.audioEpoch === true && info.serverAudioStated === 0) {
-        await this.form('/reset_audio', {}, generation);
+        await this.form('/reset_audio', {}, generation, { lease });
       }
       end();
       return result;
     } catch (error) { end(error); throw error; }
+    finally { if (claim) await claim.release(); }
   }
   getServerConfiguration = async () => this.configuration(await this.readInfo());
   getServerSlotInfos = async () => this.slots(await this.readInfo());
@@ -347,10 +356,10 @@ export class LegacyVccAdapter {
       const changesAudio = changes.some(([key]) => AUDIO_CONFIG.has(key));
       if (changes.some(([key]) => AUDIO_CONFIG.has(key) && key !== 'pass_through')) this.stopped(info);
       // Validate the full patch before the first write. The legacy API has no transaction/revision.
-      const apply = async () => {
+      const apply = async lease => {
         for (const [key, value] of updates) {
-          info = await this.setting(key, value, generation,
-            ['modelSlotIndex', 'gpu', 'rvcBackend'].includes(key) ? { timeoutMs: this.modelTimeoutMs } : {});
+          info = await this.setting(key, value, generation, { lease,
+            timeoutMs: ['modelSlotIndex', 'gpu', 'rvcBackend'].includes(key) ? this.modelTimeoutMs : this.timeoutMs });
           if (['modelSlotIndex', 'gpu', 'rvcBackend'].includes(key)) this.runtimeReady(info);
         }
         return this.configuration(info);
@@ -387,22 +396,24 @@ export class LegacyVccAdapter {
           }
         } else throw failure('unsupported', `${key} のモデル編集は未対応です。`);
       }
-      const apply = async () => {
+      const apply = async lease => {
         for (const [key, value] of changes) {
           if (METADATA_KEYS[key]) {
             const result = await this.form('/update_model_info', { newData: JSON.stringify({ slot: index,
-              key: METADATA_KEYS[key], val: key === 'speakers' ? JSON.stringify(value) : value }) }, generation);
+              key: METADATA_KEYS[key], val: key === 'speakers' ? JSON.stringify(value) : value }) }, generation, { lease });
             if (!isLegacyVccInfo(result)) throw failure('failed', 'モデル情報の更新に失敗しました。', { result_may_have_applied: true });
             info = await this.readInfo(generation);
             if (!same(this.slot(info, index)[METADATA_KEYS[key]], value)) throw failure('setting_rejected', 'モデル情報が適用されませんでした。');
           } else {
             info = await this.setting(key === 'chunk_sec' ? 'serverReadChunkSize' : SLOT_SETTINGS[key],
-              key === 'chunk_sec' ? legacyChunkUnits(value) : value, generation);
+              key === 'chunk_sec' ? legacyChunkUnits(value) : value, generation, { lease });
           }
         }
         return this.slots(info).find(slot => slot.slot_index === index);
       };
-      return changesAudio ? this.audioChange(generation, apply) : apply();
+      return changesAudio ? this.audioChange(generation, apply, {
+        metadata: changes.some(([key]) => METADATA_KEYS[key])
+      }) : apply();
     });
   }
   uploadFile(prefix, file, onProgress = () => {}, generation = this.client.generation) {
@@ -492,13 +503,14 @@ export class LegacyVccAdapter {
         && !info.serverAudioOutputDevices?.some(device => device.index === info.serverMonitorDeviceId)) {
         throw failure('device_unavailable', 'サーバーのモニターデバイスが見つかりません。');
       }
-      return this.audioChange(generation, async () => {
-        info = await this.setting('serverAudioStated', 1, generation);
+      return this.audioChange(generation, async lease => {
+        info = await this.setting('serverAudioStated', 1, generation, { lease });
         return this.localInfo(info);
       }, { reset: false });
     });
   }
   stopServerDevice() {
-    return this.mutate(async generation => this.localInfo(await this.setting('serverAudioStated', 0, generation)));
+    return this.mutate(async generation => this.audioChange(generation,
+      async lease => this.localInfo(await this.setting('serverAudioStated', 0, generation, { lease })), { reset: false }));
   }
 }

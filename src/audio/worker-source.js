@@ -11,7 +11,7 @@ class VoiceChangerProcessor extends AudioWorkletProcessor {
       realtimeOutputStatusEnabled: false, realtimeOutputStatusSendIntervalSec: 0.2,
       isPassthroughEnabled: false };
     this.stats = { droppedOutputFrames: 0, discardedOutputFrames: 0, droppedInputFrames: 0,
-      droppedInputChunks: 0, inputFrames: 0,
+      droppedInputChunks: 0, inputFrames: 0, outputUnderruns: 0,
       playedFrames: 0, recordingDroppedFrames: 0, inputRecordingTruncated: false,
       outputRecordingTruncated: false };
     this.inputRecording = [];
@@ -36,6 +36,7 @@ class VoiceChangerProcessor extends AudioWorkletProcessor {
     this.outputRead = 0;
     this.outputWrite = 0;
     this.outputFrames = 0;
+    this.playing = false;
   }
   clearBuffers() {
     this.stats.discardedOutputFrames += this.outputFrames;
@@ -45,6 +46,7 @@ class VoiceChangerProcessor extends AudioWorkletProcessor {
     this.outputRead = 0;
     this.outputWrite = 0;
     this.outputFrames = 0;
+    this.playing = false;
     this.statusFrames = 0;
     this.inputInFlight = false;
     this.pendingInput = null;
@@ -254,6 +256,12 @@ class VoiceChangerProcessor extends AudioWorkletProcessor {
     } else {
       if (input) this.capture(input);
       const count = Math.min(output.length, this.outputFrames);
+      // Count one starvation per gap, excluding initial prebuffer silence.
+      if (count) this.playing = true;
+      if (this.playing && count < output.length) {
+        this.stats.outputUnderruns++;
+        this.playing = false;
+      }
       for (let index = 0; index < count; index++) {
         output[index] = this.outputBuffer[this.outputRead];
         this.outputRead = (this.outputRead + 1) % this.outputBuffer.length;

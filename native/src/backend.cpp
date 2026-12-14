@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <atomic>
 #include <cctype>
 #include <limits>
@@ -269,7 +270,7 @@ std::string encode(const std::vector<std::int16_t>& pcm) {
     return encodeBytes(reinterpret_cast<const BYTE*>(pcm.data()), static_cast<DWORD>(pcm.size() * 2));
 }
 
-std::string encodeInput(const float* mono, std::size_t frames) {
+std::vector<std::int16_t> quantize(const float* mono, std::size_t frames) {
     require(mono && frames && frames <= maxFrames, "Invalid PCM block");
     std::vector<std::int16_t> pcm(frames);
     for (std::size_t i = 0; i < frames; ++i) {
@@ -278,7 +279,16 @@ std::string encodeInput(const float* mono, std::size_t frames) {
         // Match Math.round, including negative half-way values.
         pcm[i] = static_cast<std::int16_t>(std::floor(value * (value < 0 ? 32768 : 32767) + 0.5));
     }
-    return encode(pcm);
+    return pcm;
+}
+
+std::vector<float> samples(const std::vector<std::int16_t>& pcm, std::size_t expected, bool variable) {
+    require(variable || pcm.size() == expected, "PCM frame count mismatch");
+    std::vector<float> output(pcm.size());
+    std::transform(pcm.begin(), pcm.end(), output.begin(), [](std::int16_t sample) {
+        return sample / (sample < 0 ? 32768.f : 32767.f);
+    });
+    return output;
 }
 
 std::vector<float> decodeOutput(const Json& value, std::size_t expected, bool variable) {
@@ -294,12 +304,43 @@ std::vector<float> decodeOutput(const Json& value, std::size_t expected, bool va
     pcm.resize(bytes / 2);
     // Crypt32 also accepts whitespace and trailing junk. Require canonical base64.
     require(encode(pcm) == text, "Invalid PCM base64");
-    require(variable || pcm.size() == expected, "PCM frame count mismatch");
-    std::vector<float> output(pcm.size());
-    std::transform(pcm.begin(), pcm.end(), output.begin(), [](std::int16_t sample) {
-        return sample / (sample < 0 ? 32768.f : 32767.f);
-    });
-    return output;
+    return samples(pcm, expected, variable);
+}
+
+// Windows x64 is little endian. Copy bytes to avoid unaligned loads and aliasing.
+constexpr std::size_t headerBytes = 64;
+static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
+std::string pcmPacket(const std::string& epoch, std::uint32_t revision, std::uint64_t sequence,
+                      const std::vector<std::int16_t>& input, PlaybackMetrics metrics) {
+    require(sequence > 0 && sequence <= UINT32_MAX, "Audio sequence exhausted");
+    std::string packet = "VCP1" + epoch;
+    const std::uint32_t fields[]{revision, std::uint32_t(sequence), std::uint32_t(input.size())};
+    const float values[]{metrics.previousRoundtrip, metrics.playbackQueue, metrics.monitorQueue, metrics.inputDropped};
+    packet.append(reinterpret_cast<const char*>(fields), sizeof(fields));
+    packet.append(reinterpret_cast<const char*>(values), sizeof(values));
+    packet.append(reinterpret_cast<const char*>(input.data()), input.size() * 2);
+    return packet;
+}
+
+std::vector<float> pcmResponse(const std::string& request, const std::string& response,
+                               std::size_t frames, bool variable, ServerMetrics* server) {
+    require(response.size() >= headerBytes && response.compare(0, 44, request, 0, 44) == 0,
+        "Stale VCC audio response");
+    std::uint32_t count;
+    std::memcpy(&count, response.data() + 44, sizeof(count));
+    require(count > 0 && count <= maxFrames && response.size() == headerBytes + count * 2,
+        "Invalid mono PCM response");
+    float values[4];
+    std::memcpy(values, response.data() + 48, sizeof(values));
+    for (float value : values)
+        require(std::isfinite(value) && (value == -1 || value >= 0), "Invalid VCC metric");
+    std::vector<std::int16_t> pcm(count);
+    std::memcpy(pcm.data(), response.data() + headerBytes, count * 2);
+    require(response.size() != request.size() ||
+        std::memcmp(response.data() + headerBytes, request.data() + headerBytes, count * 2) != 0 ||
+        std::all_of(pcm.begin(), pcm.end(), [](auto s){ return s == 0; }), "Unchanged PCM: possible passThrough");
+    if (server) *server = {values[0], values[1], values[2], values[3]};
+    return samples(pcm, frames, variable);
 }
 
 bool deviceBusy(const Json& runtime) {
@@ -312,6 +353,8 @@ bool deviceBusy(const Json& runtime) {
 struct Transfer {
     std::string body;
     char chunk[16384];
+    bool socket = false;
+    std::atomic<WINHTTP_WEB_SOCKET_BUFFER_TYPE> type{WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE};
     std::atomic<DWORD> bytes{0};
     std::atomic<DWORD> error{0};
     HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -332,8 +375,15 @@ struct Transfer {
             transfer->error = static_cast<WINHTTP_ASYNC_RESULT*>(data)->dwError;
             break;
         case WINHTTP_CALLBACK_STATUS_READ_COMPLETE:
-            transfer->bytes = length;
+            if (transfer->socket) {
+                auto* read = static_cast<WINHTTP_WEB_SOCKET_STATUS*>(data);
+                transfer->bytes = read->dwBytesTransferred;
+                transfer->type = read->eBufferType;
+            } else {
+                transfer->bytes = length;
+            }
             break;
+        case WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE:
         case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
         case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
             break;
@@ -795,11 +845,15 @@ LanTarget LanTarget::parse(std::string line, unsigned short& port) {
 }
 
 struct BackendClient::Connection {
+    using Clock = std::chrono::steady_clock;
     Handle session{WinHttpOpen(L"VCClient/1", WINHTTP_ACCESS_TYPE_NO_PROXY,
         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC), WinHttpCloseHandle};
     Handle host{nullptr, WinHttpCloseHandle};
+    Handle socket{nullptr, WinHttpCloseHandle};
+    Transfer* channel = nullptr; // Owned by the WebSocket handle until HANDLE_CLOSING.
     std::string epoch;
-    std::wstring lease;
+    std::string lease;
+    std::uint32_t revision = 0;
     std::uint64_t sequence = 0;
     bool variable = false;
     ServerInfo observed;
@@ -820,6 +874,7 @@ struct BackendClient::Connection {
     }
 
     ~Connection() {
+        disconnect();
         if (lease.empty()) return;
         // Stopping the stream cancels /test, not the bounded release. A
         // lost release is harmless: the Host expires an idle reservation.
@@ -842,21 +897,72 @@ struct BackendClient::Connection {
         const auto token = label(field(reply, "token"));
         require(token.size() == 64 && token.find_first_not_of("0123456789abcdef") == std::string::npos,
             "Invalid Host session token");
-        lease = L"X-VCC-Session: " + std::wstring(token.begin(),token.end()) + L"\r\n";
+        lease = token;
     }
 
     void checkStop() const {
         require(!stop || !stop(), "Cancelled");
     }
 
+    void waitFor(Transfer& transfer, Clock::time_point deadline) const {
+        for (;;) {
+            checkStop();
+            require(Clock::now() < deadline, "VCC response timed out");
+            const auto result = WaitForSingleObject(transfer.event, 25);
+            if (result == WAIT_TIMEOUT) continue;
+            check(result == WAIT_OBJECT_0);
+            checkStop();
+            if (const DWORD code = transfer.error.load())
+                throw std::runtime_error("WinHTTP error " + std::to_string(code));
+            return;
+        }
+    }
+
+    void disconnect() {
+        // Closing the handle also abandons pending async I/O. Never wait for
+        // a remote close handshake on reset, cancellation or shutdown.
+        socket.reset();
+        channel = nullptr;
+        epoch.clear();
+    }
+
+    std::string exchange(std::string message, bool binary, int timeoutMs) {
+        const auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
+        const auto whole = binary ? WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE : WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE;
+        const auto fragment = binary ? WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE : WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE;
+        const auto limit = binary ? headerBytes + maxFrames * 2 : 4096;
+        const auto complete = [&](DWORD code) {
+            if (code != NO_ERROR) throw std::runtime_error("WinHTTP error " + std::to_string(code));
+            waitFor(*channel, deadline);
+        };
+        checkStop();
+        channel->body = std::move(message);
+        complete(WinHttpWebSocketSend(socket.get(), whole, channel->body.data(),
+            static_cast<DWORD>(channel->body.size())));
+        std::string response;
+        for (;;) {
+            complete(WinHttpWebSocketReceive(socket.get(), channel->chunk, sizeof(channel->chunk), nullptr, nullptr));
+            const auto type = channel->type.load();
+            require(type == fragment || type == whole, "VCC audio channel closed or invalid response");
+            const auto bytes = channel->bytes.load();
+            require(response.size() + bytes <= limit, "VCC response too large");
+            response.append(channel->chunk, bytes);
+            if (type == whole) return response;
+        }
+    }
+
     Json request(const wchar_t* path, std::size_t limit, int timeoutMs, std::string body = {},
-                 const wchar_t* headers = L"Content-Type: application/json\r\n") {
+                 const wchar_t* headers = L"Content-Type: application/json\r\n", bool upgrade = false) {
         Handle http{WinHttpOpenRequest(host.get(), body.empty() ? L"GET" : L"POST", path,
             nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, authorization.empty()?0:WINHTTP_FLAG_SECURE), WinHttpCloseHandle};
         check(http != nullptr);
         DWORD disabled = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
         check(WinHttpSetOption(http.get(), WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled)) != FALSE);
         check(WinHttpSetTimeouts(http.get(), 1000, 1500, 3000, timeoutMs) != FALSE);
+        if (upgrade) {
+            require(authorization.empty(), "Local audio channel required");
+            check(WinHttpSetOption(http.get(), WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0) != FALSE);
+        }
         auto pending = std::make_unique<Transfer>();
         check(pending->event != nullptr);
         pending->body = std::move(body);
@@ -867,25 +973,15 @@ struct BackendClient::Connection {
             != WINHTTP_INVALID_STATUS_CALLBACK);
         auto* transfer = pending.release();
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
-        const auto wait = [&] {
-            for (;;) {
-                checkStop();
-                require(std::chrono::steady_clock::now() < deadline, "VCC response timed out");
-                const auto result = WaitForSingleObject(transfer->event, 25);
-                if (result == WAIT_TIMEOUT) continue;
-                check(result == WAIT_OBJECT_0);
-                checkStop();
-                if (const DWORD code = transfer->error.load())
-                    throw std::runtime_error("WinHTTP error " + std::to_string(code));
-                return;
-            }
-        };
+        const auto wait = [&] { waitFor(*transfer, deadline); };
         const auto size = static_cast<DWORD>(transfer->body.size());
         checkStop();
         if (!authorization.empty())
             check(WinHttpAddRequestHeaders(http.get(),authorization.c_str(),static_cast<DWORD>(-1),WINHTTP_ADDREQ_FLAG_ADD));
-        if (!lease.empty() && size)
-            check(WinHttpAddRequestHeaders(http.get(), lease.c_str(), static_cast<DWORD>(-1), WINHTTP_ADDREQ_FLAG_ADD));
+        if (!lease.empty() && size) {
+            const auto header = L"X-VCC-Session: " + std::wstring(lease.begin(),lease.end()) + L"\r\n";
+            check(WinHttpAddRequestHeaders(http.get(), header.c_str(), static_cast<DWORD>(-1), WINHTTP_ADDREQ_FLAG_ADD));
+        }
         check(WinHttpSendRequest(http.get(), headers, static_cast<DWORD>(-1),
             size ? transfer->body.data() : nullptr, size, size, context) != FALSE);
         wait();
@@ -895,6 +991,16 @@ struct BackendClient::Connection {
         DWORD length = sizeof(status);
         check(WinHttpQueryHeaders(http.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             nullptr, &status, &length, nullptr) != FALSE);
+        if (upgrade) {
+            require(status == 101, "VCC audio upgrade rejected");
+            auto context = std::make_unique<Transfer>();
+            check(context->event != nullptr);
+            context->socket = true;
+            socket.reset(WinHttpWebSocketCompleteUpgrade(http.get(), reinterpret_cast<DWORD_PTR>(context.get())));
+            check(socket != nullptr);
+            channel = context.release();
+            return {};
+        }
         std::string response;
         for (;;) {
             check(WinHttpReadData(http.get(), transfer->chunk, sizeof(transfer->chunk), nullptr) != FALSE);
@@ -1039,6 +1145,20 @@ ServerInfo BackendClient::probeForWrite(bool reserve) {
     }
     if (reserve) connection_->reserve(host);
     auto info = describe(host, connection_->request(L"/info", 4 * 1024 * 1024, 4500));
+    const auto& session = field(host, "audio_session");
+    info.binaryPcm = connection_->authorization.empty() && field(session, "binary_pcm") == true;
+    // A writer sees its own reservation as busy. Never use it as a substitute
+    // for Server Device ownership when checking a live reconfiguration.
+    const auto& busy = field(session, "busy");
+    if (busy.is_boolean()) info.sessionBusy = busy.get<bool>();
+    const auto transport = label(field(session, "transport"));
+    if (transport == "pcm-v1" || transport == "http") info.sessionTransport = transport;
+    const auto& metrics = field(session, "metrics");
+    for (auto key : {"server_processing_ms","worker_queue_ms","host_queue_ms","server_rtf","link_rtf",
+                     "audio_roundtrip_ms","playback_queue_ms","monitor_queue_ms","input_dropped","blocks"}) {
+        const auto& value = field(metrics, key);
+        if (value.is_number() && value >= 0) info.sessionMetrics.emplace(key, value.get<double>());
+    }
     if(!connection_->authorization.empty()) {
         info.modelManagement=false;
         if(field(field(host,"lan"),"server_device_control")!=true) info.serverDevice.available=false;
@@ -1415,7 +1535,7 @@ ServerInfo BackendClient::reservePrevious(const ServerInfo& expected) {
 
 void BackendClient::pauseAudio() {
     require(!connection_->lease.empty(), "No active VCC session");
-    connection_->epoch.clear();
+    connection_->disconnect();
 }
 
 ServerInfo BackendClient::restoreAudio(const ServerInfo& verified) {
@@ -1441,7 +1561,7 @@ ServerInfo BackendClient::restoreAudio(const ServerInfo& verified) {
 
 void BackendClient::begin() {
     auto& c = *connection_;
-    c.epoch.clear();
+    c.disconnect();
     const auto prior = c.observed;
     const auto info = probeForWrite(true);
     require(!info.busy, "Server Device enabled or busy");
@@ -1460,23 +1580,58 @@ void BackendClient::begin() {
             && info.blockFrames == prior.blockFrames && sameTuning(info.tuning, prior.tuning)),
         "Host, Worker or model configuration changed");
     if (!prior.instance.empty()) checkSlot(prior,info,info.slot);
-    const auto reset = c.request(L"/api/v1/session/reset_audio", 4096, 60000, "{}");
+    wchar_t transport[5]{};
+    const bool forceHttp = GetEnvironmentVariableW(L"VCC_AUDIO_TRANSPORT", transport, 5) == 4
+        && _wcsicmp(transport, L"http") == 0;
+    const bool binary = info.binaryPcm && !forceHttp;
+    const auto reset = c.request(L"/api/v1/session/reset_audio", 4096, 60000, "{}",
+        binary ? L"Content-Type: application/json\r\nX-VCC-Transport: pcm-v1\r\n" : L"Content-Type: application/json\r\n");
     const auto epoch = label(field(reset, "stream_epoch"));
     require(!epoch.empty() && epoch.size() <= 64, "Invalid audio epoch");
+    if (binary) {
+        const auto& revision = field(reset, "config_revision");
+        require(epoch.size() == 32 && epoch.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos
+                && revision.is_number_unsigned() && revision > 0 && revision <= UINT32_MAX,
+                "Invalid PCM stream configuration");
+        c.revision = revision.get<std::uint32_t>();
+        try {
+            c.request(L"/api/v1/audio", 0, 3000, {}, L"", true);
+            const Json hello{{"token",c.lease},{"stream_epoch",epoch},{"config_revision",c.revision}};
+            const auto ack = Json::parse(c.exchange(hello.dump(), false, 3000), nullptr, false);
+            require(field(ack, "ready") == true, "VCC audio channel not ready");
+        } catch (...) {
+            c.disconnect();
+            throw;
+        }
+    }
     c.epoch = epoch;
-    c.sequence = 0;
+    c.sequence = binary ? 1 : 0;
     c.variable = info.backend == "official";
 }
 
-std::vector<float> BackendClient::convert(const float* mono, std::size_t frames) {
+bool BackendClient::binaryAudio() const {
+    return connection_->socket != nullptr;
+}
+
+std::vector<float> BackendClient::convert(const float* mono, std::size_t frames,
+                                           PlaybackMetrics playback, ServerMetrics* server) {
     auto& c = *connection_;
     require(!c.epoch.empty(), "No active VCC session");
-    const auto timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
-    Json audio{{"timestamp", timestamp}, {"stream_epoch", c.epoch},
-        {"sequence", c.sequence}, {"buffer", encodeInput(mono, frames)}};
+    const auto input = quantize(mono, frames);
+    if (server) *server = {};
     // Never replay a block when the server may already have consumed it.
     try {
+        if (c.socket) {
+            auto reply = c.exchange(pcmPacket(c.epoch, c.revision, c.sequence, input, playback),
+                true, c.sequence == 1 ? 60000 : 10000);
+            auto output = pcmResponse(c.channel->body, reply, frames, c.variable, server);
+            ++c.sequence;
+            return output;
+        }
+        const auto timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        Json audio{{"timestamp", timestamp}, {"stream_epoch", c.epoch},
+            {"sequence", c.sequence}, {"buffer", encode(input)}};
         const auto reply = c.request(L"/api/v1/session/test", maxEncoded + 4096, c.sequence ? 10000 : 60000, audio.dump());
         const auto& stamp = field(reply, "timestamp");
         const auto& seq = field(reply, "sequence");
@@ -1490,7 +1645,7 @@ std::vector<float> BackendClient::convert(const float* mono, std::size_t frames)
         ++c.sequence;
         return output;
     } catch (...) {
-        c.epoch.clear();
+        c.disconnect();
         throw;
     }
 }

@@ -25,6 +25,7 @@ class VoiceChangerWorkletNode extends AudioWorkletNode {
     this.currentWorkletSetting = { realtimeOutputStatusEnabled: false, realtimeOutputStatusSendIntervalSec: 0.2,
       isPassthroughEnabled: false, sendingChunkSec: 0.2, maxOutputBufferSec: 1, maxRecordingSec: 60 };
     this.transport = new AudioTransport({
+      processorMetrics: () => this.processorMetrics,
       onOutput: (voice, frame) => this.sendConvertedVoice(voice, frame.epoch),
       onError: error => this.reportError(error)
     });
