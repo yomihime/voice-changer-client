@@ -469,6 +469,44 @@ void jitterAndLongBlocks() {
     }
 }
 
+void monitorReconnect() {
+    for (bool dry : {false, true}) {
+        vc::StreamControl gate;
+        AudioEngine engine(960, true, dry, gate);
+        Buffer mic(960, 0.25f), converted(960, 0.5f), out(960);
+        auto process = [&] {
+            engine.capture(mic.data(), mic.size());
+            CHECK(engine.take(out.data()));
+            engine.publish(converted.data(), converted.size());
+        };
+        process();
+        engine.detachMonitor();
+        process();
+        CHECK(!gate.pending() && engine.stats().monitorQueued == 960);
+        engine.render(false, out.data(), out.size());
+        engine.render(false, out.data(), out.size());
+        CHECK(uniform(out, 0.5f));
+        engine.render(true, out.data(), out.size());
+        CHECK(uniform(out, 0.f) && !engine.stats().monitorQueued);
+        CHECK(engine.stats().mainQueued == 960 && !engine.stats().monitorDropped);
+        mic.assign(960, 0.125f);
+        converted.assign(960, -0.5f);
+        process();
+        engine.render(true, out.data(), out.size());
+        CHECK(uniform(out, 0.f));
+        engine.render(true, out.data(), out.size());
+        CHECK(uniform(out, dry ? 0.125f : -0.5f));
+        engine.detachMonitor();
+        gate.requestReset();
+        engine.reconfigure(480, 6000, false);
+        engine.render(true, out.data(), out.size());
+        CHECK(uniform(out, 0.f));
+        engine.resume();
+        engine.render(true, out.data(), out.size());
+        CHECK(uniform(out, 0.f) && !engine.stats().monitorQueued);
+    }
+}
+
 void threadedInput() {
     AudioEngine engine(128, false);
     constexpr int count = 20000;
@@ -512,6 +550,7 @@ int main() {
         inputAndReset();
         boostedGains();
         routesAndRecovery();
+        monitorReconnect();
         liveReset();
         threadedReset();
         liveBacklog();

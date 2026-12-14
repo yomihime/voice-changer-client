@@ -772,7 +772,11 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
         client.view.running=false;
         client.probing=false;
     }
-    if(frame==381) glfwSetWindowShouldClose(glfwGetCurrentContext(),1);
+    if(frame==380) {
+        client.options.target.address="192.0.2.1";
+        overlay.begin(Panel::Server);
+    }
+    if(frame==383) glfwSetWindowShouldClose(glfwGetCurrentContext(),1);
     composeClient(ui,screen);
     // Exercise the rendered controls directly, without sending OS input to the desktop.
     auto click=[&](const std::string& id) {
@@ -847,9 +851,17 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
         onKey({K::Escape});
     }
     if(frame==359) click("about");
-    if(frame==362) snapshot("dark-about");
+    if(frame==362) {
+        if(!ui.find("info.check") || !ui.find("info.manage")) throw std::runtime_error("Missing app management");
+        snapshot("dark-about");
+    }
     if(frame==364) click("port");
-    if(frame==367) {snapshot("server-device");click("server.device.2");}
+    if(frame==367) {
+        if(!ui.find("server.desktop")) throw std::runtime_error("Missing local server shortcut");
+        snapshot("server-device");
+        click("server.device.2");
+        overlay.server=desktop::Peer::Ready;
+    }
     if(frame==369) click("option.2");
     if(frame==371) {
         if(overlay.devices.monitor!=8) throw std::runtime_error("monitor not selected");
@@ -859,11 +871,16 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
     }
     if(frame==373) {snapshot("server-confirm-en"); click("server.device.0.less");}
     if(frame==375) {
+        overlay.server=desktop::Peer::Incomplete;
         if(overlay.confirmStart || overlay.devices.inputGain!=.95) throw std::runtime_error("unsafe confirmation");
         setLanguage(client.desktop.language=1);
         client.desktop.theme=vc::ThemeMode::Light;
     }
     if(frame==379) {snapshot("server-device-ja");click("server.done");}
+    if(frame==382) {
+        if(ui.find("server.desktop") || !ui.find("server.lan")) throw std::runtime_error("Local server offered on LAN");
+        snapshot("server-lan");
+    }
     if(frame==310 || frame==321) click("about");
     if(frame==314) click("info.choose");
     if(frame==324) click("info.ok");

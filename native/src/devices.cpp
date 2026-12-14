@@ -7,6 +7,8 @@
 #include "ma_config.hpp"
 
 #include <windows.h>
+#include <powrprof.h>
+#include <powerbase.h>
 #include <algorithm>
 #include <atomic>
 #include <sstream>
@@ -82,28 +84,63 @@ struct Devices::State {
         std::string requested, resolved;
         std::atomic<ULONGLONG> lastCallback{0};
 
-        const Entry& select(const std::vector<Entry>& entries) const {
+        const Entry* find(const std::vector<Entry>& entries) const {
             for (const auto& entry : entries) {
                 if (entry.endpoint.capture != (role == Role::input)) continue;
                 if (requested == "default" ? entry.isDefault : entry.endpoint.id == requested)
-                    return entry;
+                    return &entry;
             }
+            return nullptr;
+        }
+        const Entry& select(const std::vector<Entry>& entries) const {
+            if (const auto* entry = find(entries)) return *entry;
             throw std::runtime_error(std::string(label) + " unavailable: " + requested);
+        }
+        void interrupt() noexcept {
+            if (role == Role::monitor) owner.monitorFault.store(true);
+            else owner.fault.store(this);
+        }
+        bool audible() const noexcept {
+            return owner.active.load() && !owner.powerChanged.load() && !owner.fault.load() &&
+                (role != Role::monitor || (owner.monitorReady.load() && !owner.monitorFault.load()));
         }
     };
     Route routes[3]{{*this, Role::input, "input"}, {*this, Role::output, "output"},
                     {*this, Role::monitor, "monitor"}};
     std::atomic<bool> active{false};
     std::atomic<Route*> fault{nullptr};
-    ULONGLONG nextScan = 0;
-    std::string description;
+    std::atomic<bool> monitorReady{false}, monitorFault{false}, powerChanged{false};
+    HPOWERNOTIFY powerRegistration = nullptr;
+    ULONGLONG nextScan = 0, retryMonitor = 0;
+    std::string description, monitorDescription;
     static constexpr ULONGLONG timeoutMs = 2000;
 
-    State() {
+    static ULONG CALLBACK powerEvent(void* context, ULONG type, void*) noexcept {
+        if (type == PBT_APMSUSPEND || type == PBT_APMRESUMEAUTOMATIC ||
+            type == PBT_APMRESUMESUSPEND || type == PBT_APMRESUMECRITICAL)
+            static_cast<State*>(context)->powerChanged.store(true);
+        return ERROR_SUCCESS;
+    }
+    void checkPower() const {
+        if (powerChanged.load())
+            throw std::runtime_error("System suspended. Check devices and restart the session.");
+    }
+    explicit State(bool watchPower) {
         const ma_backend backend = ma_backend_wasapi;
         check(ma_context_init(&backend, 1, nullptr, &context), "WASAPI initialization");
+        if (watchPower) {
+            DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS subscription{powerEvent, this};
+            if (PowerRegisterSuspendResumeNotification(DEVICE_NOTIFY_CALLBACK, &subscription,
+                                                       &powerRegistration) != ERROR_SUCCESS) {
+                ma_context_uninit(&context);
+                throw std::runtime_error("Cannot monitor system power state");
+            }
+        }
     }
-    ~State() { ma_context_uninit(&context); }
+    ~State() {
+        if (powerRegistration) PowerUnregisterSuspendResumeNotification(powerRegistration);
+        ma_context_uninit(&context);
+    }
 
     // Keep a fault latched even if WASAPI restarts a detached endpoint.
     static void notify(const ma_device_notification* event) noexcept {
@@ -111,23 +148,23 @@ struct Devices::State {
             event->type == ma_device_notification_type_rerouted ||
             event->type == ma_device_notification_type_interruption_began) {
             auto* route = static_cast<Route*>(event->pDevice->pUserData);
-            route->owner.fault.store(route);
+            route->interrupt();
         }
     }
 
     static void data(ma_device* device, void* output, const void* input, ma_uint32 frames) noexcept {
         auto& route = *static_cast<Route*>(device->pUserData);
         auto& state = route.owner;
-        if (state.active.load() && !state.fault.load()) {
+        if (route.audible()) {
             const auto now = deviceTick();
             if (now - route.lastCallback.exchange(now) > timeoutMs) {
-                state.fault.store(&route);
+                route.interrupt();
             } else if (route.role == Role::input) {
                 if (input) state.engine->capture(static_cast<const float*>(input), frames);
                 return;
             } else {
                 state.engine->render(route.role == Role::monitor, static_cast<float*>(output), frames);
-                if (state.active.load() && !state.fault.load()) return;
+                if (route.audible()) return;
             }
         }
         if (output) std::fill_n(static_cast<float*>(output), frames, 0.0f);
@@ -144,7 +181,7 @@ struct Devices::State {
         config.capture.format = config.playback.format = ma_format_f32;
         config.capture.channels = config.playback.channels = 1;
         config.capture.shareMode = config.playback.shareMode = ma_share_mode_shared;
-        // Pin even a default selection; poll() asks the owner to rebuild on change.
+        // Pin even a default selection. Never follow a system reroute.
         if (capture) config.capture.pDeviceID = &entry.native;
         else config.playback.pDeviceID = &entry.native;
         config.pUserData = &route;
@@ -165,9 +202,46 @@ struct Devices::State {
         else
             describeFormat(out, device.playback, device.wasapi.actualBufferSizeInFramesPlayback);
     }
+
+    void detachMonitor() noexcept {
+        auto& route = routes[2];
+        monitorReady.store(false);
+        if (route.open) {
+            ma_device_uninit(&route.device);
+            route.open = false;
+        }
+        engine->detachMonitor();
+        monitorDescription.clear();
+        retryMonitor = deviceTick() + 1000;
+    }
+
+    void checkMonitor(const std::vector<Entry>& entries) {
+        auto& route = routes[2];
+        if (route.requested.empty()) return;
+        const auto* entry = route.find(entries);
+        // Even "default" is pinned to its original ID for the entire session.
+        if (!entry || entry->endpoint.id != route.resolved) {
+            if (route.open || !retryMonitor) detachMonitor();
+            return;
+        }
+        if (route.open || deviceTick() < retryMonitor || fault.load() || powerChanged.load()) return;
+        try {
+            monitorFault.store(false);
+            std::ostringstream format;
+            open(route, *entry, format);
+            check(ma_device_start(&route.device), "Starting monitor");
+            if (monitorFault.load() || !ma_device_is_started(&route.device))
+                throw std::runtime_error("Monitor interrupted during restart");
+            monitorDescription = format.str();
+            route.lastCallback.store(deviceTick());
+            monitorReady.store(true);
+        } catch (const std::runtime_error&) {
+            detachMonitor(); // A transient driver failure must not close the main output.
+        }
+    }
 };
 
-Devices::Devices() : state_(std::make_unique<State>()) {}
+Devices::Devices(bool watchPower) : state_(std::make_unique<State>(watchPower)) {}
 Devices::~Devices() { stop(); }
 
 std::vector<Endpoint> Devices::list() {
@@ -185,6 +259,7 @@ void Devices::start(AudioEngine& engine, const std::string& input, const std::st
     s.routes[2].requested = monitor;
     s.engine = &engine;
     try {
+        s.checkPower();
         const auto entries = enumerate(s.context);
         const auto& source = s.routes[0].select(entries);
         const auto& target = s.routes[1].select(entries);
@@ -196,12 +271,15 @@ void Devices::start(AudioEngine& engine, const std::string& input, const std::st
         out << "WASAPI shared";
         s.open(s.routes[0], source, out);
         s.open(s.routes[1], target, out);
-        if (headphones) s.open(s.routes[2], *headphones, out);
+        if (headphones) s.routes[2].resolved = headphones->endpoint.id;
+        s.retryMonitor = 0;
         s.description = out.str();
         for (auto& route : s.routes) {
+            s.checkPower();
             if (route.open) check(ma_device_start(&route.device), std::string("Starting ") + route.label);
         }
-        // No audio passes until all streams are running and their bindings rechecked.
+        // Attach the optional sink in poll(), after pinning both required
+        // endpoints. A failed driver open can be retried independently.
         for (auto& route : s.routes) route.lastCallback.store(deviceTick());
         s.nextScan = 0;
         poll();
@@ -212,32 +290,43 @@ void Devices::start(AudioEngine& engine, const std::string& input, const std::st
     }
 }
 
-void Devices::poll() {
+bool Devices::poll() {
     auto& s = *state_;
-    if (!s.engine) return;
+    if (!s.engine) return false;
     try {
+        s.checkPower();
         if (auto* route = s.fault.load())
             throw std::runtime_error(std::string(route->label) + " interrupted: " + route->resolved);
         for (auto& route : s.routes) {
             if (!route.open) continue;
             const auto last = route.lastCallback.load();
-            if (!ma_device_is_started(&route.device) || deviceTick() - last > State::timeoutMs)
+            if (!ma_device_is_started(&route.device) || deviceTick() - last > State::timeoutMs ||
+                (route.role == State::Role::monitor && s.monitorFault.load())) {
+                if (route.role == State::Role::monitor) {
+                    s.detachMonitor();
+                    continue;
+                }
                 throw std::runtime_error(std::string(route.label) + " stalled: " + route.resolved);
+            }
         }
-        if (deviceTick() < s.nextScan) return;
-        const auto entries = enumerate(s.context);
-        for (const auto& route : s.routes) {
-            if (route.open && route.select(entries).endpoint.id != route.resolved)
-                throw std::runtime_error(std::string("Default ") + route.label + " changed");
+        if (deviceTick() >= s.nextScan) {
+            const auto entries = enumerate(s.context);
+            for (const auto& route : s.routes) {
+                if (route.role != State::Role::monitor && route.select(entries).endpoint.id != route.resolved)
+                    throw std::runtime_error(std::string("Default ") + route.label + " changed");
+            }
+            s.checkMonitor(entries);
+            s.nextScan = deviceTick() + 500;
         }
-        s.nextScan = deviceTick() + 500;
+        s.checkPower();
+        return !s.routes[2].requested.empty() && !s.monitorReady.load();
     } catch (...) {
         s.active.store(false);
         throw;
     }
 }
 
-std::string Devices::describe() const { return state_->description; }
+std::string Devices::describe() const { return state_->description + state_->monitorDescription; }
 
 void Devices::stop() noexcept {
     auto& s = *state_;
@@ -248,7 +337,10 @@ void Devices::stop() noexcept {
     }
     s.engine = nullptr;
     s.fault.store(nullptr);
+    s.monitorReady.store(false);
+    s.monitorFault.store(false);
     s.description.clear();
+    s.monitorDescription.clear();
 }
 
 } // namespace vc

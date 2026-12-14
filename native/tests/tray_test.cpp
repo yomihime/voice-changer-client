@@ -1,5 +1,6 @@
 // Hidden owner and dialog controls, no live taskbar or application settings.
 #include "tray.hpp"
+#include "desktop.hpp"
 #include "locale.hpp"
 #include <cassert>
 #include <vector>
@@ -47,7 +48,7 @@ struct TrayTest {
             close();
             assert(t.hidden_ && !saves && action==CloseAction::Ask && !exits);
             assert((visibility==std::vector<int>{SW_MINIMIZE,SW_HIDE}));
-            t.restore(false);
+            SendMessageW(window,desktop::activate,0,0);
             assert(!t.hidden_ && visibility.back()==SW_RESTORE);
             app::setLanguage(2);
             remember=true;

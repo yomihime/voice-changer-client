@@ -108,7 +108,7 @@ struct Devices::State {
     std::atomic<bool> quit{false};
     std::array<std::thread,3> threads;
 };
-Devices::Devices() : state_(std::make_unique<State>()) {}
+Devices::Devices(bool) : state_(std::make_unique<State>()) {}
 Devices::~Devices() {stop();}
 void Devices::start(AudioEngine& engine, const std::string&, const std::string&, const std::string&) {
     const auto start = Clock::now();
@@ -147,7 +147,7 @@ void Devices::start(AudioEngine& engine, const std::string&, const std::string&,
         });
     }
 }
-void Devices::poll() {}
+bool Devices::poll() {return false;}
 std::string Devices::describe() const {return "virtual";}
 void Devices::stop() noexcept {
     state_->quit.store(true);

@@ -23,11 +23,32 @@ void useLocalPort() {
     client.connectTo({},static_cast<unsigned short>(std::stoi(s)));
 }
 
+void showCenter(const wchar_t* action) {
+    overlay.error.clear();
+    if(!desktop::App(true).launch(action,client.desktop.language))
+        overlay.error=tr("无法打开 VoiceChangerCenter.exe，请重新解压完整的客户端包。");
+}
+
 void serverPanel(Layout& l,float w) {
     const auto v=client.read();
     const auto& h=v.connection;
     const auto& actual=h.serverDevice;
     const bool lan=client.options.target.remote();
+    if(!lan) {
+#ifndef VC_RENDER_FIXTURE
+        if(GetTickCount64()>=overlay.nextProbe) {
+            overlay.server=desktop::App(true).peer();
+            overlay.nextProbe=GetTickCount64()+1500;
+        }
+#endif
+        const char* label=overlay.server==desktop::Peer::Ready?"打开服务端":
+            overlay.server==desktop::Peer::Missing?"下载服务端":"修复服务端";
+        l.button("server.desktop",w-243,19,170,38,tr(label),[]{
+            if(client.options.target.remote()) return;
+            showCenter(overlay.server==desktop::Peer::Ready?L"open":L"download");
+            overlay.nextProbe=0;
+        },true,Style::Soft);
+    }
     const bool linked=!h.instance.empty();
     const bool busy=v.running || client.probing;
     const bool active=actual.active || actual.requested || actual.ownsAudio;

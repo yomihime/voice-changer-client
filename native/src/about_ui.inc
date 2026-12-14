@@ -46,18 +46,21 @@ void aboutPanel(Layout& l,float w) {
     l.text("info.name",40,170,w-108,40,titles.at(overlay.notice),15,palette.ink,600);
     l.icon("info.dropdown",w-57,181,17,downPath,palette.muted);
     const auto& lines=noticeLines(overlay.notice);
-    constexpr int perPage=12;
+    constexpr int perPage=10;
     const int last=std::max(0,(int(lines.size())-1)/perPage);
     overlay.page=std::clamp(overlay.page,0,last);
-    l.box("info.document",24,221,w-48,244,palette.subtle,12);
+    l.box("info.document",24,221,w-48,206,palette.subtle,12);
     for(int i=0;i<perPage;++i) {
         const int at=overlay.page*perPage+i;
         if(at>=int(lines.size())) break;
         l.text("info.row."+std::to_string(i),39,229+i*19,w-78,19,lines[at],12.6f,palette.ink);
     }
-    l.text("info.note",26,468,w-52,30,tr("模型和权重遵循各自的许可条款。"),13,palette.muted);
-    l.button("info.previous",24,506,156,36,tr("上一页"),[]{--overlay.page;},overlay.page>0);
-    l.text("info.pages",183,506,90,36,std::to_string(overlay.page+1)+" / "+std::to_string(last+1),14,palette.muted,550,1);
-    l.button("info.next",276,506,156,36,tr("下一页"),[]{++overlay.page;},overlay.page<last);
+    l.text("info.note",26,431,w-52,30,overlay.error.empty()?tr("模型和权重遵循各自的许可条款。"):overlay.error,
+           13,overlay.error.empty()?palette.muted:palette.red);
+    l.button("info.previous",24,462,156,36,tr("上一页"),[]{--overlay.page;},overlay.page>0);
+    l.text("info.pages",183,462,90,36,std::to_string(overlay.page+1)+" / "+std::to_string(last+1),14,palette.muted,550,1);
+    l.button("info.next",276,462,156,36,tr("下一页"),[]{++overlay.page;},overlay.page<last);
+    l.button("info.manage",24,506,180,36,tr("应用管理"),[]{showCenter(L"manage");},true,Style::Soft);
+    l.button("info.check",214,506,218,36,tr("检查更新"),[]{showCenter(L"check");});
     l.button("info.ok",w-146,506,122,36,tr("确定"),[]{overlay.dismiss();},true,Style::Primary);
 }

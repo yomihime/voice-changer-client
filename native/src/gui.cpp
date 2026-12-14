@@ -5,6 +5,7 @@
 #include "cover.hpp"
 #include "hotkeys.hpp"
 #include "tray.hpp"
+#include "desktop.hpp"
 #include "window_frame.hpp"
 #include "recorder.hpp"
 #include "locale.hpp"
@@ -31,6 +32,26 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#ifndef VC_RENDER_FIXTURE
+int eui_app_run();
+static desktop::Instance instance;
+int main(int argc,char** argv) {
+    // The updater must be able to validate a staged image while another version
+    // is running. Exit before GLFW, WASAPI, preferences or the server probe.
+    if(argc==2 && std::strcmp(argv[1],"--self-test")==0) {
+        auto module=GetModuleHandleW(nullptr);
+        auto logo=FindResourceW(module,MAKEINTRESOURCEW(101),RT_RCDATA);
+        return logo && SizeofResource(module,logo)>0 && LoadResource(module,logo) &&
+               FindResourceW(module,L"GLFW_ICON",RT_GROUP_ICON) &&
+               app::messages().count("检查更新") && std::strlen(notices::project)>0 ? 0 : 1;
+    }
+    desktop::App app(true);
+    const auto result=instance.enter(app);
+    if(result!=desktop::Start::Run) return desktop::redirect(app,result);
+    return eui_app_run();
+}
+#endif
 
 namespace app {
 namespace {
@@ -501,7 +522,8 @@ struct Controller {
                     if (mode==Job::Live) acknowledge(v,p,sessionPort);
                     const bool redraw=mode!=Job::Live || v.progress.commandCount!=p.commandCount || v.progress.phase!=p.phase ||
                         p.blocks!=v.progress.blocks || p.resets!=v.progress.resets ||
-                        p.overloaded!=v.progress.overloaded || tick!=v.history.tick;
+                        p.overloaded!=v.progress.overloaded || p.monitorOffline!=v.progress.monitorOffline ||
+                        tick!=v.history.tick;
                     // Keep the pre-reset peaks so users can see when the queue drained.
                     if (mode==Job::Live && (p.phase=="running" || p.phase=="resetting"))
                         v.history.sample(p.engine,tick);
@@ -658,6 +680,8 @@ struct Overlay {
     std::string name,description,error;
     std::string localPort;
     vc::ServerDeviceInfo devices;
+    desktop::Peer server=desktop::Peer::Missing;
+    ULONGLONG nextProbe=0;
     bool confirmStart=false;
     bool active() const {return menu.open() || panel!=Panel::None;}
     void dismiss() {
@@ -675,6 +699,7 @@ struct Overlay {
         if(panel!=Panel::None) dismiss();
         panel=next;
         if(next==Panel::Server) {
+            nextProbe=0;
             localPort=client.options.target.remote()?std::to_string(client.desktop.port):client.port;
             devices=client.read().connection.serverDevice;
             confirmStart=false;
@@ -866,6 +891,9 @@ void startWindow() {
                 else if(overlay.panel!=Panel::Close) overlay.dismiss();
             });
     } catch (...) { client.update([](View& v){v.error=tr("系统托盘不可用");}); }
+#ifndef VC_RENDER_FIXTURE
+    if(window) instance.attach(glfwGetWin32Window(window));
+#endif
     if (window && client.prefs) {
         auto b=client.desktop.bounds;
         int count=0;
@@ -1049,6 +1077,8 @@ std::string userError(const std::string& error) {
     if (has("new destination")) return tr("请指定尚不存在的新文件或文件夹");
     if (has("Invalid model name") || has("invalid_metadata")) return tr("名称最多 128 字，描述最多 2048 字");
     if (has("Unsupported existing metadata")) return tr("旧模型资料超出编辑范围，已保留原文");
+    if (has("session_expired") || has("Host or Worker changed") || has("Host, Worker or model configuration changed"))
+        return tr("服务会话已失效，请重新连接");
     if (has("readback failed") || has("configuration changed")) return tr("请按 F5 核对当前设置和模型");
     if (has("occupied") || has("changed model slot")) return tr("槽位已变化，请按 F5 刷新");
     if (has("Invalid index file")) return tr("索引格式或维度与模型不匹配");
@@ -1070,7 +1100,6 @@ std::string userError(const std::string& error) {
     if (has("storage_error")) return tr("保存失败，请检查服务端磁盘和权限");
     if (has("upload_expired") || has("incomplete_upload")) return tr("上传中断，请重新导入");
     if (has("Host session support required")) return tr("请用 StartServer.bat 重启新版服务，启用通道保护");
-    if (has("session_expired")) return tr("服务会话已失效，请重新连接");
     if (has("session_busy")) return tr("通道占用中，请停止其他转换，稍后重试");
     if (has("VCC audio channel") || has("VCC audio upgrade") || has("Stale VCC audio"))
         return tr("服务会话已失效，请重新连接");
@@ -1088,7 +1117,10 @@ std::string userError(const std::string& error) {
     if (has("recordIO")) return tr("请在服务端停止录音后重试");
     if (has("busy") || has("already running")) return tr("音频通道被占用，请先停止其他转换");
     if (has("not ready")) return tr("请在服务端加载可用模型");
-    if (has("interrupted") || has("stalled") || has("unavailable") || has("WASAPI"))
+    if (has("System suspended") || has("Clock discontinuity"))
+        return tr("音频已停止，请确认设备后重新开始");
+    if (has("Default input changed") || has("Default output changed") ||
+        has("interrupted") || has("stalled") || has("unavailable") || has("WASAPI"))
         return tr("请刷新设备列表并重新选择设备");
     if (has("overflow") || has("Late audio")) return tr("声音处理跟不上输入，请检查推理速度后重试");
     if (has("[json.")) return tr("数据格式异常，请检查配置或服务版本");
@@ -1758,6 +1790,7 @@ void footer(Layout& l,float w,const View& v) {
     std::string next;
     if(!v.error.empty()) next=userError(v.error);
     else if(v.commandPending) next=tr("切换期间静音，验证成功后恢复输出");
+    else if(streaming && v.progress.monitorOffline) next=tr("监听已静音，正在等待原设备。主输出仍在运行");
     else if((v.streaming || v.progress.phase=="applied") && !v.progress.commandError.empty() && !v.canApply())
         next=tr("已恢复原模型和参数 · ")+userError(v.progress.commandError);
     else if(saved==S::ReadOnly) next=tr("另一个窗口正在管理配置，此窗口的修改仅本次有效");

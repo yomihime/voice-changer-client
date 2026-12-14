@@ -246,7 +246,7 @@ void modal(eui::Ui& ui,const eui::Screen& screen,float scale) {
         Layout l{ui,scale,(screen.width-w*scale)*.5f,(screen.height-h*scale)*.5f};
         ui.rect("modal.surface").position(l.left,l.top).size(w*scale,h*scale).color(palette.paper)
             .shadow(28*scale,9*scale,{.06f,.07f,.18f,.18f}).radius(20*scale).build();
-        l.text("modal.title",26,16,w-94,44,title,21,palette.ink,680);
+        l.text("modal.title",26,16,w-(server && !client.options.target.remote()?282:94),44,title,21,palette.ink,680);
         iconButton(l,"modal.dismiss",w-58,22,closePath,tr(preferences?"完成":about?"关闭信息窗口":"取消"),[]{overlay.dismiss();});
         if(server) serverPanel(l,w);
         else if(preferences) preferencesPanel(l,w);

@@ -66,7 +66,7 @@ Calibration: 3-30 s PCM16 WAV, mono or stereo, 16-96 kHz, up to 16 MiB.
                  [--seconds 60] [--port 18888] [--limit-ms 600] [--no-auto]
 Live buffer limit: 300..3000 ms. --no-auto retains only the 3 s capacity guard.
 Live and convert: [--gate 0.05] [--high-pass 100] [--low-pass 10000] [--denoise]
-Use "default" only to follow the system default. Omit --monitor to disable.
+"default" pins the current default device for this session. Omit --monitor to disable.
 Only live opens audio streams. Ctrl+C stops. Use headphones for monitoring.
 --exclusive confirms no other client is converting on this Host.
 )" ;
@@ -183,6 +183,7 @@ int wmain(int argc, wchar_t** argv) try {
         const auto& e = p.engine;
         const auto value=[](double v){return v < 0 ? Json(nullptr) : Json(v);};
         emit({{"phase",p.phase},{"server",describe(p.host)},{"devices",p.devices},
+            {"monitorOffline",p.monitorOffline},
             {"blocks",p.blocks},{"inputFrames",p.inputFrames},{"outputFrames",p.outputFrames},
             {"inputRms",p.dsp.inputRms},{"gateOpen",p.dsp.gateOpen},{"threshold",p.dsp.threshold},
             {"peak",p.peak},{"lastMs",p.lastMs},{"inputDropped",e.inputDropped},

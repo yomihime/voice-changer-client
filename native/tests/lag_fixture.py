@@ -54,6 +54,10 @@ class Delayed(Handler):
                     host.errors.append((epoch, sequence, previous_epoch, delta))
             host.previous = epoch, first
             host.sent += 1
+            if host.restart and host.sent == 3:
+                # A new Worker appears while the session is trying to
+                # recover from this slow request. Never reuse its old epoch.
+                host.scenario = "changed_worker"
             delay = host.delay(host.sent)
             with host.audio_lock:
                 time.sleep(delay)
@@ -67,6 +71,7 @@ class Delayed(Handler):
 def exercise(executable, source, name, seconds, limit, delay, *options):
     with ThreadingHTTPServer(("127.0.0.1", 0), Delayed) as host:
         host.scenario = "ok"
+        host.restart = name == "worker-restart"
         host.frames = 9600
         if name.startswith("open-"):
             host.scenario = "model_beatrice_only"
@@ -90,6 +95,14 @@ def exercise(executable, source, name, seconds, limit, delay, *options):
                 result = subprocess.run(cmd, stdout=log, stderr=subprocess.PIPE, timeout=seconds + 15,
                                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 assert not host.errors, (name, host.errors)
+                if host.restart:
+                    assert result.returncode == 2 and b"Worker" in result.stderr, (name, result.stderr)
+                    assert not host.leased and host.sent == 3 and host.requests.count(RESET) == 2, name
+                    log.seek(0)
+                    rows = [json.loads(line) for line in log]
+                    assert rows[-1] == {"muted": True, "whileMutedPeak": 0}, (name, rows[-1])
+                    assert rows[-2]["phase"] == "resetting" and not any(r.get("passthrough") for r in rows)
+                    return
                 assert result.returncode == 0, (name, result.returncode, result.stderr)
                 assert not host.leased, (name, "lease not released")
                 log.seek(0)
@@ -181,6 +194,7 @@ def main():
         run("open-manual", 3, 1200, lambda n: 0.45 if n == 3 else 0.025, "--reset")
         run("open-clear", 4, 450, lambda n: 1.05 if n == 3 else 0.025)
         run("slow", 6, 600, lambda n: 0.34 if n <= 8 else 0.025)
+        run("worker-restart", 3, 450, lambda n: 1.05 if n == 3 else 0.025)
 
 
 if __name__ == "__main__":
