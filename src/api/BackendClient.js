@@ -1,5 +1,6 @@
 // A single connection owner; all control and audio adapters share its generation.
 import { invoke } from '../platform/bridge.js';
+import { discoverLocalHost } from './LocalHost.js';
 
 export const DEFAULT_BACKEND = 'http://localhost:18888/';
 export function normalizeBackendAddress(value) {
@@ -71,6 +72,7 @@ export class BackendClient {
   }
   assertGeneration(generation) { if (generation !== this.generation) throw new BackendError("stale_session", "接続先が変更されました。"); }
   invalidate() {
+    this.host = null;
     this.generation++;
     for (const listener of this.invalidators) { try { listener(this.generation); } catch (error) { console.error("Connection cleanup failed", error); } }
     for (const controller of this.aborters) controller.abort();
@@ -143,6 +145,11 @@ export class BackendClient {
       }
       if (!protocol && !hadResponse) throw new BackendError('unavailable', lastError?.message || 'サーバーに接続できません。');
       if (!protocol) throw new BackendError('incompatible_service', 'このアドレスのサービスを VCClient として識別できません。');
+      if (protocol === 'legacy-vcc' && info.clientCapabilities?.audioEpoch === true) {
+        const host = await discoverLocalHost(this, generation);
+        this.assertGeneration(generation);
+        this.host = host;
+      }
       this.publish({ phase: 'ready', address, protocol, message: '' });
       return true;
     } catch (error) {
@@ -152,7 +159,16 @@ export class BackendClient {
       return false;
     }
   }
-  disconnect() { this.invalidate(); this.publish({ phase: 'needs-address', protocol: null, message: '' }); }
+  async disconnect() {
+    if (this.host) {
+      const generation = this.generation;
+      this.beginAudioChange('接続を終了しています。');
+      await this.host.releasing;
+      if (generation !== this.generation) return;
+    }
+    this.invalidate();
+    this.publish({ phase: 'needs-address', protocol: null, message: '' });
+  }
 }
 export const isNativeClient = () => typeof window !== 'undefined' && !!window.__TAURI__?.core?.invoke;
 export const backendClient = new BackendClient({ native: isNativeClient(),

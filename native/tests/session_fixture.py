@@ -83,6 +83,8 @@ def main(exe):
             assert server.requests == []
             report = run(cmd, 0)
             assert report["phase"] == "complete" and report["blocks"] == 5
+            assert report["transport"] == "http" and report["linkRtf"] == report["rtf"]
+            assert report["serverRtf"] is None and report["workerQueueMs"] is None
             assert abs(report["inputFrames"] - 12000 * 48000 / 44100) < 3
             assert len(server.blocks[0]) == 1 and len(server.blocks[1]) == 5
             assert any(server.blocks[1][0]) and not any(server.blocks[1][-1])

@@ -1072,6 +1072,10 @@ std::string userError(const std::string& error) {
     if (has("Host session support required")) return tr("请用 StartServer.bat 重启新版服务，启用通道保护");
     if (has("session_expired")) return tr("服务会话已失效，请重新连接");
     if (has("session_busy")) return tr("通道占用中，请停止其他转换，稍后重试");
+    if (has("VCC audio channel") || has("VCC audio upgrade") || has("Stale VCC audio"))
+        return tr("服务会话已失效，请重新连接");
+    if (has("Invalid PCM stream") || has("Invalid VCC metric") || has("PCM response") || has("PCM frame"))
+        return tr("数据格式异常，请检查配置或服务版本");
     if (has("block size") || has("4096")) return tr("请在模型设置中选择受支持的音频分块");
     if (has("WinHTTP") || has("timed out") || has("telemetry") || has("Worker"))
         return tr("请核对服务器地址和端口后重试");
@@ -1579,10 +1583,14 @@ void selectBufferLimit() {
 }
 
 std::string rtfText(double ratio) {
-    if (!(ratio>0)) return "—";
+    if (!(ratio>=0)) return "—";
     if (ratio>99.99) return ">99.99";
     const auto n=int(std::round(ratio*100));
     return std::to_string(n/100)+"."+(n%100<10?"0":"")+std::to_string(n%100);
+}
+
+std::string rtfSummary(const vc::Progress& p) {
+    return "RTF   "+tr("链路")+" "+rtfText(p.linkRtf)+"   "+tr("服务端")+" "+rtfText(p.server.rtf);
 }
 
 void queuePlot(Layout& l,float w,const View& v,unsigned chunk) {
@@ -1666,9 +1674,7 @@ void bufferPanel(Layout& l,float w,const View& v) {
     const auto drops=e.inputDropped+e.mainDropped+e.monitorDropped;
     const auto under=e.mainUnderruns+e.monitorUnderruns;
     const bool slow=p.rtf>1.;
-    const auto load=p.overloaded?tr("持续过载"):slow?tr("负载偏高"):p.rtf>0?tr("正常"):tr("等待推理");
-    l.text("rtf",18,247,96,26,"RTF "+rtfText(p.rtf),15,slow||p.overloaded?palette.red:palette.ink,600);
-    l.text("rtf.state",107,247,w-125,26,active?load:tr("RTF 低于 1 为佳"),14,active&&(slow||p.overloaded)?palette.red:palette.muted,500,2);
+    l.text("rtf",18,247,w-36,26,rtfSummary(p),14,slow||p.overloaded?palette.red:palette.ink,600);
     const auto count=[](std::uint64_t n) {
         if (n>=1000000) return std::to_string(n/1000000)+"M";
         if (n>=10000) return std::to_string(n/1000)+"k";
@@ -1721,7 +1727,7 @@ void status(Layout& l,float w,const View& v) {
     pair(2,tr("已处理"),p.blocks?std::to_string(p.blocks)+tr(" 块"):"—");
     pair(3,tr("处理分块"),h.blockFrames?std::to_string(h.blockFrames/48)+" ms":"—");
     l.box("rule",22,374,w-44,1,palette.line);
-    l.text("backend",22,379,w-44,36,h.backend.empty()?tr("本机处理  ·  48 kHz"):
+    l.text("backend",22,379,w-44,36,p.linkRtf>=0?rtfSummary(p):h.backend.empty()?tr("本机处理  ·  48 kHz"):
            vc::isBeatriceBackend(h.backend)?beatriceLabel(h.backend)+" / CPU / 48 kHz":"RVC   /   "+h.backend+"   /   48 kHz",14,palette.muted);
 }
 
@@ -1798,7 +1804,7 @@ void footer(Layout& l,float w,const View& v) {
         const auto& p=v.progress;
         next=tr("往返 ")+(p.blocks?std::to_string(int(std::round(p.lastMs)))+" ms":std::string("—"))+
              tr("   ·   已处理 ")+std::to_string(p.blocks)+tr(" 块   ·   自动清理 ")+std::to_string(p.autoResets)+tr(" 次")+
-             (p.overloaded?tr("   ·   建议增大分块"):"");
+             (p.overloaded?"   ·   "+tr("持续过载")+tr("   ·   建议增大分块"):"");
     }
     else if(!idle) next=c.live?tr("按 Esc 停止并释放音频设备"):tr("按 Esc 取消，未完成的文件不会保留");
     else if(complete) next=c.options.destination.u8string();

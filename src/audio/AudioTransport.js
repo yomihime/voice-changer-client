@@ -1,5 +1,6 @@
 import { backendClient, BackendError } from '../api/BackendClient.js';
 import { convertLegacyAudio, MAX_LEGACY_SAMPLES } from '../api/LegacyPcmCodec.js';
+import { BinaryPcm } from '../api/BinaryPcm.js';
 
 export function getAudioChunkGeometry(settings, legacy = false) {
   const chunkSec = settings.sendingChunkSec ?? 0.2;
@@ -18,12 +19,13 @@ export function getAudioChunkGeometry(settings, legacy = false) {
 
 export class AudioTransport {
   constructor({ client = backendClient, convert = convertLegacyAudio, onOutput = () => {},
-    onError = () => {}, clock = () => performance.now() } = {}) {
+    onError = () => {}, processorMetrics = () => ({}), clock = () => performance.now() } = {}) {
     this.client = client;
     this.convert = convert;
     this.onOutput = onOutput;
     this.onError = onError;
     this.clock = clock;
+    this.processorMetrics = processorMetrics;
     this.epoch = 0;
     this.state = 'stopped';
     this.inFlight = null;
@@ -51,6 +53,10 @@ export class AudioTransport {
     this.stats.lastError = null;
     this.stats.warmupFrames = 0;
     this.stats.warmupMs = null;
+    this.stats.lastRoundTripMs = null;
+    this.transport = null;
+    this.window = [];
+    this.initialDrops = this.getInputDrops();
     this.lastChunkHadGatewayError = false;
     this.startPromise = (async () => {
       let streamEpoch = null;
@@ -71,6 +77,7 @@ export class AudioTransport {
       }
       this.localPassthrough = settings.localPassthrough === true;
       this.legacy = !this.localPassthrough && this.client.state.protocol === 'legacy-vcc';
+      this.transport = this.localPassthrough ? 'local' : 'http';
       this.geometry = getAudioChunkGeometry(settings, this.legacy);
       if (this.legacy) {
         if (settings.legacyRate !== settings.sampleRate) {
@@ -79,13 +86,29 @@ export class AudioTransport {
         if (settings.expectedSamplesPolicy === 'variable' && settings.legacyBackend !== 'official') {
           throw new BackendError('invalid_audio_configuration', '可変長出力は Official backend の明示指定が必要です。');
         }
+        const host = this.client.host;
+        if (host) {
+          this.claim = host.acquire();
+          const lease = await this.claim.ready;
+          if (!current()) return false;
+          this.lease = lease;
+          if (lease.binary && settings.sampleRate === 48000) this.transport = 'pcm-v1';
+        }
         const reset = async () => {
-          const result = await this.client.json('/reset_audio', { generation, method: 'POST',
-            headers: { 'Content-Type': 'application/json' }, body: '{}',
+          this.binary?.close();
+          this.binary = null;
+          const headers = { 'Content-Type': 'application/json' };
+          if (this.transport === 'pcm-v1') headers['X-VCC-Transport'] = 'pcm-v1';
+          const result = await this.client.json(this.lease ? '/api/v1/session/reset_audio' : '/reset_audio', {
+            generation, method: 'POST', body: '{}', ...(this.lease ? this.lease.authorize(headers) : { headers }),
             signal: AbortSignal.any([controller.signal, AbortSignal.timeout(60000)]) });
           if (!current()) return null;
           if (typeof result?.stream_epoch !== 'string' || !result.stream_epoch || result.stream_epoch.length > 64) {
             throw new BackendError('invalid_audio_response', '音声セッションの識別子を取得できません。');
+          }
+          if (this.transport === 'pcm-v1') {
+            this.binary = new BinaryPcm(host, result, error => { if (epoch === this.epoch) this.fail(error); });
+            await this.binary.open(this.lease.handshake(result), controller.signal);
           }
           return result.stream_epoch;
         };
@@ -97,7 +120,7 @@ export class AudioTransport {
           this.stats.warmupFrames = samples.length;
           const started = this.clock();
           // Synthetic startup PCM never reaches onOutput, recording or live-frame statistics.
-          await this.convert(samples, { generation, signal: controller.signal, streamEpoch,
+          await this.convertBlock(samples, { generation, signal: controller.signal, streamEpoch,
             sequence: 0, timeoutMs: 60000,
             expectedSamples: settings.expectedSamplesPolicy === 'variable' ? null : samples.length });
           if (!current()) return false;
@@ -150,6 +173,11 @@ export class AudioTransport {
     this.epoch++;
     this.state = 'stopped';
     this.streamEpoch = null;
+    this.binary?.close();
+    this.binary = null;
+    this.claim?.release();
+    this.claim = null;
+    this.lease = null;
     this.startController?.abort();
     this.startController = null;
     this.startPromise = null;
@@ -212,16 +240,20 @@ export class AudioTransport {
     this.stats.sentFrames += item.samples.length;
     let responseReceived = false;
     try {
-      const output = this.legacy
-        ? await this.convert(item.samples, { generation: item.generation, signal: item.controller.signal,
+      const result = this.legacy
+        ? await this.convertBlock(item.samples, { generation: item.generation, signal: item.controller.signal,
           streamEpoch: this.streamEpoch, sequence,
           expectedSamples: this.settings.expectedSamplesPolicy === 'variable' ? null : item.samples.length })
-        : await this.convertTwoX(item);
+        : { output: await this.convertTwoX(item) };
+      const { output } = result;
       responseReceived = true;
       if (!this.current(item)) { this.stats.staleResponses++; item.resolve(false); return; }
       const roundTrip = Math.max(0, this.clock() - started);
       this.lastChunkHadGatewayError = false;
       this.stats.lastRoundTripMs = roundTrip;
+      this.window.push({ roundTrip, duration: item.samples.length * 1000 / this.settings.sampleRate,
+        serverProcessingMs: result.serverProcessingMs, workerQueueMs: result.workerQueueMs, hostQueueMs: result.hostQueueMs });
+      if (this.window.length > 30) this.window.shift();
       this.stats.maxRoundTripMs = Math.max(this.stats.maxRoundTripMs, roundTrip);
       this.stats.receivedFrames += output.length;
       await this.onOutput(output, { epoch: item.epoch, sequence });
@@ -248,6 +280,11 @@ export class AudioTransport {
       }
     }
   }
+  async convertBlock(samples, options) {
+    if (this.binary) return this.binary.convert(samples, options,
+      this.state === 'running' ? { ...this.queues(), lastRoundTripMs: this.stats.lastRoundTripMs } : {});
+    return { output: await this.convert(samples, { ...options, client: this.client, lease: this.lease }) };
+  }
   async convertTwoX(item) {
     const body = new FormData();
     body.append('waveform', new Blob([item.samples]), 'waveform.bin');
@@ -271,8 +308,27 @@ export class AudioTransport {
     this.stop();
     try { this.onError(error); } catch (listenerError) { console.error('Audio error listener failed', listenerError); }
   }
+  getInputDrops() {
+    return this.stats.droppedInputChunks + (this.processorMetrics().droppedInputChunks ?? 0);
+  }
+  queues() {
+    const { queuedFrames } = this.processorMetrics();
+    // A single worklet FIFO feeds both sinks. Web Audio exposes no separate monitor backlog.
+    return { playbackQueueMs: Number.isFinite(queuedFrames) && this.settings
+      ? queuedFrames * 1000 / this.settings.sampleRate : null, monitorQueueMs: null,
+      inputDropped: this.initialDrops == null ? 0 : Math.max(0, this.getInputDrops() - this.initialDrops) };
+  }
   getMetrics() {
+    const blocks = this.window ?? [];
+    const last = blocks.at(-1);
+    const sum = key => blocks.reduce((value, block) => value + block[key], 0);
+    const duration = sum('duration');
     return { ...this.stats, epoch: this.epoch, state: this.state, localPassthrough: !!this.localPassthrough,
+      transport: this.transport, ...this.queues(), serverProcessingMs: last?.serverProcessingMs ?? null,
+      hostQueueMs: last?.hostQueueMs ?? null, workerQueueMs: last?.workerQueueMs ?? null,
+      serverRtf: duration && blocks.every(block => Number.isFinite(block.serverProcessingMs))
+        ? sum('serverProcessingMs') / duration : null,
+      linkRtf: duration ? sum('roundTrip') / duration : null,
       inFlight: this.inFlight ? 1 : 0,
       pendingChunks: this.pending ? 1 : 0, pendingFrames: this.pending?.samples.length || 0,
       overload: this.stats.overloadEvents > 0 };

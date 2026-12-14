@@ -45,6 +45,9 @@ struct Progress {
     std::uint64_t resets = 0, resetDiscarded = 0;
     bool inFlight = false;
     double rtf = 0; // Round trip divided by captured block duration.
+    double linkRtf = -1; // Last completed block, never includes a pending request.
+    ServerMetrics server;
+    std::string transport;
     std::uint64_t autoResets = 0;
     bool overloaded = false;
     int bufferLimitMs = 0;

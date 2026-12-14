@@ -226,6 +226,8 @@ inline const std::unordered_map<std::string_view,Translation>& messages() {
         {"电平 ",{"レベル ","Level "}},
         {"变声电平",{"出力レベル","Output"}},
         {"持续过载",{"過負荷が継続","Overloaded"}},
+        {"链路",{"往復","Link"}},
+        {"服务端",{"サーバー","Server"}},
         {"负载偏高",{"高負荷","High load"}},
         {"正常",{"正常","Normal"}},
         {"等待推理",{"推論待ち","Waiting"}},

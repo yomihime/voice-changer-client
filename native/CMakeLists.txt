@@ -203,6 +203,10 @@ if(BUILD_TESTING)
     add_test(NAME live_backlog COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/lag_fixture.py" $<TARGET_FILE:realtime_test>)
     set_tests_properties(live_backlog PROPERTIES TIMEOUT 90)
+    add_test(NAME binary COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/binary_fixture.py" $<TARGET_FILE:backend_test>
+        $<TARGET_FILE:realtime_test> $<TARGET_FILE:vc-native>)
+    set_tests_properties(binary PROPERTIES TIMEOUT 60)
     foreach(name backend session)
         if(name STREQUAL "backend")
             set(program backend_test)
