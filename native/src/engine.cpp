@@ -166,8 +166,8 @@ class Output {
     // period, approximated by the playback period for the target depth.
     const size_t batch_;
     const size_t limit_;
-    // 120 ms conversions still have device and inference jitter. Preserve
-    // 60 ms of headroom there as well as at 200 ms. Dry stays at 20 ms.
+    // CPU inference occasionally arrives 90 ms later than the preceding
+    // block. Reserve the existing 100 ms ceiling only on that wet route.
     const size_t initial_;
     size_t margin_;
     size_t startup_;
@@ -178,8 +178,9 @@ public:
     std::atomic<uint64_t> underruns{0};
     std::atomic<float> gain{1};
 
-    explicit Output(size_t batch, size_t limit = 0)
-        : batch_(batch), limit_(batch ? limit : 0), initial_(std::clamp(batch / 2, jitter, 3 * jitter)),
+    explicit Output(size_t batch, size_t limit = 0, bool cpuJitter = false)
+        : batch_(batch), limit_(batch ? limit : 0),
+          initial_(batch && cpuJitter ? maxJitter : std::clamp(batch / 2, jitter, 3 * jitter)),
           margin_(initial_), startup_(initial_),
           queue(limit_ ? limit_ + batch : 3 * batch + 4 * jitter) {}
 
@@ -246,13 +247,16 @@ struct AudioEngine::State {
     const bool monitorEnabled;
     const bool dry;
     const bool passthrough;
+    const bool cpuJitter;
     Fifo input;
     Output main, monitor;
     std::atomic<float> inputGain{1};
-    State(size_t frames, bool enabled, bool dryMonitor, size_t threshold = 0, bool pass = false)
+    State(size_t frames, bool enabled, bool dryMonitor, size_t threshold = 0, bool pass = false,
+          bool extraJitter = false)
         : block(frames), limit(threshold), monitorEnabled(enabled), dry(enabled && dryMonitor), passthrough(pass),
-          input(limit ? limit + maxJitter : std::max(3 * frames, 3 * jitter)),
-          main(pass ? 0 : frames, limit), monitor(dry || !enabled ? 0 : frames, limit) {}
+          cpuJitter(extraJitter), input(limit ? limit + maxJitter : std::max(3 * frames, 3 * jitter)),
+          main(pass ? 0 : frames, limit, cpuJitter),
+          monitor(dry || !enabled ? 0 : frames, limit, cpuJitter) {}
 };
 
 AudioEngine::AudioEngine(size_t blockFrames, bool monitor, bool dryMonitor) {
@@ -264,10 +268,10 @@ AudioEngine::AudioEngine(size_t blockFrames, bool monitor, bool dryMonitor) {
 AudioEngine::~AudioEngine() = default;
 
 AudioEngine::AudioEngine(size_t frames, bool monitor, bool dry, StreamControl& control,
-                         size_t limitFrames, std::function<void(const float*,size_t)> recordOutput)
+                         size_t limitFrames, std::function<void(const float*,size_t)> recordOutput, bool cpuJitter)
     : control_(&control), recordOutput_(std::move(recordOutput)) {
     validateLayout(frames, limitFrames);
-    state_ = std::make_unique<State>(frames, monitor, dry, limitFrames);
+    state_ = std::make_unique<State>(frames, monitor, dry, limitFrames, false, cpuJitter);
     control.takeCalibration(); // Never carry a pending request across sessions.
     resume(); // A previous session may have been stopped while muted.
 }
@@ -378,12 +382,13 @@ void AudioEngine::flush() {
     s.monitor.reset(false);
 }
 
-void AudioEngine::reconfigure(size_t frames, size_t limit, bool passthrough) {
+void AudioEngine::reconfigure(size_t frames, size_t limit, bool passthrough, bool cpuJitter) {
     validateLayout(frames, limit);
     flush();
     const auto& old = *state_;
-    if (old.block == frames && old.limit == limit && old.passthrough == passthrough) return;
-    auto next = std::make_unique<State>(frames, old.monitorEnabled, old.dry, limit, passthrough);
+    if (old.block == frames && old.limit == limit && old.passthrough == passthrough &&
+        old.cpuJitter == cpuJitter) return;
+    auto next = std::make_unique<State>(frames, old.monitorEnabled, old.dry, limit, passthrough, cpuJitter);
     std::lock_guard lock(layout_);
     next->inputGain.store(old.inputGain.load());
     next->input.dropped.store(old.input.dropped.load());

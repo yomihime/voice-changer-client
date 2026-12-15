@@ -9,7 +9,7 @@ import tempfile
 import threading
 import wave
 
-from backend_fixture import Handler, ThreadingHTTPServer, RESET, TEST, PROBE, TOKEN
+from backend_fixture import Handler, ThreadingHTTPServer, RESET, TEST, PROBE, TOKEN, UPDATE, hybrid_settings
 
 
 class AudioHandler(Handler):
@@ -106,6 +106,35 @@ def main(exe):
             def command(mode, *args, expected=0):
                 return run([exe, mode, "--port", str(server.server_port), "--exclusive", *args], expected)
 
+            server.scenario = "hybrid_session"
+            server.settings = hybrid_settings()
+            for chunk in (45, 75):
+                server.blocks = [[], []]
+                server.requests.clear()
+                result = command("tune", "--pitch", "-5", "--speaker", "1", "--index-rate", "0.4",
+                                 "--protect", "0.25", "--rms-mix", "0.35", "--chunk", str(chunk))
+                assert result["ready"] and result["backend"] == "hybrid" and result["device"] == "cuda:0"
+                assert result["version"] == "v2.2"
+                assert result["speaker"] == 1 and result["pitch"] == -5 and result["indexRatio"] == 0.4
+                assert result["protect"] == 0.25 and result["rmsMixRate"] == 0.35
+                assert result["blockFrames"] == chunk * 128
+                assert run(cmd, 0)["phase"] == "complete"
+                assert len(server.blocks[0]) == 1 and server.blocks[1]
+                assert all(len(b) == chunk * 128 * 2 for phase in server.blocks for b in phase)
+                dst.unlink()
+            for case in ("failure", "new_epoch", "missing_counter", "bad_epoch"):
+                server.scenario = "hybrid_" + case
+                server.requests.clear()
+                server.blocks = [[], []]
+                assert "Hybrid inference" in run(cmd, 1)["error"]
+                assert not dst.exists() and not partial.exists()
+            server.scenario = "hybrid_session"
+            picked = command("select", "--slot", "12")
+            assert picked["version"] == "v2" and "speaker" not in picked and "indexRatio" not in picked
+            server.requests.clear()
+            for arg in ("--speaker", "--index-rate", "--protect"):
+                assert "error" in command("tune", "--pitch", "2", arg, "0", expected=1)
+            assert UPDATE not in server.requests
             server.scenario = "model_beatrice_success"
             server.settings = dict(modelSlotIndex=7, gpu=0, tran=0, dstId=0, indexRatio=0.0, protect=0.5,
                                    f0Detector="rmvpe", serverReadChunkSize=75)

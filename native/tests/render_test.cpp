@@ -6,6 +6,7 @@
 #undef compose
 #include <GL/gl.h>
 #include <fstream>
+#include <map>
 
 namespace vc {
 struct HotkeysTest {
@@ -778,6 +779,28 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
     }
     if(frame==383) glfwSetWindowShouldClose(glfwGetCurrentContext(),1);
     composeClient(ui,screen);
+    // Switching modes or starting a stream must not move window controls,
+    // change the navigation scale, or push the footer below the client area.
+    static std::map<std::pair<float,float>,std::vector<float>> chrome;
+    std::vector<float> geometry;
+    for(auto id:{"navigation","file","live","studio","audio","preferences","probe","port",
+                 "window.0","window.1","window.2","footer.rule","action.hint"}) {
+        auto* el=ui.find(id);
+        if(!el || el->y+el->height.value>screen.height+.1f)
+            throw std::runtime_error(std::string("Missing or cropped ")+id);
+        geometry.insert(geometry.end(),{el->x,el->y,el->height.value});
+    }
+    if(chrome.emplace(std::make_pair(screen.width,screen.height),geometry).first->second!=geometry)
+        throw std::runtime_error("Window geometry changed between tabs");
+    if(auto* bar=ui.find("pass")) {
+        auto* folder=ui.find("recordings");
+        auto* panel=ui.find("routes");
+        auto* hint=ui.find("rec.info");
+        if((panel && panel->y+panel->height.value>bar->y) ||
+           folder->x+folder->width.value>ui.find("keys")->x ||
+           hint->y+hint->height.value>ui.find("footer.rule")->y)
+            throw std::runtime_error("Live controls overlap");
+    }
     // Exercise the rendered controls directly, without sending OS input to the desktop.
     auto click=[&](const std::string& id) {
         auto* button=ui.find(id);
@@ -880,6 +903,25 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
     if(frame==382) {
         if(ui.find("server.desktop") || !ui.find("server.lan")) throw std::runtime_error("Local server offered on LAN");
         snapshot("server-lan");
+        // Keep all network probes pending in memory. Validate the same target
+        // and port transitions as clipboard pairing, without using the clipboard.
+        client.reader=std::thread([]{});
+        unsigned short port=0;
+        auto target=vc::LanTarget::parse("192.168.1.7:20443 "+std::string(64,'b'),port);
+        client.connectTo(std::move(target),port);
+        if(!client.requested || !client.requested->target.remote() || client.requested->port!=20443)
+            throw std::runtime_error("Pairing lost LAN port");
+        overlay.localPort="65536";
+        click("server.local");
+        if(overlay.error.empty() || !client.options.target.remote())
+            throw std::runtime_error("Invalid local port changed connection");
+        overlay.localPort="19876";
+        click("server.local");
+        if(!client.requested || client.requested->target.remote() || !client.requested->target.token.empty()
+            || client.requested->port!=19876 || client.port!="19876")
+            throw std::runtime_error("Switching to local retained LAN credentials or wrong port");
+        client.invalidateProbe();
+        client.reader.join();
     }
     if(frame==310 || frame==321) click("about");
     if(frame==314) click("info.choose");

@@ -1,4 +1,5 @@
 #include "tray.hpp"
+#include "tray_dialog.hpp"
 #include "desktop.hpp"
 #include "locale.hpp"
 #include <commctrl.h>
@@ -14,9 +15,10 @@ std::wstring label(const char* source) {
 }
 
 Tray::Tray(HWND hwnd,CloseAction& action,std::function<void()> save,
-           std::function<void()> quit,std::function<std::string()> status,std::function<void()> prompt)
+           std::function<void()> quit,std::function<std::string()> status,std::function<void()> prompt,
+           std::function<bool()> dark)
     : Tray(hwnd,action,std::move(save),std::move(quit),std::move(status),
-           Shell_NotifyIconW,ShowWindow,std::move(prompt)) {}
+           Shell_NotifyIconW,ShowWindow,std::move(prompt)) {dark_=std::move(dark);}
 
 Tray::Tray(HWND hwnd,CloseAction& action,std::function<void()> save,
            std::function<void()> quit,std::function<std::string()> status,
@@ -110,35 +112,41 @@ void Tray::execute(UINT id) {
     }
 }
 
-void Tray::menu() {
-    auto menu=CreatePopupMenu();
-    auto actions=CreatePopupMenu();
-    if(!menu || !actions) {
-        if(menu) DestroyMenu(menu);
-        if(actions) DestroyMenu(actions);
-        return;
-    }
-    AppendMenuW(menu,MF_STRING,Show,label("显示主窗口").c_str());
-    SetMenuDefaultItem(menu,Show,FALSE);
-    if(!hidden_) AppendMenuW(menu,MF_STRING,Hide,label("最小化到系统托盘").c_str());
-    AppendMenuW(actions,MF_STRING,Ask,label("每次询问").c_str());
-    AppendMenuW(actions,MF_STRING,ToTray,label("最小化到系统托盘").c_str());
-    AppendMenuW(actions,MF_STRING,ExitAlways,label("退出客户端").c_str());
-    CheckMenuRadioItem(actions,Ask,ExitAlways,action_==CloseAction::Ask?Ask:
-                       action_==CloseAction::Tray?ToTray:ExitAlways,MF_BYCOMMAND);
-    if(!AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(actions),label("关闭窗口时").c_str()))
-        DestroyMenu(actions);
-    AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
-    AppendMenuW(menu,MF_STRING,Quit,label("退出客户端").c_str());
+bool systemUsesDarkTheme() {
+    DWORD light=1, size=sizeof(light);
+    return RegGetValueW(HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        L"AppsUseLightTheme",RRF_RT_REG_DWORD,nullptr,&light,&size)==ERROR_SUCCESS && light==0;
+}
+
+void startupWarning(const wchar_t* message) {
     POINT pt{};
     GetCursorPos(&pt);
+    TrayDialog dialog(LoadIconW(GetModuleHandleW(nullptr),L"GLFW_ICON"),pt,systemUsesDarkTheme(),message);
+    dialog.add(IDOK,L"OK");
+    if(dialog.run()==-1) MessageBoxW(nullptr,message,L"Voice Changer",MB_OK|MB_ICONWARNING);
+}
+
+void Tray::menu() {
+    POINT pt{};
+    if(!GetCursorPos(&pt)) return;
+    TrayDialog dialog(data_.hIcon,pt,dark_());
+    populate(dialog);
     modal_=true;
-    SetForegroundWindow(window_);
-    const auto id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,pt.x,pt.y,0,window_,nullptr);
-    PostMessageW(window_,WM_NULL,0,0);
+    auto id=dialog.run();
     modal_=false;
-    DestroyMenu(menu);
-    execute(id);
+    if(id==-1) restore();
+    else execute(static_cast<UINT>(id));
+}
+
+void Tray::populate(TrayDialog& dialog) const {
+    dialog.add(Show,label("显示主窗口"));
+    if(!hidden_) dialog.add(Hide,label("收起到托盘"));
+    dialog.headingForChoices(label("关闭窗口时"));
+    dialog.add(Ask,label("每次询问"),action_==CloseAction::Ask);
+    dialog.add(ToTray,label("最小化到系统托盘"),action_==CloseAction::Tray);
+    dialog.add(ExitAlways,label("总是退出客户端"),action_==CloseAction::Exit);
+    dialog.add(Quit,label("退出客户端"),false,true);
 }
 
 LRESULT CALLBACK Tray::message(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR context) {

@@ -8,6 +8,49 @@ namespace fs=std::filesystem;
 using namespace vc;
 #define CHECK(expr) do { if (!(expr)) throw std::runtime_error(#expr); } while (false)
 
+void sharedPresets(Preferences& p,bool onnx) {
+    const auto other=onnx?"hybrid":"official";
+    const auto file=onnx?"shared.onnx":"shared.pth";
+    const auto host=[&](std::string engine,int number,std::string name,std::string weights,int pitch=0) {
+        ServerInfo h;
+        h.backend=engine;
+        h.slot=number;
+        h.ready=h.tuningAvailable=true;
+        h.tuning.tran=pitch;
+        h.tuning.rmsMixRate=.37;
+        auto catalog=std::make_shared<Catalog>();
+        catalog->models={{number,48000,name,"",weights,"",true,onnx}};
+        catalog->models.front().descriptor={"RVC",onnx?"onnx":"pth","v2","auto",{engine},{"pitch","rms_mix"}};
+        h.catalog=catalog;
+        return h;
+    };
+    constexpr unsigned short port=19490;
+    const auto original=host("legacy",22,"voice",file);
+    const auto& model=original.catalog->models.front();
+    const auto renamed=host(other,22,"renamed",file);
+    const auto moved=host("legacy",31,"renamed",file);
+    p.remember(port,host("legacy",22,"voice",file,5));
+    p.remember(port,host(other,22,"voice",file,-7));
+    p.remember(port+1,host(other,22,"voice",file,9));
+    p.remember(port,host(other,23,"voice",file,10));
+    p.remember(port,host(other,22,"voice","different.pth",11));
+    p.transferPreset(port,original,model,&renamed.catalog->models.front());
+    CHECK(p.recall(port,original).tran==0 && p.recall(port,host(other,22,"voice",file)).tran==0);
+    CHECK(p.recall(port,renamed).tran==-7 && p.recall(port,host("legacy",22,"renamed",file)).tran==5);
+    p.transferPreset(port,renamed,renamed.catalog->models.front(),&moved.catalog->models.front());
+    CHECK(p.recall(port,renamed).tran==0 && p.recall(port,host("legacy",22,"renamed",file)).tran==0);
+    CHECK(p.recall(port,moved).tran==5 && p.recall(port,host(other,31,"renamed",file)).tran==-7);
+    p.transferPreset(port,moved,moved.catalog->models.front(),nullptr);
+    CHECK(p.recall(port,moved).tran==0 && p.recall(port,host(other,31,"renamed",file)).tran==0);
+    CHECK(p.recall(port+1,host(other,22,"voice",file)).tran==9);
+    CHECK(p.recall(port,host(other,23,"voice",file)).tran==10);
+    CHECK(p.recall(port,host(other,22,"voice","different.pth")).tran==11);
+    // A Worker with no local preset must still remove the other Worker's entry.
+    p.remember(port,host(other,22,"voice",file,-4));
+    p.transferPreset(port,original,model,nullptr);
+    CHECK(p.recall(port,host(other,22,"voice",file)).tran==0);
+}
+
 int main() {
     const auto root=fs::temp_directory_path()/("vc-test-"+std::to_string(GetCurrentProcessId())+"-"+std::to_string(GetTickCount64()));
     try {
@@ -132,6 +175,27 @@ int main() {
             CHECK(experimental.speaker==1 && experimental.chunk==60);
             model.speakers.pop_back();
             CHECK(p.recall(d.port,beatrice).speaker==0);
+            auto hybrid=h;
+            hybrid.backend="hybrid";
+            auto slots=std::make_shared<Catalog>();
+            slots->models={{10,48000,"sample_voice","","sample_voice.onnx","sample_voice.index",true,true}};
+            auto& onnx=slots->models.front();
+            onnx.descriptor={"RVC","onnx","v2.0","fp32",{"hybrid"},{"pitch","speaker","index","protect","rms_mix"}};
+            onnx.speakers={"A","B"};
+            hybrid.catalog=slots;
+            hybrid.slot=10;
+            hybrid.tuning.speaker=1;
+            hybrid.tuning.rmsMixRate=0.35;
+            p.remember(d.port,hybrid);
+            hybrid.tuning.speaker=0;
+            hybrid.tuning.rmsMixRate=1;
+            auto recalled=p.recall(d.port,hybrid);
+            CHECK(recalled.speaker==1 && recalled.rmsMixRate==0.35);
+            onnx.descriptor.parameters={"pitch"};
+            recalled=p.recall(d.port,hybrid);
+            CHECK(recalled.speaker==0 && recalled.rmsMixRate==1);
+            sharedPresets(p,true);
+            sharedPresets(p,false);
             fresh.inGain=.5f;
             p.capture(d,fresh);
             for (int i=0;i<100 && p.status()==Preferences::Status::Pending;++i) Sleep(20);

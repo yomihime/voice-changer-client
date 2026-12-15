@@ -14,7 +14,7 @@ import threading
 import time
 import wave
 
-from backend_fixture import Handler, INFO, PREFIX, RESET, TEST, TOKEN, UPDATE, ThreadingHTTPServer
+from backend_fixture import Handler, INFO, PREFIX, RESET, TEST, TOKEN, UPDATE, ThreadingHTTPServer, hybrid_settings
 
 
 class Live(Handler):
@@ -25,7 +25,7 @@ class Live(Handler):
     def reply(self, payload, status=200):
         server = self.server
         request = f"{self.command} {self.path}"
-        if request == INFO:
+        if request == INFO and server.failure != "hybrid":
             payload["modelSlots"][2]["descriptor"]["parameters"].append("pitch")
         if request == UPDATE and status == 200:
             # Deliberately fail AFTER mutating Worker state. A fresh GET is
@@ -63,7 +63,7 @@ class Live(Handler):
         warm = abs(struct.unpack_from("<h", pcm)[0]) < 1024
         expected = server.settings["serverReadChunkSize"] * 128
         if (body["stream_epoch"] != f"epoch-{epoch}" or body["sequence"] != seq
-                or len(pcm) != 2 * (max(6144, expected) if warm else expected)):
+                or len(pcm) != 2 * (max(6144, expected) if warm and server.failure != "hybrid" else expected)):
             server.errors.append((body, len(pcm), expected))
             return self.reply({}, 400)
         if warm and server.settings["modelSlotIndex"] == 23:
@@ -98,6 +98,10 @@ def exercise(executable, source, failure):
         try:
             args = [executable, str(server.server_port), str(source), "15", "--exclusive",
                     "--live-slot", "23", "--live-backend", "beatrice", "--simulate-preset"]
+            if failure == "hybrid":
+                server.scenario = "hybrid_switch"
+                server.settings = hybrid_settings()
+                args = [executable, str(server.server_port), str(source), "15", "--exclusive", "--live-slot", "12"]
             if failure in ("ok", "engine"):
                 args.extend(["--second-backend", "beatrice-open"])
             if failure == "idle":
@@ -110,7 +114,7 @@ def exercise(executable, source, failure):
             server.shutdown()
             thread.join()
         assert server.acquired == 1 and not server.leased and not server.errors, (failure, server.errors)
-        assert server.failed == (failure != "ok"), (failure, result.stderr)
+        assert server.failed == (failure not in ("ok", "hybrid")), (failure, result.stderr)
         *rows, summary = [json.loads(line) for line in result.stdout.splitlines()]
         if failure == "idle":
             assert result.returncode == 0 and summary["slot"] == 7 and summary["commandError"], summary
@@ -132,7 +136,7 @@ def exercise(executable, source, failure):
         assert len(states) == last + 1, states
         assert (states[last]["slot"], states[last]["pitch"], states[last]["chunk"]) == (7, 0, 75), states
         errors = [index for index, p in states.items() if p["commandError"]]
-        assert errors == {"ok": [], "partial": [1], "selection": [5], "warm": [5],
+        assert errors == {"ok": [], "hybrid": [], "partial": [1], "selection": [5], "warm": [5],
                           "engine": [6]}[failure], (failure, states)
         for index, p in states.items():
             assert p["passthrough"] == (index in (2, 4)), (failure, p)
@@ -140,7 +144,11 @@ def exercise(executable, source, failure):
             assert abs(summary["mainStages"][index] - expected) < .001, (failure, index, summary)
             expected = .03125 if index == 0 else .0625
             assert abs(summary["monitorStages"][index] - expected) < .001, (failure, index, summary)
-            if index in (1, 2, 3, 4) or index == 5 and failure in ("warm", "selection"):
+            if failure == "hybrid":
+                assert p["backend"] == "hybrid" and p["slot"] == (12 if index == 5 else 7)
+                assert p["chunk"] == (75 if index in (0, 7) else 45)
+                assert p["pitch"] == (1 if 1 <= index <= 4 else 0)
+            elif index in (1, 2, 3, 4) or index == 5 and failure in ("warm", "selection"):
                 assert p["slot"] == 7 and p["backend"] == "legacy"
                 assert (p["pitch"], p["chunk"]) == ((0, 75) if failure == "partial" else (1, 60))
             elif index in (5, 6) and index < last-1:
@@ -157,5 +165,5 @@ if __name__ == "__main__":
         with wave.open(str(source), "wb") as wav:
             wav.setparams((1, 2, 48000, 0, "NONE", ""))
             wav.writeframes(struct.pack("<h", 24576)*48000)
-        for case in ("idle", "ok", "partial", "selection", "warm", "engine", "fatal"):
+        for case in ("hybrid", "idle", "ok", "partial", "selection", "warm", "engine", "fatal"):
             exercise(str(Path(sys.argv[1]).resolve()), source, case)

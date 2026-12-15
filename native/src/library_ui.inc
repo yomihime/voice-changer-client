@@ -131,13 +131,13 @@ void manageModels(Layout& l,float w,const View& v) {
     const float side=std::clamp(.39f*w,302.f,390.f),x=side+18,rw=w-x;
     l.box("shelf",0,0,side,420,palette.paper,17,true);
     l.text("shelf.title",20,11,side-156,42,tr("模型管理"),20,palette.ink,650);
-    l.text("shelf.count",side-134,14,114,36,std::to_string(h.catalog?h.catalog->models.size():0)+" / 500",15,palette.muted,500,2);
+    l.text("shelf.count",side-134,14,114,36,std::to_string(h.catalog?h.catalog->occupied.size():0)+" / 500",15,palette.muted,500,2);
     auto name=m?"#"+std::to_string(m->slot)+"   "+(m->name.empty()?m->modelFile:m->name):tr("暂无可选模型");
     l.button("list",20,68,side-40,43,"",[]{selectSetting(0);},idle&&editing&&m,Style::Outline,name);
     l.text("list.slot",32,68,side-80,43,name,16,palette.ink,550);
     l.icon("list.arrow",side-50,80,18,"M6 9l6 6 6-6",palette.muted);
-    l.box("thumb",20,132,70,70,palette.tint,12);
-    if(v.image) l.ui.image("thumbnail").stream(v.image).position(l.left+20*l.s,l.top+132*l.s)
+    l.tile("thumb",20,132,70,palette.tint,12);
+    if(v.image) l.ui.image("thumbnail").stream(v.image).position(l.left+20*l.s,l.row(132,70))
         .size(70*l.s,70*l.s).cover().radius(12*l.s).build();
     else l.icon("thumb.placeholder",35,147,40,"M3 10v4 M8 6v12 M12 3v18 M16 6v12 M21 10v4",palette.accent);
     l.text("shelf.format",104,128,side-124,26,m?modelFormat(*m):"—",15,palette.ink,550);
@@ -210,6 +210,7 @@ void manageModels(Layout& l,float w,const View& v) {
         if(moving) row(1,tr("目标空槽"),"#"+std::to_string(f.target),chooseSlot);
         l.text("confirm.info",x+20,187,rw-40,40,removing?tr("模型会移入服务端回收目录，可手动恢复。"):tr("只移动到空槽，保留模型文件和资料。"),15,removing?palette.red:palette.muted);
         l.text("confirm.file",x+20,238,rw-40,35,m?m->modelFile:"",15,palette.ink,550);
+        l.text("confirm.shared",x+20,290,rw-40,35,tr("此操作也会影响使用该模型的其他引擎。"),14,palette.muted);
     } else {
         row(0,tr("名称"),f.name.empty()?tr("填写名称"):f.name,editDetails);
         row(1,tr("描述"),f.description.empty()?tr("添加描述"):f.description,editDetails);
@@ -222,7 +223,7 @@ void manageModels(Layout& l,float w,const View& v) {
                     if(!p.empty()) changeForm([&](auto& form){form.icon=p;form.removeIcon=false;});
                 }
             });
-        });
+        },h.catalog&&h.catalog->coverUpload);
         if(adding) {
             if(zip) row(3,tr("模型"),"Beatrice V2 · ZIP",[]{},false);
             else row(3,tr("索引文件"),f.index.empty()?tr("可选 .index"):f.index.filename().u8string(),[]{
@@ -239,7 +240,8 @@ void manageModels(Layout& l,float w,const View& v) {
             row(4,tr("目标空槽"),"#"+std::to_string(f.target),chooseSlot);
             l.text("weight",x+20,324,rw-40,28,f.weights.filename().u8string(),14,palette.muted);
         } else {
-            l.text("specs",x+20,237,rw-40,31,tr("封面支持 PNG、JPEG、BMP，最大 4 MB"),14,palette.muted);
+            l.text("specs",x+20,237,rw-40,31,h.backend=="hybrid"?"Hybrid · RVC v2 · F0 · 48 kHz · ONNX":
+                   tr("封面支持 PNG、JPEG、BMP，最大 4 MB"),14,palette.muted);
             l.text("notes",x+20,279,rw-40,31,m&&m->beatrice()?tr("完整导出包含 ZIP、封面及参数。"):tr("完整导出包含权重、索引、封面及参数。"),14,palette.muted);
         }
     }

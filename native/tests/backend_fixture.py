@@ -27,6 +27,12 @@ PROBE = [STATUS, INFO]
 BEGIN = PROBE + [RESET]
 
 
+def hybrid_settings():
+    return dict(modelSlotIndex=7, gpu=-1, tran=0, dstId=0, indexRatio=0., protect=.5,
+                rmsMixRate=1., f0Detector="rmvpe_onnx", extraConvertSize=7680,
+                crossFadeOverlapSize=2400, serverReadChunkSize=75)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -77,7 +83,7 @@ class Handler(BaseHTTPRequestHandler):
             assert self.headers.get_content_type() == "application/json"
             data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             return self.models(mode, data)
-        if mode.startswith(("edit_", "model_")) and request != RESET:
+        if mode.startswith(("edit_", "model_", "hybrid_")) and request != RESET:
             return self.edit(request, mode)
         second = self.server.requests.count(STATUS) > 1
         backend = "official" if mode == "official" else "legacy"
@@ -205,6 +211,9 @@ class Handler(BaseHTTPRequestHandler):
                           model=dict(slot=7, **pipeline), server_device=runtime)
             if mode == "device_denied":
                 status["lan"] = dict(server_device_control=False)
+            if mode == "device_cycle":
+                # Local status describes the LAN listener, even with remote control disabled.
+                status["lan"] = dict(ip="192.0.2.1", port=18889, paired=False, server_device=False)
             return self.reply(status)
         assert request in (INFO, UPDATE)
         data = dict(status="OK", clientCapabilities=dict(audioEpoch=True), passThrough=False, recordIO=0,
@@ -347,10 +356,14 @@ class Handler(BaseHTTPRequestHandler):
                 state[key] = type(state[key])(value)
             if key == "modelSlotIndex":
                 state["tran"] = -3
+                if mode.startswith("hybrid_"):
+                    state.update(tran=0, dstId=0, indexRatio=0., protect=.5, rmsMixRate=1.)
         after = UPDATE in self.server.requests
         second = self.server.requests.count(STATUS) > 1
         backend = "official" if mode.startswith(("edit_official", "model_readonly_official")) else "legacy"
         device = "cpu" if state["gpu"] < 0 and mode != "edit_fallback" else "cuda:0"
+        if mode.startswith("hybrid_"):
+            backend, device = "hybrid", "cuda:0"
         if mode.startswith("model_beatrice_") and state["modelSlotIndex"] == 23:
             backend, device = state.get("beatriceBackend", "beatrice"), "cpu"
             if mode == "model_beatrice_wrong" and request != UPDATE:
@@ -362,8 +375,9 @@ class Handler(BaseHTTPRequestHandler):
             lag = mode == "edit_select" and self.server.requests.count(STATUS) == 3
             return self.reply(dict(
                 service_id="voice-changer-host", api_version=1,
+                engines=[dict(engine_id="rvc-hybrid" if backend == "hybrid" and mode != "hybrid_engine" else "vcc")],
                 audio_session=dict(version=1),
-                model_management=dict(version=1) if mode.startswith("model_") and mode != "model_missing" else None,
+                model_management=dict(version=1) if mode.startswith(("model_", "hybrid_library")) and mode != "model_missing" else None,
                 instance_id="new" if mode == "edit_instance" and second else "fixture",
                 worker=dict(state="ready", generation=2 if mode == "edit_worker" and after else 1,
                             telemetry_fresh=True),
@@ -388,6 +402,41 @@ class Handler(BaseHTTPRequestHandler):
             ], **state)
         if request == INFO:
             data["clientCapabilities"] = dict(audioEpoch=True)
+            if mode.startswith("hybrid_"):
+                data.update(rvcBackend="hybrid", gpus=[])
+                completed = self.server.requests.count(RESET) == 2 and TEST in self.server.requests
+                epoch = "other" if completed and mode == "hybrid_new_epoch" else "first"
+                data["hostRuntimeInfo"]["metricsEpoch"] = epoch
+                pipeline.update(inferenceMetricsEpoch=epoch, inferenceFailureCount=3)
+                if completed and mode == "hybrid_failure":
+                    pipeline["inferenceFailureCount"] += 1
+                if completed and mode == "hybrid_missing_counter":
+                    del pipeline["inferenceFailureCount"]
+                if mode == "hybrid_bad_epoch":
+                    pipeline["inferenceMetricsEpoch"] = "other"
+                data["clientCapabilities"]["modelFormats"] = {"RVC": []}
+                if mode == "hybrid_library":
+                    data["clientCapabilities"].update(modelFormats={"RVC": ["onnx", "pth"], "BeatriceV2": ["zip"]},
+                                                      coverUpload=True)
+                    data["occupiedModelSlots"] = [7, 12, 35]
+                    pipeline.update(stages={"vec": {"device": "CPU"}, "f0": {"device": "CPU"},
+                                            "rvc": {"device": "CUDA"}},
+                                    stageMs={"vec": 9.7, "f0": 12, "rvc": 40.5})
+                active, other = data["modelSlots"][2:]
+                active.update(modelFile="voice.onnx", isONNX=True, f0=mode != "hybrid_f0",
+                              samplingRate=40000 if mode == "hybrid_rate" else 48000,
+                              speakers={"0": "A", "1": "B"},
+                              descriptor=dict(family="RVC", format="onnx", backends=["hybrid"],
+                                              version="v1" if mode == "hybrid_version" else
+                                                  "v2.2" if mode == "hybrid_session" else "v2.1",
+                                              parameters=["pitch", "index", "protect", "rms_mix", "speaker"]))
+                other.update(revision="1"*64, speakers={"0": "A"},
+                             descriptor=dict(family="RVC", format="onnx", backends=["hybrid"],
+                                             version="v2", parameters=["pitch", "rms_mix"]))
+                if mode == "hybrid_context":
+                    data["extraConvertSize"] = 6144
+                if mode == "hybrid_block":
+                    data["serverReadChunkSize"] = 60
             if mode == "model_disk":
                 data["occupiedModelSlots"] = [4, 7, 12, 16, 23]
             if mode in ("model_empty", "model_abort"):
@@ -466,6 +515,16 @@ class Handler(BaseHTTPRequestHandler):
 def cases():
     preflight = PROBE * 2
     confirmed = [UPDATE] + PROBE
+    for mode in ("version", "rate", "f0", "context"):
+        yield "hybrid_" + mode, "model not ready", PROBE
+    yield "hybrid_engine", "Hybrid engine mismatch", PROBE
+    yield "hybrid_block", "block size", PROBE
+    yield "hybrid_library", "", PROBE
+    for mode, error in {
+        "extra": "fixed", "fade": "fixed", "detector": "fixed", "gpu": "Unknown GPU",
+        "mix": "Invalid RMS mix", "speaker": "Invalid speaker", "chunk": "Invalid block size",
+    }.items():
+        yield "hybrid_" + mode, error, preflight
     # Six changed endpoint/gain fields, rate and chunk, enable then start.
     # One delayed activation and release, two rate repairs then client mode.
     yield "device_cycle", "", preflight + confirmed * 10 + PROBE * 2 + confirmed + PROBE * 2 + confirmed * 3
@@ -611,6 +670,8 @@ def main(executable):
                 server.settings = dict(modelSlotIndex=-1 if mode == "edit_initial" else 7,
                                        gpu=0, tran=0, indexRatio=0.0, protect=0.5,
                                        f0Detector="rmvpe", serverReadChunkSize=75)
+                if mode.startswith("hybrid_"):
+                    server.settings = hybrid_settings()
                 if mode.startswith("device_"):
                     server.writes = []
                     server.polls = 0

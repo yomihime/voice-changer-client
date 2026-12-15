@@ -51,7 +51,8 @@ public:
     AudioEngine(std::size_t blockFrames, bool monitor, bool dryMonitor = false);
     AudioEngine(std::size_t blockFrames, bool monitor, bool dryMonitor, StreamControl&,
                 std::size_t limitFrames = 0,
-                std::function<void(const float*,std::size_t)> recordOutput = {});
+                std::function<void(const float*,std::size_t)> recordOutput = {},
+                bool cpuJitter = false);
     ~AudioEngine();
     AudioEngine(const AudioEngine&) = delete;
     AudioEngine& operator=(const AudioEngine&) = delete;
@@ -73,7 +74,8 @@ public:
     // then resume only once the backend has confirmed a fresh stream.
     void flush();
     // Worker only, while muted. Endpoints stay open. Preserve session counters and gains.
-    void reconfigure(std::size_t blockFrames, std::size_t limitFrames, bool passthrough);
+    void reconfigure(std::size_t blockFrames, std::size_t limitFrames, bool passthrough,
+                     bool cpuJitter = false);
     void resume() noexcept;
 
 private:

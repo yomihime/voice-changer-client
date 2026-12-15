@@ -342,6 +342,40 @@ void serverDevice(vc::BackendClient& client, const std::string& scenario, const 
         "Client audio was not restored");
 }
 
+void hybrid(vc::BackendClient& client, const std::string& scenario, const std::string& reason) {
+    if (scenario=="hybrid_engine" || scenario=="hybrid_version" || scenario=="hybrid_rate" ||
+        scenario=="hybrid_f0" || scenario=="hybrid_block" || scenario=="hybrid_context") {
+        rejects([&]{client.begin();},reason);
+        return;
+    }
+    const auto info=client.probe();
+    if (scenario=="hybrid_library") {
+        expect(info.ready && info.modelManagement && info.catalog->canImport("onnx")
+            && !info.catalog->canImport("pth") && !info.catalog->canImport("zip")
+            && info.catalog->coverUpload && info.catalog->occupied.back()==35
+            && info.stageDevices.at("rvc")=="CUDA" && info.stageMs.at("vec")==9.7,
+            "Invalid Hybrid library or stage capabilities");
+        return;
+    }
+    expect(info.backend=="hybrid" && info.device=="cuda:0" && info.ready && info.tuningAvailable
+        && !info.serverDevice.available && !info.modelManagement && !info.catalog->canImport("onnx"),
+        "Unexpected hybrid capabilities");
+    const auto& m=info.catalog->models.front();
+    expect(m.supportsBackend("hybrid") && !m.supportsBackend("legacy") && !m.supportsBackend("official")
+        && !m.supportsParameter("detector","hybrid") && m.supportsParameter("rms_mix","hybrid"),
+        "Invalid hybrid descriptor");
+    auto next=info.tuning;
+    next.tran=1;
+    if (scenario=="hybrid_extra") next.extraFrames=0;
+    if (scenario=="hybrid_fade") next.crossfadeFrames=64;
+    if (scenario=="hybrid_gpu") next.gpu=0;
+    if (scenario=="hybrid_detector") next.f0Detector="dio";
+    if (scenario=="hybrid_mix") next.rmsMixRate=1.1;
+    if (scenario=="hybrid_speaker") next.speaker=2;
+    if (scenario=="hybrid_chunk") next.chunk=60;
+    rejects([&]{client.applySettings(info,next);},reason);
+}
+
 void run(unsigned short port, const std::string& scenario, const std::string& reason) {
     using namespace std::chrono;
     auto stopAt = steady_clock::time_point::max();
@@ -349,7 +383,9 @@ void run(unsigned short port, const std::string& scenario, const std::string& re
     float input[] = {-1.5f, -0.5f, -0.5f / 32768, 0.f, 0.5f, 1.5f};
     const auto convert = [&] { return client.convert(input, 6); };
     rejects(convert, "No active");
-    if (scenario.find("device_") == 0) {
+    if (scenario.find("hybrid_") == 0) {
+        hybrid(client,scenario,reason);
+    } else if (scenario.find("device_") == 0) {
         serverDevice(client, scenario, reason);
     } else if (scenario.find("edit_") == 0) {
         edit(client, scenario, reason);

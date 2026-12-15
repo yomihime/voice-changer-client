@@ -12,7 +12,7 @@ import threading
 import time
 import wave
 
-from backend_fixture import Handler, ThreadingHTTPServer, RESET, TEST, TOKEN
+from backend_fixture import Handler, ThreadingHTTPServer, RESET, TEST, TOKEN, hybrid_settings
 
 
 def read_message(stream, opcode):
@@ -77,7 +77,7 @@ class Binary(Handler):
             time.sleep(5)
             return
         self.wfile.write(frame(1, b'{"ready":true}'))
-        if mode == "live":
+        if mode in ("live", "hybrid_live"):
             return self.live(reset, epoch)
         for seq in range(1, 3 if mode == "ok" and reset == 1 else 2):
             data = read_message(self.rfile, 2)
@@ -110,27 +110,30 @@ class Binary(Handler):
 
     def live(self, reset, epoch):
         seq = 0
+        frames = self.server.settings["serverReadChunkSize"] * 128
         while (packet := read_message(self.rfile, 2)) is not None:
             seq += 1
-            assert packet[:48] == struct.pack("<4s32sIII", b"VCP1", epoch.encode(), 123, seq, 9600)
+            assert packet[:48] == struct.pack("<4s32sIII", b"VCP1", epoch.encode(), 123, seq, frames)
             rtt, main, monitor, dropped = struct.unpack_from("<4f", packet, 48)
             assert (rtt == -1 if seq == 1 else rtt > 0)
             if reset > 1:
                 assert main >= 0 and monitor >= 0 and dropped >= 0
             if reset == 2 and seq == 3:
                 time.sleep(0.45)  # Manual reset while the old response is still in flight.
-            pcm = struct.pack("<h", 16384 if reset < 3 else 4096) * 9600
+            pcm = struct.pack("<h", 16384 if reset < 3 else 4096) * frames
             self.wfile.write(frame(2, packet[:48] + struct.pack("<4f", 50, 1, 2, 0.25) + pcm))
 
 
-def exercise_live(server, realtime, cli):
-    server.scenario, server.requests, server.leased = "live", [], False
+def exercise_live(server, realtime, cli, hybrid=False):
+    server.scenario, server.requests, server.leased = "hybrid_live" if hybrid else "live", [], False
+    server.settings = dict(hybrid_settings(), serverReadChunkSize=45) if hybrid else {"serverReadChunkSize": 75}
     env = dict(os.environ, VCC_AUDIO_TRANSPORT="")
     port = str(server.server_port)
     probe = json.loads(subprocess.check_output([cli, "probe", "--port", port], env=env, timeout=10))
     assert probe["audio_session"] == dict(busy=True, transport="pcm-v1", binary_pcm=True,
                                           metrics={"link_rtf": 0.5, "server_rtf": 0.25})
     assert not probe["busy"] and not server.leased
+    assert probe["backend"] == ("hybrid" if hybrid else "legacy")
     with tempfile.TemporaryDirectory() as directory:
         src = Path(directory) / "clock.wav"
         with wave.open(str(src), "wb") as wav:
@@ -142,7 +145,7 @@ def exercise_live(server, realtime, cli):
         last = reports[-1]
         assert last["transport"] == "pcm-v1" and last["serverRtf"] == 0.25
         assert last["hostQueueMs"] == 2 and last["workerQueueMs"] == 1
-        assert last["serverProcessingMs"] == 50 and last["linkRtf"] == last["rtt"] * 48 / 9600
+        assert last["serverProcessingMs"] == 50 and last["linkRtf"] == last["rtt"] * 48 / probe["blockFrames"]
         assert summary["resetVerified"] and summary["resetInFlight"]
         assert 0.12 <= summary["afterResetMainPeak"] <= 0.13
         assert not server.leased and server.requests.count(RESET) == 3 and TEST not in server.requests
@@ -181,6 +184,7 @@ def main(exe, realtime, cli):
             run("stop_audio")
             run("timeout", "timed out")
             exercise_live(server, realtime, cli)
+            exercise_live(server, realtime, cli, hybrid=True)
         finally:
             server.shutdown()
             thread.join()

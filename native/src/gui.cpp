@@ -5,6 +5,7 @@
 #include "cover.hpp"
 #include "hotkeys.hpp"
 #include "tray.hpp"
+#include "palette.hpp"
 #include "desktop.hpp"
 #include "window_frame.hpp"
 #include "recorder.hpp"
@@ -48,7 +49,7 @@ int main(int argc,char** argv) {
     }
     desktop::App app(true);
     const auto result=instance.enter(app);
-    if(result!=desktop::Start::Run) return desktop::redirect(app,result);
+    if(result!=desktop::Start::Run) return desktop::redirect(app,result,vc::startupWarning);
     return eui_app_run();
 }
 #endif
@@ -120,14 +121,14 @@ struct View {
         return selected!=connection.slot || (!requestedEngine.empty() && requestedEngine!=connection.backend);
     }
     bool validChunk() const {
-        return draft.chunk>=vc::minimumChunk(connection.backend) && draft.chunk<=375;
+        return vc::validChunk(connection.backend,draft.chunk);
     }
     bool reload() const {return !switching() && model() && !connection.ready;}
     bool differs(const vc::Tuning& t) const {
         return draft.extraFrames!=t.extraFrames || draft.crossfadeFrames!=t.crossfadeFrames ||
             draft.tran!=t.tran || draft.speaker!=t.speaker || draft.chunk!=t.chunk || draft.gpu!=t.gpu ||
             draft.f0Detector!=t.f0Detector || std::abs(draft.indexRatio-t.indexRatio)>1e-6 ||
-            std::abs(draft.protect-t.protect)>1e-6;
+            std::abs(draft.protect-t.protect)>1e-6 || std::abs(draft.rmsMixRate-t.rmsMixRate)>1e-6;
     }
     bool changed() const { return differs(connection.tuning) || (preset && differs(*preset)); }
     bool canApply() const {
@@ -829,10 +830,7 @@ void captureWindow(GLFWwindow* window) {
 vc::WindowFrame frame;
 bool systemDark=false;
 void refreshSystemTheme() {
-    DWORD light=1, size=sizeof(light);
-    const bool dark=RegGetValueW(HKEY_CURRENT_USER,
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-        L"AppsUseLightTheme",RRF_RT_REG_DWORD,nullptr,&light,&size)==ERROR_SUCCESS && light==0;
+    const bool dark=vc::systemUsesDarkTheme();
     if(systemDark!=dark) {
         systemDark=dark;
         if(client.desktop.theme==vc::ThemeMode::System) requestUpdate();
@@ -889,6 +887,9 @@ void startWindow() {
             },[]{
                 if(overlay.panel==Panel::None) overlay.begin(Panel::Close);
                 else if(overlay.panel!=Panel::Close) overlay.dismiss();
+            },[]{
+                auto mode=client.desktop.theme;
+                return mode==vc::ThemeMode::Dark || (mode==vc::ThemeMode::System && vc::systemUsesDarkTheme());
             });
     } catch (...) { client.update([](View& v){v.error=tr("系统托盘不可用");}); }
 #ifndef VC_RENDER_FIXTURE
@@ -920,7 +921,21 @@ void startWindow() {
     try {
         for (int i=1; i<argc; ++i) {
             const std::wstring arg=argv[i];
-            if (arg==L"--port" && i+1<argc) {
+            if (arg==L"--local-server") {
+                // Only a joint launch follows the local Server. Standalone launches keep Client preferences.
+                const desktop::App app(true);
+                const auto base=app.source.empty()?app.root.parent_path()/L"Server":app.source;
+                const auto data=app.source.empty()?base:base/L".runtime/offline";
+                for(const auto& path:{data/L"state/listener.json",base/L".runtime/server-gui/settings.json"}) {
+                    std::error_code ec;
+                    if(!desktop::localPath(path) || !desktop::file(path) || fs::file_size(path,ec)>65536 || ec) continue;
+                    std::ifstream in(path,std::ios::binary);
+                    const auto settings=nlohmann::json::parse(in,nullptr,false);
+                    if(!settings.contains("port") || !settings.at("port").is_number_unsigned()) continue;
+                    const auto port=settings.at("port").get<unsigned long long>();
+                    if(port>0 && port<=65535) { client.port=std::to_string(port); break; }
+                }
+            } else if (arg==L"--port" && i+1<argc) {
                 std::wstring number=argv[++i];
                 if (number.empty() || number.size()>5 || number.find_first_not_of(L"0123456789")!=std::wstring::npos)
                     throw std::invalid_argument("Invalid port");
@@ -1036,30 +1051,7 @@ constexpr Color rgb(unsigned n) {
     return {((n>>16)&255)/255.f, ((n>>8)&255)/255.f, (n&255)/255.f, 1};
 }
 // The palette is only used on the UI thread. Keep the brand bar dark in both modes.
-struct Palette {
-    bool dark;
-    Color canvas=rgb(dark?0x101b26:0xf2f7fc);
-    Color paper=rgb(dark?0x192836:0xffffff);
-    Color ink=rgb(dark?0xeff6ff:0x142e47);
-    Color muted=rgb(dark?0xacbfd0:0x536b81);
-    Color line=rgb(dark?0x324a5d:0xdce8f1);
-    Color accent=rgb(dark?0x67e8f2:0x00788a);
-    Color tint=rgb(dark?0x164555:0xdff6f8);
-    Color green=rgb(dark?0x60dfbc:0x087957);
-    Color red=rgb(dark?0xff8da4:0xb32e49);
-    Color subtle=rgb(dark?0x122131:0xf2f8fc);
-    Color disabled=rgb(dark?0x273947:0xe7edf3);
-    Color onSolid=rgb(dark?0x092536:0xffffff);
-    Color hover=rgb(dark?0x254b60:0xd6f2f7);
-    Color pressed=rgb(dark?0x285a6e:0xbfe8ef);
-    Color primaryHover=rgb(dark?0x9ff6fc:0x006476);
-    Color primaryPressed=rgb(dark?0x44c5d2:0x005565);
-    Color dangerHover=rgb(dark?0xffb0c0:0x99203c);
-    Color dangerPressed=rgb(dark?0xf57992:0x802039);
-    Color dangerTile=rgb(dark?0x462939:0xffeff3);
-    Color successTile=rgb(dark?0x143e39:0xe5f8f0);
-    Color drop=rgb(dark?0x102332:0xedf9fc);
-};
+using Palette=vc::Palette<Color,rgb>;
 constexpr Palette lightPalette{false}, darkPalette{true};
 Palette palette=lightPalette;
 constexpr auto white=rgb(0xffffff);
@@ -1087,6 +1079,7 @@ std::string userError(const std::string& error) {
     if (has("invalid_model")) return tr("请选择有效的 RVC 模型或 Beatrice V2 ZIP");
     if (has("invalid_calibration")) return tr("请检查校准 WAV 格式和时长");
     if (has("beatrice_unavailable")) return tr("请检查服务端的 Beatrice 推理引擎");
+    if (has("hybrid_incompatible")) return tr("Hybrid 仅支持带 F0 的 48 kHz RVC v2 ONNX 模型");
     if (has("invalid_onnx")) return tr("请选择兼容的 RVC ONNX 模型");
     if (has("unsupported_model")) return tr("模型或精度不受支持，请检查服务端版本");
     if (has("conversion_failed")) return tr("转换失败，请检查模型和精度后重试");
@@ -1172,20 +1165,27 @@ std::string stateText(const View& v) {
 }
 
 using Action=std::function<void()>;
-constexpr auto navy=rgb(0x10253d), mint=rgb(0x67e8f2), navActive=rgb(0x134961);
+constexpr auto navy=rgb(vc::navy), mint=rgb(vc::mint), navActive=rgb(0x134961);
 enum class Style { Plain, Outline, Primary, Soft, Danger, Selected, Nav, Current };
 struct Layout {
     eui::Ui& ui;
     float s, left, top;
+    // Space rows out when the live toolbar is absent. Keep controls, artwork
+    // and type at the same scale on every tab, including during live editing.
+    float rows=1;
+    float row(float y,float h) const { return top+((y+h/2)*rows-h/2)*s; }
     void box(const std::string& id,float x,float y,float w,float h,Color fill,float r=0,bool stroke=false) {
         auto b=ui.rect(id);
-        b.position(left+x*s,top+y*s).size(w*s,h*s).color(fill).radius(r*s);
+        b.position(left+x*s,top+y*s*rows).size(w*s,h*s*rows).color(fill).radius(r*s);
         if(stroke) b.border(s,palette.line);
         b.build();
     }
+    void tile(const std::string& id,float x,float y,float size,Color fill,float r) {
+        ui.rect(id).position(left+x*s,row(y,size)).size(size*s,size*s).color(fill).radius(r*s).build();
+    }
     void text(const std::string& id,float x,float y,float w,float h,const std::string& value,
               float size=15,Color color=palette.ink,int weight=400,int align=0) {
-        ui.text(id).position(left+x*s,top+y*s).size(w*s,h*s).text(value)
+        ui.text(id).position(left+x*s,row(y,h)).size(w*s,h*s).text(value)
           .horizontalAlign(align==1?eui::HorizontalAlign::Center:align==2?eui::HorizontalAlign::Right:eui::HorizontalAlign::Left)
           .verticalAlign(eui::VerticalAlign::Center).fontSize(size*s*1.13f).fontWeight(weight).color(color)
           .maxLines(1).overflow(eui::overflow::Ellipsis).build();
@@ -1193,7 +1193,7 @@ struct Layout {
     void icon(const std::string& id,float x,float y,float size,const std::string& path,Color color) {
         const std::string svg=R"(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><path fill="none" stroke="white" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d=")"
             +path+R"("/></svg>)";
-        ui.svg(id).source(svg).position(left+x*s,top+y*s).size(size*s,size*s).tint(color).build();
+        ui.svg(id).source(svg).position(left+x*s,row(y,size)).size(size*s,size*s).tint(color).build();
     }
     void button(const std::string& id,float x,float y,float w,float h,const std::string& title,Action fn,
                 bool enabled=true,Style style=Style::Outline,const std::string& name={}) {
@@ -1208,12 +1208,12 @@ struct Layout {
             fg=selected?mint:enabled?rgb(0xdcebf2):rgb(0x88a0b2);
         }
         auto b=ui.rect(id);
-        b.position(left+x*s,top+y*s).size(w*s,h*s).radius(9*s)
+        b.position(left+x*s,row(y,h)).size(w*s,h*s).radius(9*s)
          .states(bg,!enabled?bg:nav?rgb(0x1a3c55):style==Style::Danger?palette.dangerHover:solid?palette.primaryHover:palette.hover,
                     !enabled?bg:nav?navActive:style==Style::Danger?palette.dangerPressed:solid?palette.primaryPressed:palette.pressed)
          .accessible(eui::AccessibleRole::Button,name.empty()?title:name).accessibleSelected(selected);
         if (style==Style::Outline || (selected && !nav)) b.border(s,palette.line);
-        const Anchor anchor{left+x*s,top+y*s,w*s,h*s};
+        const Anchor anchor{left+x*s,row(y,h),w*s,h*s};
         if(enabled) b.cursor(eui::CursorShape::Hand).onClick([fn,anchor]{
             overlay.anchor=anchor;
             fn();
@@ -1270,7 +1270,7 @@ void files(Layout& l,float w,const View& v) {
     l.text("source.title",22,12,132,38,tr("输入音频"),20,palette.ink,650);
     l.text("privacy",158,12,w-180,38,tr("不使用麦克风和扬声器"),14,palette.muted,400,2);
     auto zone=l.ui.rect("drop");
-    zone.position(l.left+18*l.s,l.top+60*l.s).size((w-36)*l.s,178*l.s).radius(12*l.s)
+    zone.position(l.left+18*l.s,l.top+60*l.s*l.rows).size((w-36)*l.s,178*l.s*l.rows).radius(12*l.s)
         .states(palette.drop,idle?palette.hover:palette.tint,palette.tint);
     if (idle) zone.cursor(eui::CursorShape::Hand).onClick([]{chooseFile(false);})
                   .focusable(false).accessibleHidden();
@@ -1284,7 +1284,7 @@ void files(Layout& l,float w,const View& v) {
     l.box("output",0,272,w,148,palette.paper,17,true);
     l.text("output.title",22,281,114,38,tr("保存位置"),18,palette.ink,650);
     l.text("format",142,281,w-164,38,tr("WAV   /   48 kHz   /   单声道"),14,palette.muted,400,2);
-    l.box("folder",22,332,40,40,palette.subtle,10);
+    l.tile("folder",22,332,40,palette.subtle,10);
     l.icon("folder.icon",31,341,22,folderPath,palette.muted);
     l.text("destination",74,325,w-202,26,empty?tr("默认保存到原文件夹"):o.destination.filename().u8string(),16,palette.ink,550);
     l.text("location",74,351,w-202,24,empty?tr("选择音频后可更改路径"):o.destination.parent_path().u8string(),14,palette.muted);
@@ -1419,6 +1419,7 @@ std::string modelFormat(const vc::ModelSlot& m) {
 }
 std::string backendLabel(const vc::ModelSlot& m) {
     if(m.descriptor.playbackOnly) return tr("只读");
+    if(m.supportsBackend("hybrid")) return "Hybrid";
     if(m.beatrice()&&(m.supportsBackend("beatrice")||m.supportsBackend("beatrice-open"))) return "Beatrice · CPU";
     if(m.supportsBackend("legacy")) return m.supportsBackend("official")?"Legacy / Official":"Legacy";
     return m.supportsBackend("official")?"Official":tr("不支持此模型");
@@ -1440,6 +1441,7 @@ void selectSetting(int row) {
     };
     int selected=-1;
     std::vector<int> sizes={32,39,45,48,54,60,66,75,90,120,150,188,225,300,375};
+    if(v.connection.backend=="hybrid") sizes={45,75};
     if(v.connection.backend=="beatrice") sizes.insert(sizes.begin(),{8,12,15,24,30});
     if(v.connection.backend=="beatrice-open") sizes.insert(sizes.begin(),30);
     if (row==0) for(auto& m:library->models)
@@ -1491,6 +1493,7 @@ void studio(Layout& l,float w,const View& v) {
     const auto& d=v.draft;
     const auto* m=v.model();
     const bool idle=!v.running || v.adjustable(), pending=v.switching();
+    const bool hybrid=h.backend=="hybrid";
     const bool canEdit=idle && m && !pending && h.ready && h.tuningAvailable && !h.busy && !h.passthrough;
     const float side=std::clamp(w*.395f,302.f,380.f), x=side+18, rw=w-x;
     l.box("library",0,0,side,420,palette.paper,17,true);
@@ -1499,7 +1502,7 @@ void studio(Layout& l,float w,const View& v) {
     l.button("manage",side-134,14,114,36,tr("模型管理"),[]{
         client.managing=true;
         cancelForm();
-    },!v.running,v.running?Style::Outline:Style::Soft);
+    },!v.running&&(!hybrid||h.modelManagement),v.running||!h.modelManagement?Style::Outline:Style::Soft);
     auto pick=[&](int i,float left,float y,float width,const std::string& name,bool enabled) {
         auto key="pick"+std::to_string(i);
         l.button(key,left,y,width,40,"",[i]{selectSetting(i);},enabled,Style::Outline,name);
@@ -1508,8 +1511,8 @@ void studio(Layout& l,float w,const View& v) {
     };
     std::string name=m?"#"+std::to_string(m->slot)+"   "+(m->name.empty()?m->modelFile:m->name):tr("暂无可选模型");
     pick(0,20,60,side-40,name,idle&&count>0);
-    l.box("cover",20,124,88,88,palette.tint,14);
-    if (v.image) l.ui.image("art").stream(v.image).position(l.left+20*l.s,l.top+124*l.s)
+    l.tile("cover",20,124,88,palette.tint,14);
+    if (v.image) l.ui.image("art").stream(v.image).position(l.left+20*l.s,l.row(124,88))
          .size(88*l.s,88*l.s).cover().radius(14*l.s).build();
     else l.icon("model.wave",39,143,50,"M3 10v4 M7.5 6v12 M12 3v18 M16.5 8v8 M21 10v4",palette.accent);
     const bool beatrice=m&&m->beatrice();
@@ -1529,6 +1532,20 @@ void studio(Layout& l,float w,const View& v) {
         if(dual) pick(5,20,305,side-40,beatriceLabel(target),idle&&!h.busy&&!h.passthrough);
         else l.text("cpu",20,305,side-40,40,compatible?beatriceLabel(target):"—",17,palette.ink,550);
     }
+    else if(hybrid && !pending && h.stageDevices.size()==3) {
+        std::string devices,timings;
+        for(auto key:{"vec","f0","rvc"}) {
+            if(!devices.empty()) devices+="   ";
+            devices+=std::string(key)+" "+h.stageDevices.at(key);
+            if(h.stageMs.size()==3) {
+                if(!timings.empty()) timings+="  /  ";
+                timings+=std::to_string(int(std::round(h.stageMs.at(key))));
+            }
+        }
+        l.text("hybrid.devices",20,303,side-40,25,devices,14,palette.ink,550);
+        l.text("hybrid.times",20,329,side-40,25,timings.empty()?"—":tr("上次推理 ")+timings+" ms",14,palette.muted);
+    }
+    else if(hybrid) l.text("hybrid.device",20,305,side-40,40,pending?"—":h.device,17,palette.ink,550);
     else pick(1,20,305,side-40,h.tuningAvailable&&!pending?device:"—",canEdit&&h.catalog&&!h.catalog->gpus.empty());
     l.text("state",20,362,side-40,35,v.running||!v.error.empty()?stateText(v):
            m&&!compatible?tr("当前后端不支持此模型"):m&&pending?tr("待切换，参数将重新读取"):v.progress.phase=="applied"?(v.progress.commandError.empty()?tr("已应用并核对设置"):tr("已恢复原设置")):stateText(v),
@@ -1568,17 +1585,22 @@ void studio(Layout& l,float w,const View& v) {
         pick(4,x+133,122,rw-153,valid?m->speakers[d.speaker]:"—",valid&&canEdit&&m->speakers.size()>1);
         l.text("speaker.hint",x+20,169,rw-40,32,tr("说话人列表由模型提供。"),14,palette.muted);
         l.box("speaker.rule",x+20,231,rw-40,1,palette.line);
+    } else if(hybrid && parameter("speaker")) {
+        const bool valid=d.speaker>=0&&d.speaker<int(m->speakers.size());
+        l.text("speaker",x+20,222,113,40,tr("说话人"),16);
+        pick(4,x+133,222,rw-153,valid?m->speakers[d.speaker]:"—",valid&&canEdit&&m->speakers.size()>1);
     } else {
         l.text("pitch",x+20,222,113,40,tr("音高提取"),16);
-        pick(2,x+133,222,rw-153,parameter("detector")&&!d.f0Detector.empty()?d.f0Detector:"—",
+        pick(2,x+133,222,rw-153,((hybrid&&!pending)||parameter("detector"))&&!d.f0Detector.empty()?d.f0Detector:"—",
              canEdit&&parameter("detector")&&!h.catalog->detectors.empty());
     }
     l.text("block",x+20,276,113,40,tr("音频分块"),16);
     pick(3,x+133,276,rw-153,pending?"—":blockLabel(d.chunk),canEdit);
-    const float width=(rw-56)/3;
+    const float width=hybrid?(rw-48)/2:(rw-56)/3;
     int i=0;
     const auto presets=target=="beatrice-open"?std::array{30,60,120}:beatrice?std::array{15,30,75}:std::array{45,75,120};
     for (int chunk:presets) {
+        if(!vc::validChunk(target,chunk)) continue;
         const bool selected=d.chunk==chunk&&!pending;
         l.button("preset"+std::to_string(i),x+20+i*(width+8),331,width,36,
                  i==0?tr("低延迟"):i==1?tr("均衡"):tr("稳定"),
@@ -1798,6 +1820,7 @@ void footer(Layout& l,float w,const View& v) {
     else if(idle && v.connection.serverDevice.active) next=tr("在服务器与音频设备中停止服务端音频");
     else if(c.managing) {
         if(c.options.target.remote()) next=tr("请在服务器本机管理模型");
+        else if(h.backend=="hybrid"&&!h.modelManagement) next=tr("只读");
         else if(!h.modelManagement) next=tr("请用新版 StartServer.bat 重启服务");
         else if(v.form.action==LibraryAction::Convert) next=idle?tr("确认后将创建新的 ONNX 模型"):tr("正在转换，请等待服务端完成");
         else if(!idle) next=tr("传输中，请等待操作完成");
@@ -1808,6 +1831,10 @@ void footer(Layout& l,float w,const View& v) {
         else if(v.result=="edited") next=tr("模型资料已更新");
         else if(v.result=="moved") next=tr("已移动到新槽位");
         else if(v.form.action==LibraryAction::Import) next=tr("请只导入可信来源的模型和索引");
+        else if(h.backend=="hybrid"&&h.catalog&&!h.catalog->canImport("onnx"))
+            next=tr("请更新 Hybrid 环境以启用 ONNX 导入");
+        else if(h.backend=="hybrid"&&h.catalog&&h.catalog->occupied.size()>h.catalog->models.size())
+            next=tr("不兼容或不完整的槽位已保留。Hybrid 仅支持带 F0 的 48 kHz RVC v2 ONNX 模型");
         else if(v.model()&&v.model()->descriptor.playbackOnly) next=tr("只读");
         else if(v.model()&&!v.model()->metadataEditable) next=tr("旧模型资料超出编辑范围，已保留原文");
         else if(v.selected==h.slot && v.model()) next=tr("使用中的模型需先切换才能移动或删除");
@@ -1816,6 +1843,7 @@ void footer(Layout& l,float w,const View& v) {
     else if(c.studio) {
         if(!idle && !v.streaming) next=tr("正在读取服务端状态，请稍候");
         else if(v.connection.busy || v.connection.passthrough) next=tr("请先停止服务端音频并关闭直通模式");
+        else if(h.backend=="hybrid"&&!v.model()) next=tr("Hybrid 仅支持带 F0 的 48 kHz RVC v2 ONNX 模型");
         else if(v.model()&&v.model()->descriptor.playbackOnly&&!v.switching()&&h.ready)
             next=tr("当前模型仅可使用，无法修改设置或资料");
         else if(v.model()&&v.model()->beatrice()&&!v.model()->supportsBackend(v.targetBackend()))
@@ -1904,13 +1932,13 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
         client.captureSettings();
     }
     const bool showBar=v.streaming || (client.live && !client.studio);
-    const float extra=showBar?68.f:0.f;
-    const float s=std::min({1.f,screen.width/772.f,screen.height/(606.f+extra)});
+    constexpr float toolbarHeight=68, bodyHeight=420, pageHeight=602+toolbarHeight;
+    const float s=std::min({1.f,screen.width/772.f,screen.height/(pageHeight+4)});
     const float w=std::min(1100.f,screen.width/s-48);
-    const float top=(screen.height-(602+extra)*s)/2;
+    const float top=(screen.height-pageHeight*s)/2;
     Layout l{ui,s,(screen.width-w*s)/2,top};
     const bool idle=!v.running;
-    const float inset=std::min(24.f,top/s);
+    const float inset=std::clamp(top/s,9.f,24.f);
     l.top=inset*s;
     l.box("navigation",-l.left/s,-inset,screen.width/s,inset+58,navy);
     if(logo) ui.image("logo").stream(logo).position(l.left-2*s,l.top-s).size(50*s,50*s).contain().build();
@@ -1972,6 +2000,7 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
     const float right=std::clamp(.34f*w,260.f,345.f);
     const float gap=18;
     l.top=top+74*s;
+    if(!showBar) l.rows=(bodyHeight+toolbarHeight)/bodyHeight;
     if(client.managing) manageModels(l,w,v);
     else if(client.studio && client.processing) processingPanel(l,w,v);
     else if(client.studio) studio(l,w,v);
@@ -1986,13 +2015,14 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
             status(panel,right,v);
         }
     }
+    l.rows=1;
     if (showBar) {
         l.top=top+508*s;
         liveBar(l,w,v);
     }
-    l.top=top+(518+extra)*s;
+    l.top=top+(518+toolbarHeight)*s;
     l.box("footer.rule",0,0,w,1,palette.line);
-    l.top=top+(534+extra)*s;
+    l.top=top+(534+toolbarHeight)*s;
     footer(l,w,v);
     drawOverlays(ui,screen,s);
 }

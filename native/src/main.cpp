@@ -19,16 +19,30 @@ Json describe(const vc::ServerInfo& i, int created = -1) {
             {"ready",i.ready},{"busy",i.busy},{"passthrough",i.passthrough},{"blockFrames",i.blockFrames},
             {"binaryPcm",i.binaryPcm}};
     if (!i.beatricePreference.empty()) result["beatriceBackend"]=i.beatricePreference;
+    if (i.backend=="hybrid") {
+        result["modelManagement"]=i.modelManagement;
+        result["stageDevices"]=i.stageDevices;
+        result["stageMs"]=i.stageMs;
+        if (i.catalog) {
+            result["importFormats"]=i.catalog->rvcFormats;
+            result["occupiedModelSlots"]=i.catalog->occupied;
+        }
+    }
     if (vc::isBeatriceBackend(i.backend)) result["experimental"]=i.backend=="beatrice-open";
     if (i.catalog) for (const auto& model : i.catalog->models) {
         if (model.slot!=i.slot && model.slot!=created) continue;
         auto& target=model.slot==created ? result["created"] : result;
         const auto& d=model.descriptor;
-        if (model.beatrice()) target["backends"]=d.backends;
+        if (model.beatrice() || i.backend=="hybrid") target["backends"]=d.backends;
         target.update(Json{{"slot",model.slot},{"family",d.family},{"format",d.format},
             {"version",d.version},{"precision",d.precision}});
         if (model.slot==i.slot && i.tuningAvailable) {
             if (model.supportsParameter("pitch",i.backend)) result["pitch"]=i.tuning.tran;
+            if (i.backend=="hybrid") {
+                if (model.supportsParameter("index",i.backend)) result["indexRatio"]=i.tuning.indexRatio;
+                if (model.supportsParameter("protect",i.backend)) result["protect"]=i.tuning.protect;
+                if (model.supportsParameter("rms_mix",i.backend)) result["rmsMixRate"]=i.tuning.rmsMixRate;
+            }
             if (model.supportsParameter("speaker",i.backend)) {
                 result["speaker"]=i.tuning.speaker;
                 result["speakerCount"]=model.speakers.size();
@@ -57,7 +71,8 @@ void help() {
   vc-native select --slot 23 [--backend ENGINE] --exclusive [--port 18888]
 Beatrice V2: beatrice-open (experimental PyTorch CPU). See probe for available engines.
   vc-native tune [--pitch -12] [--speaker 0] [--chunk 75] --exclusive [--port 18888]
-Chunk units are 128 frames. Legacy 32..375, beatrice-open 30..375, other engines 8..375.
+Hybrid also accepts [--index-rate 0.4] [--protect 0.25] [--rms-mix 0.5] where available.
+Chunk units are 128 frames. Hybrid 45 or 75, Legacy 32..375, beatrice-open 30..375, others 8..375.
 Import and static INT8 quantization require a free target slot. Select it separately.
 Calibration: 3-30 s PCM16 WAV, mono or stereo, 16-96 kHz, up to 16 MiB.
   vc-native convert --in input.wav --out new.wav --exclusive [--port 18888]
@@ -86,7 +101,8 @@ int wmain(int argc, wchar_t** argv) try {
     else if (mode == "import") allowed = {"--model","--target","--port","--exclusive"};
     else if (mode == "quantize") allowed = {"--source","--target","--calibration","--port","--exclusive"};
     else if (mode == "select") allowed = {"--slot","--backend","--port","--exclusive"};
-    else if (mode == "tune") allowed = {"--pitch","--speaker","--chunk","--port","--exclusive"};
+    else if (mode == "tune") allowed = {"--pitch","--speaker","--chunk","--port","--exclusive",
+                                        "--index-rate","--protect","--rms-mix"};
     else if (mode != "devices") throw std::invalid_argument("Unknown mode. See --help");
     if(mode=="live" || mode=="convert") allowed.insert({"--gate","--high-pass","--low-pass","--denoise"});
     std::map<std::string, std::string> args;
@@ -144,8 +160,9 @@ int wmain(int argc, wchar_t** argv) try {
                 throw std::invalid_argument("Expected beatrice or beatrice-open");
         }
         else if (mode=="tune") {
-            if (!args.count("--speaker") && !args.count("--pitch") && !args.count("--chunk"))
-                throw std::invalid_argument("Specify --pitch, --speaker or --chunk");
+            if (!args.count("--speaker") && !args.count("--pitch") && !args.count("--chunk")
+                && !args.count("--index-rate") && !args.count("--protect") && !args.count("--rms-mix"))
+                throw std::invalid_argument("Specify at least one tuning option");
             if (args.count("--speaker")) speaker=int(number(args.at("--speaker"),255,true));
             if (args.count("--chunk")) chunk=int(number(args.at("--chunk"),375));
             if (args.count("--pitch")) {
@@ -167,8 +184,26 @@ int wmain(int argc, wchar_t** argv) try {
             else if (mode=="select") info=api.selectModel(info,source,args["--backend"]);
             else {
                 auto next=info.tuning;
+                auto supports=[&](const char* key) {
+                    for (const auto& m:info.catalog->models)
+                        if (m.slot==info.slot) return m.supportsParameter(key,info.backend);
+                    return false;
+                };
+                auto ratio=[&](const char* arg,const char* parameter,double& value) {
+                    if (!args.count(arg)) return;
+                    if (info.backend!="hybrid" || !supports(parameter))
+                        throw std::invalid_argument(std::string("Unavailable setting ")+arg);
+                    const auto& text=args.at(arg);
+                    size_t used=0;
+                    value=std::stod(text,&used);
+                    if (used!=text.size() || text.find_first_not_of("0123456789.")!=std::string::npos)
+                        throw std::invalid_argument("Invalid ratio");
+                };
+                ratio("--index-rate","index",next.indexRatio);
+                ratio("--protect","protect",next.protect);
+                ratio("--rms-mix","rms_mix",next.rmsMixRate);
                 if (speaker>=0) {
-                    if (!vc::isBeatriceBackend(info.backend)) throw std::invalid_argument("Speaker requires Beatrice V2");
+                    if (!supports("speaker")) throw std::invalid_argument("Speaker unavailable for this model");
                     next.speaker=speaker;
                 }
                 if (args.count("--pitch")) next.tran=pitch;

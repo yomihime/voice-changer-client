@@ -86,9 +86,9 @@ if(VC_GUI)
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/voice-changer.png")
     add_library(vc_tray STATIC src/tray.cpp)
     target_include_directories(vc_tray PUBLIC src)
-    target_link_libraries(vc_tray PRIVATE user32 shell32 gdi32 comctl32)
+    target_link_libraries(vc_tray PRIVATE user32 shell32 gdi32 comctl32 advapi32)
     set_property(SOURCE src/tray.cpp src/gui.cpp tests/tray_test.cpp tests/render_test.cpp APPEND PROPERTY OBJECT_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/tray.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/locale.hpp")
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/tray.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/locale.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/palette.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/tray_dialog.hpp")
     set_property(SOURCE src/tray.cpp src/gui.cpp src/preferences.cpp tests/tray_test.cpp tests/preferences_test.cpp tests/render_test.cpp APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/close_action.hpp")
     add_library(vc_hotkeys STATIC src/hotkeys.cpp)
