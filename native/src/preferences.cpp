@@ -72,7 +72,8 @@ Json desktop(const DesktopSettings& d) {
     const char* theme=d.theme==ThemeMode::Dark?"dark":d.theme==ThemeMode::Light?"light":"system";
     const char* close=d.closeAction==CloseAction::Tray?"tray":d.closeAction==CloseAction::Exit?"exit":"ask";
     return {{"format","vc-client-1"},{"host","127.0.0.1"},{"port",d.port},{"page",d.page},
-            {"language",d.language},{"theme",theme},{"closeAction",close},{"window",{b.x,b.y,b.width,b.height}}};
+            {"language",d.language},{"theme",theme},{"closeAction",close},{"hybridProfile",d.hybridProfile},
+            {"window",{b.x,b.y,b.width,b.height}}};
 }
 
 DesktopSettings readDesktop(const Json& j) {
@@ -87,11 +88,16 @@ DesktopSettings readDesktop(const Json& j) {
         if (*value=="dark") theme=ThemeMode::Dark;
         if (*value=="light") theme=ThemeMode::Light;
     }
+    std::string profile;
+    if (j.contains("hybridProfile")) {
+        profile=j.at("hybridProfile").get<std::string>();
+        if (!profile.empty() && !hybridRoute(profile)) throw std::runtime_error("Invalid Hybrid profile");
+    }
     auto& b=j.at("window");
     return {static_cast<unsigned short>(integer(j.at("port"),1,65535)),integer(j.at("page"),0,3),
             {integer(b.at(0),-100000,100000),integer(b.at(1),-100000,100000),
              integer(b.at(2),0,32768),integer(b.at(3),0,32768)},
-            j.contains("language")?integer(j.at("language"),0,2):0,close,theme};
+            j.contains("language")?integer(j.at("language"),0,2):0,close,theme,profile};
 }
 
 const ModelSlot* slot(const ServerInfo& info) {
@@ -263,6 +269,7 @@ void Preferences::capture(const DesktopSettings& d,const Options& options) {
 }
 
 void Preferences::remember(unsigned short port,const ServerInfo& info) {
+    if (info.shared) return;
     auto m=slot(info);
     if (!m) return;
     auto& t=info.tuning;
@@ -311,6 +318,7 @@ void Preferences::transferPreset(unsigned short port,const ServerInfo& h,const M
 
 Tuning Preferences::recall(unsigned short port,const ServerInfo& info) const {
     auto desired=info.tuning;
+    if (info.shared) return desired;
     auto m=slot(info);
     if (!m) return desired;
     std::lock_guard lock(mutex_);

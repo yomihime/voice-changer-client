@@ -52,8 +52,9 @@ void serverPanel(Layout& l,float w) {
     const bool linked=!h.instance.empty();
     const bool busy=v.running || client.probing;
     const bool active=actual.active || actual.requested || actual.ownsAudio;
-    const bool canEdit=linked && !busy && actual.available && !active;
-    const bool canStop=linked && !busy && actual.available && (active || actual.enabled);
+    const bool shared=client.options.shared;
+    const bool canEdit=!shared && linked && !busy && actual.available && !active;
+    const bool canStop=!shared && linked && !busy && actual.available && (active || actual.enabled);
     auto& d=overlay.devices;
     const auto address=(lan?"https://"+client.options.target.address:"http://127.0.0.1")+":"+client.port;
     l.box("server.banner",24,67,w-48,47,palette.subtle,10);
@@ -75,7 +76,7 @@ void serverPanel(Layout& l,float w) {
     l.text("server.tip",26,168,w-52,30,tr("在服务端的「局域网」页复制配对码，仅本次有效。"),14,palette.muted);
     l.box("server.rule",24,207,w-48,1,palette.line);
     l.text("server.audio",26,216,331,36,tr("服务器上的音频设备"),18,palette.ink,650);
-    l.text("server.state",357,216,281,36,!linked?"—":actual.active?tr("运行中"):active?tr("等待设备"):
+    l.text("server.state",357,216,281,36,shared?tr("仅查看"):!linked?"—":actual.active?tr("运行中"):active?tr("等待设备"):
            !actual.available?tr("仅查看"):tr("已停止"),15,actual.active?palette.green:palette.muted,600,2);
 
     for(int i=0;i<3;++i) {
@@ -143,6 +144,7 @@ void serverPanel(Layout& l,float w) {
     std::string hint=tr("启动会使用服务器的麦克风与输出，关闭客户端后仍会继续。");
     if(!overlay.error.empty()) hint=overlay.error;
     else if(!v.error.empty()) hint=userError(v.error);
+    else if(shared) hint=tr("请先退出共享模式，再控制服务端音频");
     else if(busy) hint=tr("正在等待服务器确认设备状态");
     else if(!linked) hint=tr("请先连接服务器");
     else if(!actual.available) hint=lan?tr("请在服务端的「局域网」页允许远程控制服务器音频"):tr("服务端不支持设备控制");

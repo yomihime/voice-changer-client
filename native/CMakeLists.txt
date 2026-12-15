@@ -103,7 +103,7 @@ if(VC_GUI)
     set_property(SOURCE src/gui.cpp tests/render_test.cpp APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/server_ui.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/overlay_ui.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/live_ui.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/hotkeys.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/recorder.hpp")
     set_property(SOURCE src/gui.cpp tests/render_test.cpp APPEND PROPERTY OBJECT_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/locale.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/library_ui.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/audio_ui.inc")
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/locale.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/library_ui.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/audio_ui.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/inference_ui.inc")
     add_library(vc_cover STATIC src/cover.cpp)
     target_link_libraries(vc_cover PUBLIC vc_backend PRIVATE eui::neo windowscodecs ole32 winhttp)
     set_property(SOURCE src/gui.cpp tests/render_test.cpp src/cover.cpp APPEND PROPERTY OBJECT_DEPENDS
@@ -170,6 +170,11 @@ include(CTest)
 if(BUILD_TESTING)
     if(VC_GUI)
         add_test(NAME client_self_check COMMAND VoiceChangerNative --self-test)
+        add_executable(shared_window_test tests/shared_window_test.cpp)
+        target_link_libraries(shared_window_test PRIVATE vc_preferences vc_recorder)
+        set_property(SOURCE tests/shared_window_test.cpp APPEND PROPERTY OBJECT_DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/desktop.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/preferences.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/recorder.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/session.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/backend.hpp")
+        add_test(NAME shared_window COMMAND shared_window_test)
         foreach(part recorder hotkeys tray)
             add_executable(${part}_test tests/${part}_test.cpp)
             target_link_libraries(${part}_test PRIVATE vc_${part})
@@ -211,6 +216,9 @@ if(BUILD_TESTING)
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/binary_fixture.py" $<TARGET_FILE:backend_test>
         $<TARGET_FILE:realtime_test> $<TARGET_FILE:vc-native>)
     set_tests_properties(binary PROPERTIES TIMEOUT 60)
+    add_test(NAME shared COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/shared_fixture.py" $<TARGET_FILE:vc-native> $<TARGET_FILE:realtime_test>)
+    set_tests_properties(shared PROPERTIES TIMEOUT 120)
     foreach(name backend session)
         if(name STREQUAL "backend")
             set(program backend_test)

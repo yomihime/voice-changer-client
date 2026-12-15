@@ -76,12 +76,15 @@ public:
     // Worker only, while muted. Endpoints stay open. Preserve session counters and gains.
     void reconfigure(std::size_t blockFrames, std::size_t limitFrames, bool passthrough,
                      bool cpuJitter = false);
-    void resume() noexcept;
+    // After a provisional model switch, allow capture for inference but
+    // suppress direct routes until the first validated publish.
+    void resume(bool captureOnly=false) noexcept;
 
 private:
     struct State;
     // Register callback entry before dereferencing state_, even on a muted callback.
     StreamControl* control_ = nullptr;
+    std::atomic<bool> captureOnly_{false};
     StreamControl monitorWriters_;
     std::function<void(const float*,std::size_t)> recordOutput_;
     mutable std::mutex layout_; // Stats/gains vs. replacement only. Never used by audio callbacks.

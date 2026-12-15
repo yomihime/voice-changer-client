@@ -68,7 +68,10 @@ Progress prepare(BackendClient& client, const Stop& stop, const Notify& report, 
     progress.phase = "connecting";
     report(progress);
     ensureRunning(stop);
-    progress.host = client.probe();
+    progress.host = options.shared ? client.acquireShared(options.sharedSlot,
+        options.sharedPreview ? &*options.sharedPreview : nullptr, options.profile) : client.probe();
+    if (!options.shared && !options.profile.empty())
+        progress.host=client.selectProfile(progress.host,options.profile);
     ensureRunning(stop);
     if (options.restore && progress.host.tuningAvailable)
         progress.host = options.restore(client, progress.host);
@@ -81,10 +84,10 @@ Progress prepare(BackendClient& client, const Stop& stop, const Notify& report, 
     return progress;
 }
 
-// The old configuration remains authoritative until both the synthetic
-// inference and the reset discarding its output have succeeded.
-void changeLive(BackendClient& client, const Stop& stop, const Options& o,
-                const LiveCommand& command, Progress& p) {
+// A shared switch is provisional until the first captured packet succeeds.
+// Exclusive changes retain the synthetic inference and reset sequence.
+std::optional<ServerInfo> changeLive(BackendClient& client, const Stop& stop, const Options& o,
+                                     const LiveCommand& command, Progress& p) {
     p.commandError.clear();
     try {
         if (command.slot >= 0 && command.tuning)
@@ -95,7 +98,13 @@ void changeLive(BackendClient& client, const Stop& stop, const Options& o,
             auto next = command.slot >= 0
                 ? client.selectModel(p.host, command.slot, command.backend)
                 : client.applySettings(p.host, *command.tuning);
-            if (command.slot >= 0 && o.restore && next.tuningAvailable)
+            if (command.slot >= 0 && next.shared && next.slot != p.host.slot) {
+                if (next.switchState != "pending" || next.blockFrames != p.host.blockFrames)
+                    throw std::runtime_error("shared_switch_unconfirmed");
+                client.begin();
+                return next;
+            }
+            if (!next.shared && command.slot >= 0 && o.restore && next.tuningAvailable)
                 next = o.restore(client, next);
             warm(client, stop, next);
             p.host = std::move(next);
@@ -118,6 +127,7 @@ void changeLive(BackendClient& client, const Stop& stop, const Options& o,
         }
     }
     ++p.commandCount;
+    return {};
 }
 
 bool cpuJitter(const ServerInfo& host) {
@@ -194,7 +204,8 @@ Progress switchIdle(BackendClient& client,const Stop& stop,const Options& option
 
 void convertFile(const Options& o, const Stop& stop, const Notify& report) {
     InputProcessor dsp(o.processing);
-    Writer writer(o.port);
+    std::optional<Writer> writer;
+    if (!o.shared) writer.emplace(o.port);
     Wav wav(o.source, o.destination);
     BackendClient client(o.port, stop, o.target);
     auto p = prepare(client, stop, report, o);
@@ -226,16 +237,19 @@ void convertFile(const Options& o, const Stop& stop, const Notify& report) {
         report(p);
     }
     ensureRunning(stop);
-    if (p.host.backend == "hybrid") {
+    if (p.host.backend == "hybrid" || p.host.shared) {
         // A failed inference may be returned as silence. Inspect the Worker's
         // cumulative counter while we still hold the writer, before publishing.
         const auto end = client.probe();
+        const std::string engine = p.host.backend=="hybrid"?"Hybrid":p.host.backend=="official"?"Official":"Legacy";
         if (end.instance != p.host.instance || end.generation != p.host.generation
             || end.backend != p.host.backend || end.slot != p.host.slot
-            || end.modelInstance != p.host.modelInstance || !end.inferenceFailures)
-            throw std::runtime_error("Hybrid inference metrics changed or unavailable");
-        if (end.inferenceFailures != p.host.inferenceFailures || !end.ready)
-            throw std::runtime_error("Hybrid inference failed during file conversion");
+            || end.inference.profile != p.host.inference.profile
+            || end.modelInstance != p.host.modelInstance || !end.inferenceFailures
+            || end.inferenceEpoch != p.host.inferenceEpoch)
+            throw std::runtime_error(engine + " inference metrics changed or unavailable");
+        if (end.inferenceFailures != p.host.inferenceFailures || end.hostFailures != p.host.hostFailures || !end.ready)
+            throw std::runtime_error(engine + " inference failed during file conversion");
         p.host.stageMs = end.stageMs;
         ensureRunning(stop);
     }
@@ -248,14 +262,17 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
     InputProcessor dsp(o.processing);
     if (o.bufferLimitMs < 300 || o.bufferLimitMs > 3000)
         throw std::invalid_argument("Invalid buffer limit (300..3000 ms)");
-    Writer writer(o.port);
+    std::optional<Writer> writer;
+    if (!o.shared) writer.emplace(o.port);
     std::atomic<bool> done{false};
     StreamControl local;
     auto& gate = control ? *control : local;
     // Cancel an in-flight /test on mute but never cancel reset's own begin().
     std::atomic<bool> converting{false};
     LiveBacklog backlog{gate};
-    BackendClient client(o.port, [&]{ return done.load() || stop() || (converting.load() && backlog.expired()); }, o.target);
+    std::optional<ServerInfo> candidate;
+    BackendClient client(o.port, [&]{ return done.load() || stop() ||
+        (converting.load() && !candidate && backlog.expired()); }, o.target);
     // A suspend even during warm-up cancels the original request to start
     // capture. Keep the engine alive until the last device callback exits.
     std::optional<AudioEngine> audio;
@@ -349,7 +366,7 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
                     // The Worker can still be processing a cancelled /test.
                     // Its /reset_audio shares the inference lock, settings do not.
                     if (interrupted && (command->slot >= 0 || command->tuning)) client.begin();
-                    changeLive(client, cancelled, o, *command, p);
+                    candidate = changeLive(client, cancelled, o, *command, p);
                     p.bufferLimitMs = bufferLimit(o, p.host);
                     backlog.limit = p.bufferLimitMs * 48;
                     engine.reconfigure(p.host.blockFrames, backlog.limit, p.passthrough, cpuJitter(p.host));
@@ -368,7 +385,7 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
                 backlog.slow=0;
                 p.transport = client.binaryAudio() ? "pcm-v1" : "http";
                 p.phase = "running";
-                engine.resume();
+                engine.resume(candidate.has_value());
                 notify(true);
                 continue;
             }
@@ -396,6 +413,18 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
                 changed = send(client, samples, p, {-1, float(stats.mainQueued) / 48,
                     o.monitor.empty() || monitorOffline.load() ? -1.f : float(stats.monitorQueued) / 48,
                     float(stats.inputDropped)});
+                if (candidate) {
+                    // Keep both outputs empty until we know which graph survived.
+                    // Do not abort this one packet for a local backlog reset.
+                    p.host = client.confirmSharedSwitch(p.host, *candidate);
+                    if (p.host.switchState == "failed") {
+                        std::fill(changed.begin(), changed.end(), 0.f);
+                        p.peak = 0;
+                        p.commandError = "shared_switch_failed";
+                    }
+                    candidate.reset();
+                    ++p.commandCount;
+                }
             } catch (const std::exception& error) {
                 converting = false;
                 backlog.started = {};

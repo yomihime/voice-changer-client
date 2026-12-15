@@ -92,7 +92,7 @@ void processingPanel(Layout& l,float w,const View& v) {
         auto view=client.read();
         edit([&](auto& d){d=view.preset.value_or(view.connection.tuning);});
     },ready&&v.differs(v.preset.value_or(h.tuning)),Style::Soft);
-    row("context.block",x,66,tr("音频分块"),blockLabel(t.chunk),[]{selectSetting(3);},ready);
+    row("context.block",x,66,tr("音频分块"),blockLabel(t.chunk),[]{selectSetting(3);},ready&&!client.options.shared);
     if(v.model()&&v.model()->beatrice()) {
         l.text("context.beatrice",x+20,131,side-40,35,
             v.targetBackend()=="beatrice-open"?beatriceLabel(v.targetBackend())+" / CPU":tr("Beatrice V2 在 CPU 上进行流式推理。"),15,palette.ink,550);
@@ -112,7 +112,7 @@ void processingPanel(Layout& l,float w,const View& v) {
         for(int delta:{-1,1}) {
             l.button(delta<0?"mix.minus":"mix.plus",w-(delta<0?176:60),302,40,40,delta<0?"−":"+",
                 [n,delta]{edit([=](auto& d){d.rmsMixRate=std::clamp(n+5*delta,0,100)/100.;});},
-                ready&&available&&!client.options.target.remote()&&(delta<0?n>0:n<100),Style::Outline,
+                ready&&available&&(client.options.shared||!client.options.target.remote())&&(delta<0?n>0:n<100),Style::Outline,
                 (delta<0?tr("降低"):tr("提高"))+tr("RMS 混合"));
         }
         l.text("context.device",x+20,368,side-40,32,"Hybrid   /   "+h.device,15,palette.muted,550);

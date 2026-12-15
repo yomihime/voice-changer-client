@@ -280,9 +280,10 @@ void AudioEngine::capture(const float* input, size_t frames) noexcept {
     if (!control_ || control_->enter()) {
         auto& s = *state_;
         const float gain = s.inputGain.load(std::memory_order_relaxed);
+        const bool direct = !captureOnly_.load();
         s.input.push(input, frames, gain);
-        if (s.passthrough) s.main.queue.push(input, frames, gain);
-        if (s.dry) {
+        if (direct && s.passthrough) s.main.queue.push(input, frames, gain);
+        if (direct && s.dry) {
             if (monitorWriters_.enter()) s.monitor.queue.push(input, frames, gain);
             monitorWriters_.leave();
         }
@@ -309,6 +310,7 @@ bool AudioEngine::take(float* block) noexcept {
 void AudioEngine::publish(const float* converted, size_t frames) noexcept {
     auto& s = *state_;
     if (control_ && control_->pending()) return;
+    if (captureOnly_.load()) captureOnly_.store(false);
     if (!s.passthrough) s.main.queue.push(converted, frames, 1);
     if (s.monitorEnabled && !s.dry) {
         if (monitorWriters_.enter()) s.monitor.queue.push(converted, frames, 1);
@@ -402,7 +404,8 @@ void AudioEngine::reconfigure(size_t frames, size_t limit, bool passthrough, boo
     state_.swap(next);
 }
 
-void AudioEngine::resume() noexcept {
+void AudioEngine::resume(bool captureOnly) noexcept {
+    captureOnly_.store(captureOnly);
     if (control_) control_->state_.fetch_and(~StreamControl::muted);
 }
 

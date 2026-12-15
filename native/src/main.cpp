@@ -19,8 +19,31 @@ Json describe(const vc::ServerInfo& i, int created = -1) {
             {"ready",i.ready},{"busy",i.busy},{"passthrough",i.passthrough},{"blockFrames",i.blockFrames},
             {"binaryPcm",i.binaryPcm}};
     if (!i.beatricePreference.empty()) result["beatriceBackend"]=i.beatricePreference;
+    if (i.shared) result["mode"]="shared-v1";
+    if (i.shared || i.backend=="hybrid") result["modelManagement"]=i.modelManagement;
     if (i.backend=="hybrid") {
-        result["modelManagement"]=i.modelManagement;
+        const auto& plan=i.inference;
+        if (!plan.profile.empty()) result["profile"]=plan.profile;
+        if (!plan.policy.empty()) result["inference"]={{"policy",plan.policy},{"cuda",plan.cuda},
+            {"profiles",plan.profiles},{"sharedProfiles",plan.sharedProfiles},{"warmProfiles",plan.warmProfiles},
+            {"defaultProfile",plan.defaultProfile}};
+        if (plan.stageControls) {
+            auto& caps=result["inference"];
+            caps["version"]=1;
+            for (int j=0;j<3;++j) caps["stageOptions"][vc::stageNames[j]]=plan.stageOptions[j];
+            caps["cudaDevices"]=Json::array();
+            for (const auto& [id,name]:plan.cudaDevices)
+                caps["cudaDevices"].push_back({{"id",id},{"name",name}});
+            caps["openvinoDevices"]=Json::array();
+            for (const auto& [id,name]:plan.openvinoDevices)
+                caps["openvinoDevices"].push_back({{"id",id},{"name",name}});
+            if (const auto route=vc::hybridRoute(plan.profile); i.ready && route)
+                for (int j=0;j<3;++j) result["stageSelection"][vc::stageNames[j]]=(*route)[j];
+        }
+        if (i.load.cpu>=0) result["load"]["cpu_percent"]=i.load.cpu;
+        if (i.load.gpu>=0) result["load"]["gpu_percent"]=i.load.gpu;
+        if (i.load.memory>=0) result["load"]["memory_free_mib"]=i.load.memory;
+        if (i.load.vram>=0) result["load"]["vram_free_mib"]=i.load.vram;
         result["stageDevices"]=i.stageDevices;
         result["stageMs"]=i.stageMs;
         if (i.catalog) {
@@ -38,7 +61,7 @@ Json describe(const vc::ServerInfo& i, int created = -1) {
             {"version",d.version},{"precision",d.precision}});
         if (model.slot==i.slot && i.tuningAvailable) {
             if (model.supportsParameter("pitch",i.backend)) result["pitch"]=i.tuning.tran;
-            if (i.backend=="hybrid") {
+            if (i.shared || i.backend=="hybrid") {
                 if (model.supportsParameter("index",i.backend)) result["indexRatio"]=i.tuning.indexRatio;
                 if (model.supportsParameter("protect",i.backend)) result["protect"]=i.tuning.protect;
                 if (model.supportsParameter("rms_mix",i.backend)) result["rmsMixRate"]=i.tuning.rmsMixRate;
@@ -76,9 +99,23 @@ Chunk units are 128 frames. Hybrid 45 or 75, Legacy 32..375, beatrice-open 30..3
 Import and static INT8 quantization require a free target slot. Select it separately.
 Calibration: 3-30 s PCM16 WAV, mono or stereo, 16-96 kHz, up to 16 MiB.
   vc-native convert --in input.wav --out new.wav --exclusive [--port 18888]
+  vc-native convert --in input.wav --out new.wav --shared [--slot N] [--port 18888]
+                    [--pitch -3] [--speaker 0] [--index-rate 0.4] [--protect 0.25] [--rms-mix 0.5]
+Local shared conversions: see probe for capacity (1..5). The block size is fixed.
+Hybrid CPU or shared_switch: choose a slot (0..499) or use the current slot.
+Hybrid streams: current slot only.
+Legacy and Official CUDA: current PyTorch slot only, RMVPE, 48 kHz I/O. Official has no --protect.
+Tuning applies to this conversion only. Speaker and RMS mix require Hybrid.
   vc-native devices
   vc-native live --input ID --output ID --exclusive [--monitor ID] [--dry]
                  [--seconds 60] [--port 18888] [--limit-ms 600] [--no-auto]
+For live, replace --exclusive with --shared [--slot N] and optional shared tuning.
+Hybrid live and convert: [--profile ID] from probe inference.profiles or sharedProfiles.
+All CUDA (quality to speed): cuda-all, cuda-all-e, cuda-all-d, cuda-all-f, cuda-all-g.
+For custom stages use mix-<vec>-<f0>-<rvc> with values from inference.stageOptions.
+Example: --profile mix-g1e-c-g0d (CUDA 1, OpenVINO CPU, CUDA 0).
+Example: --profile mix-v0h-c-v0h (OpenVINO GPU.0 FP16 with CPU pitch).
+Omit --profile to follow the server. Only use profiles advertised for this mode.
 Live buffer limit: 300..3000 ms. --no-auto retains only the 3 s capacity guard.
 Live and convert: [--gate 0.05] [--high-pass 100] [--low-pass 10000] [--denoise]
 "default" pins the current default device for this session. Omit --monitor to disable.
@@ -95,21 +132,22 @@ int wmain(int argc, wchar_t** argv) try {
     const auto mode = arg(1);
     vc::Options o;
     std::set<std::string> allowed;
-    if (mode == "live") allowed = {"--input","--output","--monitor","--seconds","--dry","--port","--exclusive","--no-auto","--limit-ms"};
-    else if (mode == "convert") allowed = {"--in","--out","--exclusive","--port"};
+    if (mode == "live") allowed = {"--input","--output","--monitor","--seconds","--dry","--port","--exclusive","--shared","--slot","--no-auto","--limit-ms"};
+    else if (mode == "convert") allowed = {"--in","--out","--exclusive","--shared","--slot","--port"};
     else if (mode == "probe") allowed = {"--port"};
     else if (mode == "import") allowed = {"--model","--target","--port","--exclusive"};
     else if (mode == "quantize") allowed = {"--source","--target","--calibration","--port","--exclusive"};
     else if (mode == "select") allowed = {"--slot","--backend","--port","--exclusive"};
-    else if (mode == "tune") allowed = {"--pitch","--speaker","--chunk","--port","--exclusive",
-                                        "--index-rate","--protect","--rms-mix"};
+    else if (mode == "tune") allowed = {"--chunk","--port","--exclusive"};
     else if (mode != "devices") throw std::invalid_argument("Unknown mode. See --help");
-    if(mode=="live" || mode=="convert") allowed.insert({"--gate","--high-pass","--low-pass","--denoise"});
+    if (mode=="convert" || mode=="live" || mode=="tune")
+        allowed.insert({"--pitch","--speaker","--index-rate","--protect","--rms-mix"});
+    if(mode=="live" || mode=="convert") allowed.insert({"--gate","--high-pass","--low-pass","--denoise","--profile"});
     std::map<std::string, std::string> args;
     for (int i=2; i<argc; ++i) {
         auto key = arg(i);
         if (!allowed.erase(key)) throw std::invalid_argument("Unexpected or repeated option " + key);
-        if (key == "--exclusive" || key == "--dry" || key=="--no-auto" || key=="--denoise") args[key] = "yes";
+        if (key == "--exclusive" || key == "--shared" || key == "--dry" || key=="--no-auto" || key=="--denoise") args[key] = "yes";
         else {
             if (++i == argc || arg(i).empty() || arg(i).rfind("--",0)==0)
                 throw std::invalid_argument("Missing value for " + key);
@@ -124,6 +162,12 @@ int wmain(int argc, wchar_t** argv) try {
             {"busy",info.sessionBusy ? Json(*info.sessionBusy) : Json(nullptr)},
             {"transport",info.sessionTransport.empty() ? Json(nullptr) : Json(info.sessionTransport)},
             {"binary_pcm",info.binaryPcm},{"metrics",info.sessionMetrics}};
+        if (info.sharedCapacity) report["audio_session"]["shared_capacity"]=*info.sharedCapacity;
+        if (info.sharedActive) report["audio_session"]["shared_active"]=*info.sharedActive;
+        if (info.sharedCapacity) {
+            report["audio_session"]["shared_switch"]=info.sharedSwitch;
+            report["audio_session"]["shared_reason"]=info.sharedReason;
+        }
         emit(report);
         return 0;
     }
@@ -132,8 +176,19 @@ int wmain(int argc, wchar_t** argv) try {
             emit({{"id",device.id},{"name",device.name},{"capture",device.capture}});
         return 0;
     }
-    if (!args.count("--exclusive"))
+    o.shared=args.count("--shared")!=0;
+    if (args.count("--profile")) {
+        o.profile=args.at("--profile");
+        if (!vc::hybridRoute(o.profile)) throw std::invalid_argument("Invalid Hybrid profile");
+    }
+    if (o.shared && args.count("--exclusive"))
+        throw std::invalid_argument("Choose either --shared or --exclusive");
+    if (!o.shared && !args.count("--exclusive"))
         throw std::invalid_argument("Stop any other active client on this Host before passing --exclusive");
+    if ((mode=="convert" || mode=="live") && args.count("--slot")) {
+        if (!o.shared) throw std::invalid_argument("Session slot selection requires --shared");
+        o.sharedSlot=int(number(args.at("--slot"),499,true));
+    }
     if(args.count("--gate")) {
         const auto& text=args.at("--gate");
         size_t used=0;
@@ -146,32 +201,66 @@ int wmain(int argc, wchar_t** argv) try {
     vc::validateProcessing(o.processing);
     SetConsoleCtrlHandler(interrupt,TRUE);
     const auto stop = [] {return cancelled.load();};
+    const bool tuning=args.count("--speaker") || args.count("--pitch") || args.count("--chunk")
+        || args.count("--index-rate") || args.count("--protect") || args.count("--rms-mix");
+    if (mode=="tune" && !tuning)
+        throw std::invalid_argument("Specify at least one tuning option");
+    if ((mode=="convert" || mode=="live") && !o.shared && tuning)
+        throw std::invalid_argument("Session tuning requires --shared");
+    // Parse once for both the exclusive tune command and shared settings.
+    if (tuning) {
+        int speaker=-1,pitch=0,chunk=0;
+        if (args.count("--speaker")) speaker=int(number(args.at("--speaker"),255,true));
+        if (args.count("--chunk")) chunk=int(number(args.at("--chunk"),375));
+        if (args.count("--pitch")) {
+            auto value=args.at("--pitch");
+            const int sign=value.front()=='-'?-1:1;
+            if (sign==-1 || value.front()=='+') value.erase(0,1);
+            pitch=sign*int(number(value,24,true));
+        }
+        o.restore=[&args,speaker,pitch,chunk](vc::BackendClient& api,const vc::ServerInfo& info) {
+            auto next=info.tuning;
+            auto supports=[&](const char* key) {
+                for (const auto& m:info.catalog->models)
+                    if (m.slot==info.slot) return m.supportsParameter(key,info.backend);
+                return false;
+            };
+            auto ratio=[&](const char* arg,const char* parameter,double& value) {
+                if (!args.count(arg)) return;
+                if ((!info.shared && info.backend!="hybrid") || !supports(parameter))
+                    throw std::invalid_argument(std::string("Unavailable setting ")+arg);
+                const auto& text=args.at(arg);
+                size_t used=0;
+                value=std::stod(text,&used);
+                if (used!=text.size() || text.find_first_not_of("0123456789.")!=std::string::npos)
+                    throw std::invalid_argument("Invalid ratio");
+            };
+            ratio("--index-rate","index",next.indexRatio);
+            ratio("--protect","protect",next.protect);
+            ratio("--rms-mix","rms_mix",next.rmsMixRate);
+            if (speaker>=0) {
+                if (!supports("speaker")) throw std::invalid_argument("Speaker unavailable for this model");
+                next.speaker=speaker;
+            }
+            if (args.count("--pitch")) next.tran=pitch;
+            if (chunk) next.chunk=chunk;
+            return api.applySettings(info,next);
+        };
+    }
     if (mode=="import" || mode=="quantize" || mode=="select" || mode=="tune") {
         const auto required=[&](const std::string& key) -> const std::string& {
             if (!args.count(key)) throw std::invalid_argument("Missing option "+key);
             return args.at(key);
         };
         const auto slot=[&](const char* key) {return static_cast<int>(number(required(key),499,true));};
-        int target=-1,source=-1,speaker=-1,pitch=0,chunk=0;
+        int target=-1,source=-1;
         fs::path path;
         if (mode=="select") {
             source=slot("--slot");
             if (args.count("--backend") && !vc::isBeatriceBackend(args.at("--backend")))
                 throw std::invalid_argument("Expected beatrice or beatrice-open");
         }
-        else if (mode=="tune") {
-            if (!args.count("--speaker") && !args.count("--pitch") && !args.count("--chunk")
-                && !args.count("--index-rate") && !args.count("--protect") && !args.count("--rms-mix"))
-                throw std::invalid_argument("Specify at least one tuning option");
-            if (args.count("--speaker")) speaker=int(number(args.at("--speaker"),255,true));
-            if (args.count("--chunk")) chunk=int(number(args.at("--chunk"),375));
-            if (args.count("--pitch")) {
-                auto value=args.at("--pitch");
-                const int sign=value.front()=='-'?-1:1;
-                if (sign==-1 || value.front()=='+') value.erase(0,1);
-                pitch=sign*int(number(value,24,true));
-            }
-        } else {
+        else if (mode!="tune") {
             target=slot("--target");
             if (mode=="quantize") source=slot("--source");
             path=fs::u8path(required(mode=="quantize"?"--calibration":"--model"));
@@ -182,34 +271,7 @@ int wmain(int argc, wchar_t** argv) try {
             if (mode=="import") info=api.importModel(info,target,path);
             else if (mode=="quantize") info=api.convertModel(info,source,target,"int8",path);
             else if (mode=="select") info=api.selectModel(info,source,args["--backend"]);
-            else {
-                auto next=info.tuning;
-                auto supports=[&](const char* key) {
-                    for (const auto& m:info.catalog->models)
-                        if (m.slot==info.slot) return m.supportsParameter(key,info.backend);
-                    return false;
-                };
-                auto ratio=[&](const char* arg,const char* parameter,double& value) {
-                    if (!args.count(arg)) return;
-                    if (info.backend!="hybrid" || !supports(parameter))
-                        throw std::invalid_argument(std::string("Unavailable setting ")+arg);
-                    const auto& text=args.at(arg);
-                    size_t used=0;
-                    value=std::stod(text,&used);
-                    if (used!=text.size() || text.find_first_not_of("0123456789.")!=std::string::npos)
-                        throw std::invalid_argument("Invalid ratio");
-                };
-                ratio("--index-rate","index",next.indexRatio);
-                ratio("--protect","protect",next.protect);
-                ratio("--rms-mix","rms_mix",next.rmsMixRate);
-                if (speaker>=0) {
-                    if (!supports("speaker")) throw std::invalid_argument("Speaker unavailable for this model");
-                    next.speaker=speaker;
-                }
-                if (args.count("--pitch")) next.tran=pitch;
-                if (chunk) next.chunk=chunk;
-                info=api.applySettings(info,next);
-            }
+            else info=o.restore(api,info);
             emit(describe(info,target));
         });
         return 0;

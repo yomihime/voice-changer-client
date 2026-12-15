@@ -152,7 +152,7 @@ public:
         if(mutex_) CloseHandle(mutex_);
         if(lock_!=INVALID_HANDLE_VALUE) CloseHandle(lock_);
     }
-    Start enter(const App& app) {
+    Start enter(const App& app, bool sharedWindow=false) {
         const auto state=app.root/".desktop";
         std::error_code ec;
         if(app.source.empty() && (file(app.center) || fs::exists(state,ec))) {
@@ -182,7 +182,9 @@ public:
         key_=(app.client?L"VoiceChanger.Client.":L"VoiceChanger.Server.")+std::to_wstring(hash);
         mutex_=CreateMutexW(nullptr,FALSE,(L"Local\\"+key_).c_str());
         if(!mutex_) return Start::Failed;
-        if(GetLastError()!=ERROR_ALREADY_EXISTS) return Start::Run;
+        // Explicit client windows keep the update lock and remain discoverable
+        // by ordinary launches. Only the duplicate-focus step is skipped.
+        if(GetLastError()!=ERROR_ALREADY_EXISTS || (app.client && sharedWindow)) return Start::Run;
         // A simultaneous double click can arrive before the first window is ready.
         for(int i=0;i<60;++i) {
             if(!EnumWindows([](HWND hwnd,LPARAM data)->BOOL {

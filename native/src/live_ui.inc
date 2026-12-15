@@ -45,6 +45,7 @@ void dispatch(vc::HotAction action) {
             if(t.tran < -24 || t.tran>24) return;
             cmd.tuning=t;
         } else if (action==A::Previous || action==A::Next) {
+            if (h.shared && !h.sharedSwitch) return;
             const auto& models=h.catalog->models;
             const auto size=models.size();
             auto index=static_cast<std::size_t>(v.model()-models.data());

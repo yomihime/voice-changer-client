@@ -536,6 +536,38 @@ void monitorReconnect() {
     }
 }
 
+void pendingSharedSwitch() {
+    for (bool failed:{false,true}) {
+        vc::StreamControl gate;
+        AudioEngine engine(960,true,true,gate);
+        Buffer raw(960,.75f), block(960), output(960);
+        engine.capture(raw.data(),raw.size());
+        gate.requestReset();
+        engine.flush();
+        engine.resume(true);
+        // Several callbacks can complete before the first reply. Input
+        // is needed for validation but neither output may retain dry audio.
+        for (int i=0;i<4;++i) {
+            engine.capture(raw.data(),raw.size());
+            CHECK(engine.take(block.data()) && uniform(block,.75f));
+            CHECK(engine.stats().monitorQueued==0 && engine.stats().mainQueued==0);
+            for (bool monitor:{false,true}) {
+                engine.render(monitor,output.data(),output.size());
+                CHECK(uniform(output,0));
+            }
+        }
+        Buffer verified(960,failed?0.f:-.25f);
+        engine.publish(verified.data(),verified.size());
+        raw.assign(960,.125f);
+        engine.capture(raw.data(),raw.size());
+        for (bool monitor:{false,true}) {
+            engine.render(monitor,output.data(),output.size());
+            engine.render(monitor,output.data(),output.size());
+            CHECK(uniform(output,monitor?.125f:verified.front()));
+        }
+    }
+}
+
 void threadedInput() {
     AudioEngine engine(128, false);
     constexpr int count = 20000;
@@ -580,6 +612,7 @@ int main() {
         boostedGains();
         routesAndRecovery();
         monitorReconnect();
+        pendingSharedSwitch();
         liveReset();
         threadedReset();
         liveBacklog();

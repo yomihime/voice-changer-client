@@ -63,8 +63,8 @@ void snapshot(const std::string& name) {
     if (!out) throw std::runtime_error("Cannot write test snapshot");
 }
 }
-void compose(eui::Ui& ui,const eui::Screen& screen) {
-    static unsigned frame=0;
+void compose(eui::Ui& ui,const eui::Screen& screen) try {
+    static unsigned frame=GetEnvironmentVariableW(L"VC_RENDER_SHARED_ONLY",nullptr,0)?382:0;
     if (++frame==5) {
         if(!logo || !GetClassLongPtrW(glfwGetWin32Window(glfwGetCurrentContext()),GCLP_HICON))
             throw std::runtime_error("Missing embedded application branding");
@@ -777,7 +777,145 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
         client.options.target.address="192.0.2.1";
         overlay.begin(Panel::Server);
     }
-    if(frame==383) glfwSetWindowShouldClose(glfwGetCurrentContext(),1);
+    if(frame==383) {
+        overlay.dismiss();
+        client.studio=true;
+        client.live=client.processing=client.managing=false;
+        client.view={};
+        auto& h=client.view.connection;
+        h={"shared-fixture","CUDA+CPU","hybrid",7,true,false,false,9600,"A"};
+        h.sharedCapacity=5;
+        h.sharedActive=2;
+        h.sharedSwitch=h.modelManagement=h.tuningAvailable=true;
+        h.tuning.chunk=75;
+        h.tuning.tran=3;
+        auto catalog=std::make_shared<vc::Catalog>();
+        for(int slot:{7,12}) {
+            vc::ModelSlot m;
+            m.slot=slot;
+            m.samplingRate=48000;
+            m.name=slot==7?"Voice A":"Voice B";
+            m.modelFile=m.name+".onnx";
+            m.f0=m.isONNX=true;
+            m.descriptor={"RVC","onnx","v2","fp16",{"hybrid"},{"pitch","rms_mix"}};
+            catalog->models.push_back(m);
+        }
+        h.catalog=catalog;
+        client.view.selected=h.slot;
+        client.view.draft=h.tuning;
+        client.view.draft.tran=10;
+        setLanguage(client.desktop.language=1);
+        auto* window=glfwGetCurrentContext();
+        int width,height;
+        glfwGetWindowSize(window,&width,&height);
+        glfwSetWindowSize(window,int(760*width/screen.width),int(600*height/screen.height));
+    }
+    if (frame==406) {
+        auto& v=client.view;
+        v.commandPending=v.running=v.streaming=false;
+        client.command.reset();
+        auto base=v.connection;
+        base.shared=false;
+        base.generation=3;
+        base.modelInstance="global";
+        base.device="CPU";
+        base.inference.profile="cpu";
+        base.stageDevices={{"vec","CPU"},{"f0","CPU"},{"rvc","CPU"}};
+        base.serverDevice.available=true;
+        base.serverDevice.input=1;
+        base.serverDevice.output=2;
+        const auto disconnect=[&] {
+            v.connection=base;
+            v.connection.shared=true;
+            v.connection.slot=v.selected=12;
+            v.connection.tuning.tran=-5;
+            v.connection.modelInstance="private";
+            v.connection.device="CUDA+CPU";
+            v.connection.inference.profile="cuda-vec";
+            v.connection.stageDevices={{"vec","CUDA"},{"f0","CPU"},{"rvc","CUDA"}};
+            v.liveKey=v.activeKey();
+            v.liveImage.reset();
+            for (int attempt=0;attempt<2;++attempt) {
+                client.completed=Controller::Probe{client.options.port};
+                client.completed->error="WinHTTP error 12002";
+                client.publishProbe();
+                if (v.connection.ready) throw std::runtime_error("Disconnected selection still usable");
+            }
+        };
+        auto reconnect=[&](const vc::ServerInfo& info,bool restore){
+            const auto* art=Controller::retained(client.disconnectedSelection,info);
+            if (restore!=bool(art) || (art && art->slot!=12)) throw std::runtime_error("Wrong artwork source");
+            client.completed=Controller::Probe{client.options.port};
+            client.completed->info=info;
+            if (art) client.completed->cover=vc::brand();
+            client.publishProbe();
+            if (v.connection.shared!=restore || v.connection.slot!=(restore?12:7) ||
+                v.draft.tran!=(restore?-5:3)) throw std::runtime_error("Stale or lost private settings");
+            if (v.connection.inference.profile!=(restore?"cuda-vec":"cpu") ||
+                v.connection.device!=(restore?"CUDA+CPU":"CPU") ||
+                v.connection.stageDevices.at("vec")!=(restore?"CUDA":"CPU") ||
+                !v.liveKey.empty() || (restore && !v.image)) throw std::runtime_error("Mixed private and public state");
+        };
+        disconnect();
+        reconnect(base,true);
+        auto changed=base;
+        ++changed.generation;
+        disconnect();
+        reconnect(changed,false);
+        changed=base;
+        changed.instance="other";
+        disconnect();
+        reconnect(changed,false);
+        auto catalog=std::make_shared<vc::Catalog>(*base.catalog);
+        catalog->models.back().revision="changed";
+        changed=base;
+        changed.catalog=catalog;
+        disconnect();
+        reconnect(changed,false);
+        client.reader=std::thread([]{});
+        disconnect();
+        client.connectTo({},19876);
+        client.invalidateProbe();
+        reconnect(base,false);
+        disconnect();
+        client.setShared(false);
+        client.invalidateProbe();
+        reconnect(base,false);
+        client.reader.join();
+        client.setShared(true);
+        overlay.begin(Panel::Server);
+    }
+    if (frame==411) {
+        overlay.dismiss();
+        client.live=true;
+        client.studio=false;
+        auto& v=client.view;
+        auto& h=v.connection;
+        h.modelName="Voice A";
+        h.serverDevice={};
+        h.inference.profile="cuda-vec";
+        h.device="CUDA+CPU";
+        h.inference.defaultProfile="cpu";
+        h.inference.policy="313";
+        h.inference.cuda=true;
+        h.inference.profiles={"cpu","cuda-vec","cuda","cuda-vec-only","ort"};
+        h.inference.sharedProfiles={"cpu","cuda-vec","cuda","cuda-vec-only"};
+        h.inference.warmProfiles={"cpu","cuda-vec"};
+        h.load={12,37,27136,7550,2,5};
+        v.endpoints={{"mock-in","USB Mic",true},{"mock-out","USB Audio",false},{"mock-monitor","Headphones",false}};
+        client.options.input=v.endpoints[0].id;
+        client.options.output=v.endpoints[1].id;
+        client.options.monitor=v.endpoints[2].id;
+        client.options.inGain=client.options.outGain=1.f;
+        client.options.monitorGain=.25f;
+        v.liveImage=vc::brand();
+        v.liveKey=v.activeKey();
+        client.desktop.hybridProfile="cpu";
+        client.desktop.theme=vc::ThemeMode::Light;
+        client.control.reset();
+        v.error.clear();
+    }
+    if (frame==524) glfwSetWindowShouldClose(glfwGetCurrentContext(),1);
     composeClient(ui,screen);
     // Switching modes or starting a stream must not move window controls,
     // change the navigation scale, or push the footer below the client area.
@@ -808,6 +946,313 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
             throw std::runtime_error("Inactive control "+id);
         button->onClick();
     };
+    if (frame==386) click("session.mode");
+    if (frame==388) click("option.1");
+    if (frame==391) {
+        if (!client.options.shared || client.view.draft.tran!=3)
+            throw std::runtime_error("Shared mode inherited an exclusive draft");
+        for (auto id:{"manage","pick3","preset0"}) if (!ui.find(id) || ui.find(id)->onClick)
+            throw std::runtime_error(std::string("Invalid shared control ")+id);
+        if (!ui.find("pick0")->onClick) throw std::runtime_error("Locked shared picker");
+        snapshot("shared-ja");
+        client.view.connection.sharedSwitch=false;
+        setLanguage(client.desktop.language=2);
+        client.desktop.theme=vc::ThemeMode::Dark;
+        client.view.error="shared_overload";
+    }
+    if (frame==395) {
+        if (ui.find("pick0")->onClick) throw std::runtime_error("Unlocked streams slot");
+        snapshot("shared-overload-en");
+        client.view.connection.sharedSwitch=true;
+        client.view.connection.shared=client.view.streaming=client.view.running=client.live=true;
+        client.control=std::make_unique<vc::StreamControl>();
+        client.cancel.store(false);
+        client.view.progress.phase="running";
+        client.view.error.clear();
+        setLanguage(client.desktop.language=0);
+    }
+    if (frame==398) click("pick0");
+    if (frame==400) click("option.1");
+    if (frame==403) {
+        if (ui.find("session.mode") || !client.view.switching()) throw std::runtime_error("Live mode changed");
+        snapshot("shared-switch-zh");
+        click("apply");
+        if (!client.command || client.command->slot!=12 || !client.control->pending())
+            throw std::runtime_error("Shared switch not muted");
+    }
+    if (frame==405) snapshot("shared-muted-zh");
+    if (frame==413) click("inference.open");
+    if (frame==416) {
+        snapshot("inference-zh");
+        for (auto id:{"inference.cuda","preset.cpu-compact","preset.ort","inference.npu"})
+            if (!ui.find(id) || ui.find(id)->onClick) throw std::runtime_error("Forbidden preset was enabled");
+        if (ui.find("stage.0.device")) throw std::runtime_error("Advanced not collapsed");
+        click("inference.advanced");
+        setLanguage(client.desktop.language=2);
+        client.desktop.theme=vc::ThemeMode::Dark;
+    }
+    if (frame==417) click("stage.2.device");
+    if (frame==418) click("option.1");
+    if (frame==419) {
+        snapshot("inference-en");
+        click("stage.0.device");
+        setLanguage(client.desktop.language=1);
+    }
+    if (frame==420) click("option.1");
+    if (frame==422) {
+        snapshot("inference-ja");
+        if (overlay.profile!="cuda-vec" || client.desktop.hybridProfile!="cpu")
+            throw std::runtime_error("Unexpected custom profile");
+        click("inference.save");
+        if (client.desktop.hybridProfile!="cuda-vec") throw std::runtime_error("Profile not saved");
+        auto& v=client.view;
+        v.running=v.streaming=true;
+        v.progress.phase="running";
+        v.progress.server={42,3,1,.21f};
+        v.progress.linkRtf=.25;
+        v.progress.dsp.inputRms=.08f;
+        v.progress.peak=.55;
+        v.progress.inputFrames=v.progress.outputFrames=48000*18;
+        v.progress.blocks=90;
+        v.progress.lastMs=50;
+        for (int i=0;i<50;++i) {
+            auto& e=v.progress.engine;
+            e.inputQueued=48*(20+i%5*19);
+            e.mainQueued=48*(100+i%8*10);
+            e.monitorQueued=48*(108+i%7*13);
+            v.history.sample(e,i);
+        }
+    }
+    if (frame==425 || frame==428 || frame==431) {
+        if (ui.find("inference.open")->onClick || !ui.find("voice.cover"))
+            throw std::runtime_error("Live reconfiguration or missing cover");
+        snapshot(frame==425?"inference-live-ja":frame==428?"inference-live-en":"inference-live-zh");
+        setLanguage(client.desktop.language=frame==425?2:0);
+        client.desktop.theme=vc::ThemeMode::Light;
+    }
+    if (frame==431) ++client.view.connection.generation;
+    if (frame==432) {
+        if (ui.find("voice.cover")) throw std::runtime_error("Stale cover");
+        client.live=client.view.running=client.view.streaming=false;
+        client.view.progress={};
+        client.view.progress.phase="probed";
+    }
+    if (frame==435) {
+        snapshot("inference-file");
+        click("inference.open");
+    }
+    if (frame==438) {
+        auto& plan=client.view.connection.inference;
+        plan.policy="333";
+        plan.profiles.push_back("cuda-all");
+        plan.sharedProfiles.push_back("cuda-all");
+        plan.warmProfiles.push_back("cuda-all");
+        client.desktop.hybridProfile=overlay.profile="cuda-all-d";
+        overlay.stages=*vc::hybridRoute(overlay.profile);
+    }
+    if (frame==441) {
+        snapshot("tiers-old-zh");
+        for (auto id:{"preset.cuda-all-e","preset.cuda-all-d","preset.cuda-all-f","preset.cuda-all-g","inference.save"})
+            if (!ui.find(id) || ui.find(id)->onClick) throw std::runtime_error("Unavailable tier enabled");
+        click("preset.cuda-all");
+        auto& plan=client.view.connection.inference;
+        for (auto id:{"cuda-all-e","cuda-all-d","cuda-all-f","cuda-all-g"}) {
+            plan.profiles.push_back(id);
+            if (std::string(id)!="cuda-all-g") plan.sharedProfiles.push_back(id);
+        }
+        plan.profile="cuda-all-e";
+        setLanguage(client.desktop.language=2);
+        client.desktop.theme=vc::ThemeMode::Dark;
+    }
+    if (frame==444) {
+        snapshot("tiers-partial-en");
+        if (ui.find("preset.cuda-all-g")->onClick || !ui.find("preset.cuda-all-d")->onClick)
+            throw std::runtime_error("Shared tier availability mismatch");
+        client.view.connection.inference.sharedProfiles.push_back("cuda-all-g");
+        setLanguage(client.desktop.language=1);
+        client.desktop.theme=vc::ThemeMode::Light;
+        click("preset.cuda-all-d");
+    }
+    if (frame==447) {
+        snapshot("tiers-ja");
+        if (!ui.find("preset.cuda-all-d.selected") || ui.find("preset.cuda-all-e.selected"))
+            throw std::runtime_error("Selected and confirmed tiers were confused");
+        for (auto id:{"cuda-all","cuda-all-e","cuda-all-d","cuda-all-f","cuda-all-g"}) {
+            click(std::string("preset.")+id);
+            if (overlay.profile!=id) throw std::runtime_error("Wrong all CUDA tier");
+        }
+        click("preset.cuda-all-f");
+        setLanguage(client.desktop.language=0);
+    }
+    if (frame==450) {
+        snapshot("tiers-zh");
+        click("inference.save");
+        if (client.desktop.hybridProfile!="cuda-all-f" || client.view.connection.inference.profile!="cuda-all-e")
+            throw std::runtime_error("Tier save changed current profile");
+    }
+    if (frame==451) click("inference.open");
+    if (frame==453) {
+        if (overlay.profile!="cuda-all-f") throw std::runtime_error("Lost saved tier");
+        click("inference.follow");
+        click("inference.save");
+        if (!client.desktop.hybridProfile.empty()) throw std::runtime_error("Failed to restore server default");
+    }
+    if (frame==454) {
+        auto& v=client.view;
+        v.connection.device="CUDA";
+        v.connection.inference.profile="cuda-all-g";
+        v.connection.inference.defaultProfile="cuda-all-f";
+        v.progress.phase="running";
+        v.running=v.streaming=client.live=true;
+        setLanguage(client.desktop.language=2);
+    }
+    if (frame==457) {
+        snapshot("tiers-live-en");
+        client.view.running=client.view.streaming=false;
+        client.view.progress.phase="probed";
+    }
+    if (frame==460) {
+        snapshot("tiers-follow-en");
+        auto& plan=client.view.connection.inference;
+        plan.stageControls=true;
+        plan.cudaDevices={{0,"NVIDIA GeForce RTX 4060 Ti"},{1,"NVIDIA GeForce RTX 5090 D v2"}};
+        plan.stageOptions[0]={"c","o","g0a","g0e","g1a","g1e"};
+        plan.stageOptions[1]={"c","o","g0a","g0f","g0g","g1a","g1f","g1g"};
+        plan.stageOptions[2]={"c","o","g0a","g0d","g1a","g1d"};
+        plan.profiles.push_back("cpu-compact");
+        plan.sharedProfiles=plan.profiles;
+        plan.defaultProfile="cuda-all-d";
+        plan.profile="cuda-all-e";
+        setLanguage(client.desktop.language=0);
+        click("inference.open");
+    }
+    if (frame==463) {
+        snapshot("auto-zh");
+        click("inference.cuda");
+    }
+    if (frame==464) click("inference.gpu");
+    if (frame==467) {
+        snapshot("gpu-menu-zh");
+        click("option.1");
+    }
+    if (frame==470) {
+        if (overlay.profile!="mix-g1e-g1a-g1d") throw std::runtime_error("GPU 1 did not keep balanced tier");
+        snapshot("gpu-zh");
+        click("preset.cuda-all-g");
+        click("inference.advanced");
+    }
+    if (frame==473) {
+        if (overlay.profile!="mix-g1e-g1g-g1d") throw std::runtime_error("Tier lost card");
+        snapshot("advanced-zh");
+        click("stage.1.precision");
+    }
+    if (frame==476) {
+        snapshot("precision-zh");
+        click("option.1");
+    }
+    if (frame==477) {
+        if (overlay.profile!="mix-g1e-g1f-g1d") throw std::runtime_error("Precision not applied");
+        click("stage.1.device");
+    }
+    if (frame==478) click("option.0");
+    if (frame==479) click("stage.2.device");
+    if (frame==480) {
+        click("option.2");
+        setLanguage(client.desktop.language=2);
+        client.desktop.theme=vc::ThemeMode::Dark;
+    }
+    if (frame==483) {
+        snapshot("mixed-en");
+        if (overlay.profile!="mix-g1e-c-g0d" || ui.find("stage.1.precision")->onClick)
+            throw std::runtime_error("Invalid CPU or multi-GPU selection");
+        click("inference.save");
+        if (client.desktop.hybridProfile!="mix-g1e-c-g0d") throw std::runtime_error("Lost mixed profile");
+    }
+    if (frame==484) click("inference.open");
+    if (frame==485) {
+        if (overlay.profile!="mix-g1e-c-g0d" || ui.find("stage.1.precision"))
+            throw std::runtime_error("Mixed settings not restored");
+        click("inference.cpu");
+        setLanguage(client.desktop.language=1);
+    }
+    if (frame==486) click("preset.cpu-compact");
+    if (frame==489) {
+        snapshot("cpu-ja");
+        click("inference.advanced");
+    }
+    if (frame==492) {
+        snapshot("cpu-advanced-ja");
+        click("preset.ort");
+        if (overlay.stages!=Route{"o","o","o"}) throw std::runtime_error("Invalid ORT preset");
+        click("inference.cuda");
+        if (overlay.profile!="mix-g1e-g1a-g1d") throw std::runtime_error("Lost card after CPU switch");
+        click("inference.follow");
+        click("inference.save");
+    }
+    if (frame==493) {
+        auto& plan=client.view.connection.inference;
+        plan.openvinoDevices={{0,"Intel(R) UHD Graphics 770"},{1,"NVIDIA GeForce RTX 5090 D v2"}};
+        for (auto& options:plan.stageOptions) options.insert(options.end(),{"v0a","v0h","v1a"});
+        setLanguage(client.desktop.language=0);
+        click("inference.open");
+    }
+    if (frame==496) click("inference.ov");
+    if (frame==499) {
+        if (overlay.profile!="mix-v0h-c-v0h") throw std::runtime_error("OpenVINO balanced");
+        snapshot("openvino-zh");
+        click("inference.gpu");
+    }
+    if (frame==502) click("option.1");
+    if (frame==505) {
+        if (overlay.profile!="mix-v1a-c-v1a" || ui.find("preset.ov-f16")->onClick)
+            throw std::runtime_error("OpenVINO card precision");
+        click("inference.advanced");
+    }
+    if (frame==508) {
+        snapshot("openvino-advanced-zh");
+        click("inference.follow");
+        click("inference.save");
+    }
+    if (frame==511) {
+        client.live=false;
+        client.studio=true;
+        auto& h=client.view.connection;
+        h.backend=h.rvcBackend="official";
+        h.device="cuda:0";
+        h.sharedSwitch=false;
+        h.tuning.f0Detector="rmvpe";
+        h.tuning.gpu=0;
+        auto catalog=std::make_shared<vc::Catalog>(*h.catalog);
+        catalog->gpus={{0,"GPU"}};
+        catalog->detectors={"rmvpe","pm"};
+        auto& model=catalog->models.front();
+        model.modelFile="voice.pth";
+        model.indexFile="index.bin";
+        model.isONNX=false;
+        model.descriptor={"RVC","pth","v2","fp32",{"official"},{"pitch","detector","index","protect"}};
+        h.catalog=catalog;
+        client.view.selected=h.slot;
+        client.view.draft=h.tuning;
+        setLanguage(client.desktop.language=0);
+    }
+    if (frame==514) {
+        snapshot("official-shared-zh");
+        for (auto id:{"pick0","pick1","pick2","pick3","adjust2+"})
+            if (!ui.find(id) || ui.find(id)->onClick) throw std::runtime_error("Shared Official setting enabled");
+        for (auto id:{"session.mode","adjust0+","adjust1+"})
+            if (!ui.find(id) || !ui.find(id)->onClick) throw std::runtime_error("Shared Official setting missing");
+        click("session.mode");
+    }
+    if (frame==516) overlay.dismiss();
+
+    if (frame==408 || frame==410) {
+        for (auto id:{"server.start","server.stop","server.device.0","server.chunk"})
+            if (!ui.find(id) || ui.find(id)->onClick) throw std::runtime_error("Shared server device control");
+        if (frame==408) {
+            snapshot("shared-server-zh");
+            client.view.connection.serverDevice.active=true;
+        }
+    }
     if(frame==6) {
         // Inspect posted commands without displaying or changing the hidden window.
         auto hwnd=glfwGetWin32Window(glfwGetCurrentContext());
@@ -956,5 +1401,8 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
     if(frame==299) click("route.1.select");
     if(frame==304) click("option.1");
     requestUpdate();
+} catch(const std::exception& error) {
+    std::ofstream("render-error.txt") << error.what();
+    throw;
 }
 }

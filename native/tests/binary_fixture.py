@@ -40,6 +40,17 @@ def frame(opcode, payload, final=True):
     return bytes([opcode | (128 if final else 0)]) + length + payload
 
 
+def upgrade(handler):
+    handler.close_connection = True
+    assert handler.headers["Upgrade"].lower() == "websocket"
+    key = handler.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    handler.send_response(101)
+    handler.send_header("Upgrade", "websocket")
+    handler.send_header("Connection", "Upgrade")
+    handler.send_header("Sec-WebSocket-Accept", base64.b64encode(hashlib.sha1(key.encode()).digest()).decode())
+    handler.end_headers()
+
+
 class Binary(Handler):
     def reply(self, payload, status=200):
         if self.path == "/api/v1/status":
@@ -57,14 +68,8 @@ class Binary(Handler):
     def do_GET(self):
         if self.path != "/api/v1/audio":
             return super().do_GET()
-        self.close_connection = True
-        assert self.headers["Upgrade"].lower() == "websocket" and "X-VCC-Session" not in self.headers
-        key = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-        self.send_response(101)
-        self.send_header("Upgrade", "websocket")
-        self.send_header("Connection", "Upgrade")
-        self.send_header("Sec-WebSocket-Accept", base64.b64encode(hashlib.sha1(key.encode()).digest()).decode())
-        self.end_headers()
+        assert "X-VCC-Session" not in self.headers
+        upgrade(self)
         mode = self.server.scenario
         reset = self.server.requests.count(RESET)
         epoch = f"{reset:032x}"
