@@ -66,7 +66,7 @@ struct LiveTest {
             const auto& h = p.host;
             if (!h.tuningAvailable) throw std::runtime_error("Live fixture needs editable settings");
             auto tune = h.tuning;
-            tune.chunk = tune.chunk == 75 ? 60 : 75;
+            tune.chunk = tune.chunk == 75 ? (h.backend == "hybrid" ? 45 : 60) : 75;
             for (const auto& model : h.catalog->models)
                 if (model.slot == h.slot && model.supportsParameter("pitch", h.backend))
                     tune.tran += tune.tran < 24 ? 1 : -1;
@@ -205,6 +205,7 @@ int wmain(int argc,wchar_t** argv) try {
     std::uint64_t beforeReset=0;
     Clock::time_point resetStart;
     double resetMs=0;
+    const auto testStart = Clock::now();
     vc::stream(cfg,[&]{return live.done.load();},[&](const vc::Progress& p){
         last=p;
         live.observe(p);
@@ -224,6 +225,10 @@ int wmain(int argc,wchar_t** argv) try {
         if (p.resets && !resumed.exchange(true) && resetStart!=Clock::time_point{})
             resetMs=std::chrono::duration<double,std::milli>(Clock::now()-resetStart).count();
         std::cout << nlohmann::json{{"phase",p.phase},{"blocks",p.blocks},{"rtt",p.lastMs},
+            {"elapsedMs",std::chrono::duration<double,std::milli>(Clock::now()-testStart).count()},
+            {"mainUnderruns",p.engine.mainUnderruns},{"monitorUnderruns",p.engine.monitorUnderruns},
+            {"inputDropped",p.engine.inputDropped},{"mainDropped",p.engine.mainDropped},
+            {"monitorDropped",p.engine.monitorDropped},{"peak",p.peak},
             {"commandCount",p.commandCount},{"commandError",p.commandError},{"passthrough",p.passthrough},
             {"slot",p.host.slot},{"backend",p.host.backend},{"chunk",p.host.tuning.chunk},
             {"pitch",p.host.tuning.tran},{"speaker",p.host.tuning.speaker},

@@ -72,7 +72,7 @@ void serverPanel(Layout& l,float w) {
     l.button("server.refresh",518,125,122,39,tr("刷新状态"),[]{
         overlay.error.clear();overlay.confirmStart=false;client.probe();
     },!busy,Style::Outline);
-    l.text("server.tip",26,168,w-52,30,tr("从 StartServerLAN.bat 复制地址和连接码，仅本次有效。"),14,palette.muted);
+    l.text("server.tip",26,168,w-52,30,tr("在服务端的「局域网」页复制配对码，仅本次有效。"),14,palette.muted);
     l.box("server.rule",24,207,w-48,1,palette.line);
     l.text("server.audio",26,216,331,36,tr("服务器上的音频设备"),18,palette.ink,650);
     l.text("server.state",357,216,281,36,!linked?"—":actual.active?tr("运行中"):active?tr("等待设备"):
@@ -145,7 +145,7 @@ void serverPanel(Layout& l,float w) {
     else if(!v.error.empty()) hint=userError(v.error);
     else if(busy) hint=tr("正在等待服务器确认设备状态");
     else if(!linked) hint=tr("请先连接服务器");
-    else if(!actual.available) hint=lan?tr("需要服务端开启 --lan-server-device"):tr("服务端不支持设备控制");
+    else if(!actual.available) hint=lan?tr("请在服务端的「局域网」页允许远程控制服务器音频"):tr("服务端不支持设备控制");
     else if(!actual.error.empty()) hint=actual.error;
     else if(!h.ready && !canStop) hint=tr("请先加载模型");
     else if(overlay.confirmStart) hint=tr("请核对服务器上的输入和输出，再次点击确认启动。");

@@ -100,11 +100,14 @@ const ModelSlot* slot(const ServerInfo& info) {
     return nullptr;
 }
 
+std::string presetKey(unsigned short port,const std::string& engine,const ModelSlot& m) {
+    return Json::array({port,engine,m.slot,m.name,m.modelFile,m.indexFile,m.samplingRate,m.f0,m.isONNX}).dump();
+}
+
 std::string key(unsigned short port,const ServerInfo& h,const ModelSlot& m) {
     // Speaker IDs and semitones are properties of the same Beatrice ZIP.
     // Keep the existing key when switching engines. Chunk length stays on the Worker.
-    return Json::array({port,m.beatrice()?"beatrice":h.backendFor(m),m.slot,m.name,m.modelFile,m.indexFile,
-                        m.samplingRate,m.f0,m.isONNX}).dump();
+    return presetKey(port,m.beatrice()?"beatrice":h.backendFor(m),m);
 }
 
 void validateModels(const Json& models) {
@@ -113,6 +116,10 @@ void validateModels(const Json& models) {
     for (auto& p:models.at("presets")) {
         integer(p.at("tran"),-24,24);
         if (p.contains("speaker")) integer(p.at("speaker"),0,255);
+        if (p.contains("rmsMixRate")) {
+            const auto& mix=p.at("rmsMixRate");
+            if (!mix.is_number() || mix<0 || mix>1) throw std::runtime_error("Invalid RMS mix");
+        }
         auto& r=p.at("indexRatio");
         auto& t=p.at("protect");
         if (!r.is_number() || !t.is_number() || r<0 || r>1 || t<0 || t>0.5)
@@ -264,6 +271,8 @@ void Preferences::remember(unsigned short port,const ServerInfo& info) {
     if (t.tran < -24 || t.tran > 24 || !(t.indexRatio>=0 && t.indexRatio<=1) ||
         !(t.protect>=0 && t.protect<=0.5)) return;
     Json saved={{"tran",t.tran},{"indexRatio",t.indexRatio},{"protect",t.protect}};
+    if (m->supportsParameter("rms_mix",info.backend) && t.rmsMixRate>=0 && t.rmsMixRate<=1)
+        saved["rmsMixRate"]=t.rmsMixRate;
     if (m->supportsParameter("speaker",info.backend) && t.speaker>=0 && t.speaker<int(m->speakers.size()))
         saved["speaker"]=t.speaker;
     std::lock_guard lock(mutex_);
@@ -272,18 +281,32 @@ void Preferences::remember(unsigned short port,const ServerInfo& info) {
 }
 
 void Preferences::transferPreset(unsigned short port,const ServerInfo& h,const ModelSlot& old,const ModelSlot* next) {
-    const auto from=key(port,h,old);
+    if (next && next->modelFile!=old.modelFile) return;
     std::lock_guard lock(mutex_);
     auto& presets=data_[2]["presets"];
-    auto prior=presets.find(from);
-    if (prior==presets.end()) return;
-    if (next) {
-        const auto to=key(port,h,*next);
-        if (from==to) return;
-        presets[to]=*prior;
+    bool modified=false;
+    auto transfer=[&](const std::string& engine) {
+        const auto from=presetKey(port,engine,old);
+        const auto prior=presets.find(from);
+        if (prior==presets.end()) return;
+        if (next) {
+            const auto to=presetKey(port,engine,*next);
+            if (from==to) return;
+            presets[to]=*prior;
+        }
+        presets.erase(prior);
+        modified=true;
+    };
+    // The current Worker advertises only its own supported backends. The
+    // same model can have independent presets from another RVC Worker.
+    if (old.beatrice()) transfer("beatrice");
+    else {
+        const auto current=h.backendFor(old);
+        transfer(current);
+        for (auto engine:{"legacy","official","hybrid"})
+            if (current!=engine) transfer(engine);
     }
-    presets.erase(from);
-    changed(4);
+    if (modified) changed(4);
 }
 
 Tuning Preferences::recall(unsigned short port,const ServerInfo& info) const {
@@ -295,6 +318,8 @@ Tuning Preferences::recall(unsigned short port,const ServerInfo& info) const {
     auto p=presets.find(key(port,info,*m));
     if (p==presets.end()) return desired;
     if (m->supportsParameter("pitch",info.backend)) desired.tran=p->at("tran").get<int>();
+    if (m->supportsParameter("rms_mix",info.backend) && p->contains("rmsMixRate"))
+        desired.rmsMixRate=p->at("rmsMixRate").get<double>();
     if (m->supportsParameter("speaker",info.backend) && p->contains("speaker")) {
         const auto id=p->at("speaker").get<int>();
         if (id>=0 && id<int(m->speakers.size())) desired.speaker=id;
@@ -310,7 +335,8 @@ Tuning Preferences::recall(unsigned short port,const ServerInfo& info) const {
 ServerInfo Preferences::restore(unsigned short port,BackendClient& client,const ServerInfo& info) const {
     const auto t=recall(port,info);
     auto& prior=info.tuning;
-    if (t.tran==prior.tran && t.speaker==prior.speaker && t.indexRatio==prior.indexRatio && t.protect==prior.protect) return info;
+    if (t.tran==prior.tran && t.speaker==prior.speaker && t.indexRatio==prior.indexRatio
+        && t.protect==prior.protect && t.rmsMixRate==prior.rmsMixRate) return info;
     return client.applySettings(info,t);
 }
 

@@ -38,7 +38,9 @@ void warm(BackendClient& client, const Stop& stop, const ServerInfo& host) {
     ensureRunning(stop);
     client.begin();
     ensureRunning(stop);
-    std::vector<float> tone(std::max<std::size_t>(6144, host.blockFrames));
+    // Hybrid accepts only its configured block length, including the 5760-frame preset.
+    std::vector<float> tone(host.backend == "hybrid" ? host.blockFrames :
+                            std::max<std::size_t>(6144, host.blockFrames));
     // Legacy measures RMS on a window ending *before* the crossfade.
     // At startup the history in that window is zero. Size the tone for
     // this dilution and prime a full window first if the overlap is large.
@@ -118,6 +120,10 @@ void changeLive(BackendClient& client, const Stop& stop, const Options& o,
     ++p.commandCount;
 }
 
+bool cpuJitter(const ServerInfo& host) {
+    return host.backend == "hybrid" && host.device == "CPU";
+}
+
 int bufferLimit(const Options& o, const ServerInfo& host) {
     // Always fit a full packet plus the largest startup cushion.
     return o.autoClear ? std::max(o.bufferLimitMs, int((host.blockFrames+47)/48)+100) : 3000;
@@ -192,6 +198,8 @@ void convertFile(const Options& o, const Stop& stop, const Notify& report) {
     Wav wav(o.source, o.destination);
     BackendClient client(o.port, stop, o.target);
     auto p = prepare(client, stop, report, o);
+    if (p.host.backend == "hybrid" && !p.host.inferenceFailures)
+        throw std::runtime_error("Hybrid inference metrics unavailable");
     p.dsp = dsp.stats();
     p.totalFrames = wav.length();
     std::vector<float> samples(p.host.blockFrames);
@@ -218,6 +226,19 @@ void convertFile(const Options& o, const Stop& stop, const Notify& report) {
         report(p);
     }
     ensureRunning(stop);
+    if (p.host.backend == "hybrid") {
+        // A failed inference may be returned as silence. Inspect the Worker's
+        // cumulative counter while we still hold the writer, before publishing.
+        const auto end = client.probe();
+        if (end.instance != p.host.instance || end.generation != p.host.generation
+            || end.backend != p.host.backend || end.slot != p.host.slot
+            || end.modelInstance != p.host.modelInstance || !end.inferenceFailures)
+            throw std::runtime_error("Hybrid inference metrics changed or unavailable");
+        if (end.inferenceFailures != p.host.inferenceFailures || !end.ready)
+            throw std::runtime_error("Hybrid inference failed during file conversion");
+        p.host.stageMs = end.stageMs;
+        ensureRunning(stop);
+    }
     wav.commit();
     p.phase = "complete";
     report(p);
@@ -243,7 +264,8 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
     p.dsp = dsp.stats();
     p.bufferLimitMs = bufferLimit(o, p.host);
     backlog.limit = p.bufferLimitMs * 48;
-    auto& engine = audio.emplace(p.host.blockFrames, !o.monitor.empty(), o.dry, gate, backlog.limit, o.recordOutput);
+    auto& engine = audio.emplace(p.host.blockFrames, !o.monitor.empty(), o.dry, gate, backlog.limit,
+                                o.recordOutput, cpuJitter(p.host));
     backlog.engine = &engine;
     engine.setGains(o.inGain, o.outGain, o.monitorGain);
     ensureRunning(stop);
@@ -330,7 +352,7 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
                     changeLive(client, cancelled, o, *command, p);
                     p.bufferLimitMs = bufferLimit(o, p.host);
                     backlog.limit = p.bufferLimitMs * 48;
-                    engine.reconfigure(p.host.blockFrames, backlog.limit, p.passthrough);
+                    engine.reconfigure(p.host.blockFrames, backlog.limit, p.passthrough, cpuJitter(p.host));
                     samples.resize(p.host.blockFrames);
                 } else {
                     client.begin();

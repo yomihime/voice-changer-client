@@ -99,9 +99,25 @@ void processingPanel(Layout& l,float w,const View& v) {
         l.text("context.hint",x+20,171,side-40,30,tr("声音断续时，请尝试更长的分块"),14,palette.muted);
         return;
     }
-    row("context.extra",x,125,tr("额外推理"),durationLabel(t.extraFrames),[]{contextLength(true);},ready&&t.extraFrames>=0);
+    const bool hybrid=h.backend=="hybrid";
+    row("context.extra",x,125,tr("额外推理"),durationLabel(t.extraFrames),[]{contextLength(true);},ready&&!hybrid&&t.extraFrames>=0);
     const int overlap=std::min(t.crossfadeFrames,t.chunk*128);
-    row("context.fade",x,184,tr("交叉淡化"),durationLabel(overlap),[]{contextLength(false);},ready&&t.crossfadeFrames>=0);
+    row("context.fade",x,184,tr("交叉淡化"),durationLabel(overlap),[]{contextLength(false);},ready&&!hybrid&&t.crossfadeFrames>=0);
+    if(hybrid) {
+        row("context.detector",x,243,tr("音高提取"),t.f0Detector,[]{},false);
+        const bool available=v.model()&&!v.switching()&&v.model()->supportsParameter("rms_mix",h.backend);
+        const int n=int(std::round(t.rmsMixRate*100));
+        l.text("mix.title",x+20,302,124,40,tr("RMS 混合"),16,palette.ink,500);
+        l.text("mix.value",w-136,302,76,40,available?std::to_string(n)+"%":"—",17,palette.ink,550,1);
+        for(int delta:{-1,1}) {
+            l.button(delta<0?"mix.minus":"mix.plus",w-(delta<0?176:60),302,40,40,delta<0?"−":"+",
+                [n,delta]{edit([=](auto& d){d.rmsMixRate=std::clamp(n+5*delta,0,100)/100.;});},
+                ready&&available&&!client.options.target.remote()&&(delta<0?n>0:n<100),Style::Outline,
+                (delta<0?tr("降低"):tr("提高"))+tr("RMS 混合"));
+        }
+        l.text("context.device",x+20,368,side-40,32,"Hybrid   /   "+h.device,15,palette.muted,550);
+        return;
+    }
     l.box("context.info",x+20,250,side-40,103,palette.subtle,12);
     l.text("context.info1",x+34,257,side-68,28,tr("额外推理会参考过去的声音。"),14,palette.ink,550);
     l.text("context.info2",x+34,286,side-68,26,tr("历史越长，推理负载通常越高。"),14,palette.muted);

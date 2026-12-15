@@ -447,6 +447,35 @@ void drift() {
     CHECK(!stats.mainDropped && !stats.monitorDropped);
 }
 
+void cpuJitterReserve() {
+    for (const int batch : {5760, 9600}) {
+        vc::StreamControl control;
+        AudioEngine engine(batch, true, false, control, 28800, {}, true);
+        Buffer packet(batch, .5f), out(480);
+        engine.publish(packet.data(), batch);
+        for (int tick = 0; tick < batch / 480 + 9; ++tick) {
+            for (bool monitor : {false, true}) {
+                engine.render(monitor, out.data(), out.size());
+                CHECK(uniform(out, tick < 10 ? 0.f : .5f));
+            }
+        }
+        engine.publish(packet.data(), batch);
+        for (bool monitor : {false, true}) {
+            engine.render(monitor, out.data(), out.size());
+            CHECK(uniform(out, .5f));
+        }
+        CHECK(!engine.stats().mainUnderruns && !engine.stats().monitorUnderruns);
+        control.requestReset();
+        engine.reconfigure(batch, 28800, true, true);
+        engine.resume();
+        for (int tick = 0; tick < 3; ++tick) {
+            engine.capture(packet.data(), out.size());
+            engine.render(false, out.data(), out.size());
+            CHECK(uniform(out, tick < 2 ? 0.f : .5f));
+        }
+    }
+}
+
 void jitterAndLongBlocks() {
     for (const int batch : {48000, 9600, 5760}) {
         AudioEngine engine(batch, false);
@@ -557,6 +586,7 @@ int main() {
         overload();
         drift();
         jitterAndLongBlocks();
+        cpuJitterReserve();
         threadedInput();
         std::cout << "AudioEngine tests passed\n";
     } catch (const std::exception& e) {

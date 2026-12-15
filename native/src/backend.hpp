@@ -20,6 +20,11 @@ inline int minimumChunk(const std::string& backend) {
     return backend == "legacy" ? 32 : 8;
 }
 
+inline bool validChunk(const std::string& backend, int chunk) {
+    if (backend == "hybrid") return chunk == 45 || chunk == 75;
+    return chunk >= minimumChunk(backend) && chunk <= 375;
+}
+
 struct ModelDescriptor {
     std::string family, format, version, precision;
     std::vector<std::string> backends, parameters, convertTo;
@@ -61,6 +66,7 @@ struct Tuning {
     int extraFrames = -1, crossfadeFrames = -1; // 48 kHz input frames, -1 when unsupported.
     double silentThreshold = 0.00001; // Read-only Worker silence threshold.
     int speaker = 0;
+    double rmsMixRate = 0;
 };
 
 struct Catalog {
@@ -70,6 +76,7 @@ struct Catalog {
     std::vector<int> occupied; // Includes unsupported models that cannot be overwritten.
     std::vector<std::string> rvcFormats{"pth"}; // Hosts predating modelFormats only import PTH.
     std::vector<std::string> beatriceFormats;
+    bool coverUpload = true;
     bool canImport(const std::string& format) const;
 };
 
@@ -109,6 +116,9 @@ struct ServerInfo {
     std::optional<bool> sessionBusy;
     std::string sessionTransport;
     std::map<std::string, double> sessionMetrics;
+    std::optional<int> inferenceFailures; // Hybrid counter scoped to modelInstance.
+    std::map<std::string, std::string> stageDevices;
+    std::map<std::string, double> stageMs; // Last successful Hybrid block, when available.
 };
 
 // Negative measurements are unavailable. Queue and processing times are ms.
