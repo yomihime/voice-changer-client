@@ -58,16 +58,30 @@ void exercise(const fs::path& dir) {
     const auto first = r.lastFile();
     verify(first, expected);
 
+    // Two live windows share a directory but never a file or a sample ring.
+    Recorder sibling;
+    r.start(dir);
+    sibling.start(dir);
+    CHECK(r.active() && sibling.active());
+    r.push(data,3);
+    sibling.push(data+4,3);
+    sibling.stop();
+    r.stop();
+    CHECK(r.lastFile()!=sibling.lastFile());
+    verify(r.lastFile(),{-32768,-32768,-16384});
+    verify(sibling.lastFile(),{16384,32767,32767});
+    const auto recent=r.lastFile();
+
     const auto dest = dir / L"副本.WAV";
     CHECK(!Recorder::exportFile(first, first));
     CHECK(!Recorder::exportFile(first, dir / "invalid.txt"));
     CHECK(Recorder::exportFile(first, dest));
     verify(dest, expected);
     r.start(first);
-    CHECK(!r.active() && r.error() == "recording_open" && r.lastFile() == first);
+    CHECK(!r.active() && r.error() == "recording_open" && r.lastFile() == recent);
     r.start(dir);
     r.stop();
-    CHECK(r.error() == "recording_empty" && r.lastFile() == first);
+    CHECK(r.error() == "recording_empty" && r.lastFile() == recent);
     for (const auto& entry : fs::directory_iterator(dir)) CHECK(entry.path().extension() != ".part");
 
     r.start(dir);

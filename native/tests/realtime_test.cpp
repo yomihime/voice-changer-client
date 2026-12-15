@@ -66,12 +66,13 @@ struct LiveTest {
             const auto& h = p.host;
             if (!h.tuningAvailable) throw std::runtime_error("Live fixture needs editable settings");
             auto tune = h.tuning;
-            tune.chunk = tune.chunk == 75 ? (h.backend == "hybrid" ? 45 : 60) : 75;
+            if (!h.shared) tune.chunk = tune.chunk == 75 ? (h.backend == "hybrid" ? 45 : 60) : 75;
             for (const auto& model : h.catalog->models)
                 if (model.slot == h.slot && model.supportsParameter("pitch", h.backend))
                     tune.tran += tune.tran < 24 ? 1 : -1;
             script.push_back({-1, {}, tune});
-            for (bool pass : {true, false, true}) script.push_back({-1, {}, {}, pass});
+            if (!h.shared)
+                for (bool pass : {true, false, true}) script.push_back({-1, {}, {}, pass});
             script.push_back({slot, backend});
             if (!second.empty()) script.push_back({slot, second});
             script.push_back({h.slot, vc::isBeatriceBackend(h.backend) ? h.backend : ""});
@@ -156,14 +157,21 @@ void Devices::stop() noexcept {
 }
 
 int wmain(int argc,wchar_t** argv) try {
-    if (argc<5 || std::wstring(argv[4])!=L"--exclusive")
-        throw std::runtime_error("Use realtime_test PORT FILE.wav SECONDS --exclusive [--reset] [--limit-ms N] [--no-auto] [--live-slot N [--live-backend ID] [--second-backend ID]] on a dedicated test Host");
+    if (argc<5 || (std::wstring(argv[4])!=L"--exclusive" && std::wstring(argv[4])!=L"--shared"))
+        throw std::runtime_error("Use realtime_test PORT FILE.wav SECONDS (--exclusive | --shared [--slot N]) [--profile ID] [--reset] [--limit-ms N] [--no-auto] [--live-slot N [--live-backend ID] [--second-backend ID]] on a dedicated test Host");
     vc::Options cfg;
+    cfg.shared=std::wstring(argv[4])==L"--shared";
     LiveTest live;
     bool reset=false,idleSwitch=false;
     for (int i=5;i<argc;++i) {
         const std::wstring arg=argv[i];
         if (arg==L"--reset") reset=true;
+        else if (arg==L"--dry") cfg.dry=true;
+        else if (cfg.shared && arg==L"--slot" && i+1<argc) cfg.sharedSlot=std::stoi(argv[++i]);
+        else if (arg==L"--profile" && i+1<argc) {
+            cfg.profile=std::filesystem::path(argv[++i]).u8string();
+            if (!vc::hybridRoute(cfg.profile)) throw std::invalid_argument("Invalid Hybrid profile");
+        }
         else if (arg==L"--limit-ms" && i+1<argc) cfg.bufferLimitMs=std::stoi(argv[++i]);
         else if (arg==L"--no-auto") cfg.autoClear=false;
         else if (arg==L"--live-slot" && i+1<argc) {
@@ -180,6 +188,8 @@ int wmain(int argc,wchar_t** argv) try {
         else if (arg==L"--interrupt-switch") live.interrupt=true;
         else throw std::invalid_argument("Unknown option");
     }
+    if (cfg.shared && (idleSwitch || live.preset || !live.backend.empty() || !live.second.empty()))
+        throw std::invalid_argument("Shared sessions use Hybrid live settings only");
     if (live.slot>=0) {
         if (reset) throw std::invalid_argument("Choose one live test");
         live.configure(cfg);
@@ -231,6 +241,7 @@ int wmain(int argc,wchar_t** argv) try {
             {"monitorDropped",p.engine.monitorDropped},{"peak",p.peak},
             {"commandCount",p.commandCount},{"commandError",p.commandError},{"passthrough",p.passthrough},
             {"slot",p.host.slot},{"backend",p.host.backend},{"chunk",p.host.tuning.chunk},
+            {"shared",p.host.shared},{"switchState",p.host.switchState},{"profile",p.host.inference.profile},
             {"pitch",p.host.tuning.tran},{"speaker",p.host.tuning.speaker},
             {"rtf",p.rtf},{"overloaded",p.overloaded},{"limitMs",p.bufferLimitMs},{"autoResets",p.autoResets},
             {"transport",p.transport},{"linkRtf",p.linkRtf},{"serverRtf",p.server.rtf},

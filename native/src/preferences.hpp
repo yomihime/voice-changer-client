@@ -25,6 +25,7 @@ struct DesktopSettings {
     int language=0; // 0 zh-CN, 1 ja, 2 en
     CloseAction closeAction=CloseAction::Ask;
     ThemeMode theme=ThemeMode::System;
+    std::string hybridProfile;
 };
 
 nlohmann::json routeProfile(const Options&);

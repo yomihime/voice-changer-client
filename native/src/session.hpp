@@ -23,10 +23,14 @@ struct Options {
     std::string input, output, monitor;
     float inGain = 1, outGain = 1, monitorGain = 0.25f;
     bool dry = false;
+    bool shared = false; // The Host arbitrates admission.
+    std::optional<int> sharedSlot; // Omit to use the Host's current slot.
+    std::optional<ServerInfo> sharedPreview;
+    std::string profile; // Empty follows the current Worker. Chosen before the first reset.
     int seconds = 0;
     bool autoClear = true;
     int bufferLimitMs = 600;
-    // Optional desktop preset, applied under the writer guard on start and selection.
+    // Optional desktop preset or per-file CLI tuning, applied before warm-up.
     std::function<ServerInfo(BackendClient&,const ServerInfo&)> restore;
     Processing processing;
     // Called on the inference and device-management threads respectively.

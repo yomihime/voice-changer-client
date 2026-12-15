@@ -31,6 +31,11 @@ void sharedPresets(Preferences& p,bool onnx) {
     const auto moved=host("legacy",31,"renamed",file);
     p.remember(port,host("legacy",22,"voice",file,5));
     p.remember(port,host(other,22,"voice",file,-7));
+    auto shared=host(other,22,"voice",file,11);
+    shared.shared=true;
+    CHECK(p.recall(port,shared).tran==11);
+    p.remember(port,shared);
+    CHECK(p.recall(port,host(other,22,"voice",file)).tran==-7);
     p.remember(port+1,host(other,22,"voice",file,9));
     p.remember(port,host(other,23,"voice",file,10));
     p.remember(port,host(other,22,"voice","different.pth",11));
@@ -57,6 +62,18 @@ int main() {
         CHECK(fs::create_directory(root));
         const auto dir=root/"config";
         Options o;
+        for (const char* id:{"cuda-all","cuda-all-e","cuda-all-d","cuda-all-f","cuda-all-g","mix-g1e-c-g0d","mix-o-g15f-g10d",""}) {
+            const auto isolated=root/"tiers";
+            {
+                Preferences prefs(isolated);
+                auto d=prefs.load(o);
+                if (std::string(id)=="cuda-all") CHECK(d.hybridProfile.empty());
+                d.hybridProfile=id;
+                prefs.capture(d,o);
+                prefs.close();
+            }
+            CHECK(Preferences(isolated).load(o).hybridProfile==id);
+        }
         o.input="mic";
         o.output="headphone";
         o.monitor="output";
@@ -79,6 +96,7 @@ int main() {
             auto d=p.load(o);
             CHECK(d.port==18888 && d.closeAction==CloseAction::Ask && d.theme==ThemeMode::System);
             d.theme=ThemeMode::Dark;
+            d.hybridProfile="cuda-f0";
             d.closeAction=CloseAction::Tray;
             CHECK(o.autoClear && o.bufferLimitMs==600);
             o.autoClear=false;
@@ -106,6 +124,7 @@ int main() {
             Preferences p(root);
             auto d=p.load(fresh);
             CHECK(d.closeAction==CloseAction::Tray && d.theme==ThemeMode::Dark);
+            CHECK(d.hybridProfile=="cuda-f0");
             CHECK(d.port==19489 && d.bounds.x==-100 && d.page==1 && d.bounds.height==650);
             CHECK(fresh.source.empty() && fresh.input==o.input && fresh.dry && fresh.monitorGain==10 && fresh.inGain==10);
             CHECK(fresh.output==o.output && fresh.monitor==o.monitor);

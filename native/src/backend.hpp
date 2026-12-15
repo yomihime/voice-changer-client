@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <array>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -10,6 +11,31 @@
 #include <vector>
 
 namespace vc {
+
+// Device order matches the Worker's policy masks: content, pitch, decoder.
+using HybridRoute=std::array<std::string,3>;
+inline constexpr std::array<const char*,3> stageNames{"vec","f0","rvc"};
+std::optional<HybridRoute> hybridRoute(const std::string& id);
+std::string profileId(const HybridRoute& route);
+int cudaIndex(const std::string& option);
+int ovIndex(const std::string& option);
+bool validOption(int stage,const std::string& option);
+
+struct Inference {
+    std::string profile, policy, defaultProfile;
+    bool cuda=false;
+    std::vector<std::string> profiles, sharedProfiles, warmProfiles;
+    std::array<std::vector<std::string>,3> stageOptions;
+    std::map<int,std::string> cudaDevices;
+    std::map<int,std::string> openvinoDevices;
+    bool stageControls=false;
+    enum class Block { None, Unknown, Policy, Cuda, Missing, Shared };
+    Block blocked(const std::string& id,bool shared) const;
+};
+struct ServerLoad {
+    double cpu=-1,gpu=-1,memory=-1,vram=-1;
+    int active=-1,capacity=-1;
+};
 
 inline bool isBeatriceBackend(const std::string& backend) {
     return backend == "beatrice" || backend == "beatrice-open";
@@ -113,12 +139,21 @@ struct ServerInfo {
     std::string backendFor(const ModelSlot& model) const;
     ServerDeviceInfo serverDevice;
     bool binaryPcm = false;
+    bool shared = false;
+    bool sharedSwitch = false;
+    std::string sharedReason, switchState;
+    std::optional<int> sharedCapacity, sharedActive;
     std::optional<bool> sessionBusy;
     std::string sessionTransport;
     std::map<std::string, double> sessionMetrics;
-    std::optional<int> inferenceFailures; // Hybrid counter scoped to modelInstance.
+    std::optional<int> inferenceFailures;
+    // VCC and Official have independent host and inference counters. Hybrid uses one epoch.
+    std::string inferenceEpoch;
+    std::optional<int> hostFailures;
     std::map<std::string, std::string> stageDevices;
     std::map<std::string, double> stageMs; // Last successful Hybrid block, when available.
+    Inference inference;
+    ServerLoad load;
 };
 
 // Negative measurements are unavailable. Queue and processing times are ms.
@@ -146,11 +181,17 @@ public:
     BackendClient& operator=(const BackendClient&) = delete;
 
     ServerInfo probe();
+    ServerLoad serverLoad(const std::string& instance,int generation);
+    ServerInfo selectProfile(const ServerInfo& expected,const std::string& profile);
+    // A desktop preview pins the intended catalog entry across leases.
+    ServerInfo acquireShared(std::optional<int> slot = {}, const ServerInfo* preview = nullptr,
+                             const std::string& profile = {});
     // Only explicit actions change Worker audio ownership. Re-probe on failure.
     ServerInfo startServerDevice(const ServerInfo& expected, const ServerDeviceInfo& desired);
     ServerInfo stopServerDevice(const ServerInfo& expected);
     // Settings are serial, non-transactional writes. Refresh on any error.
     ServerInfo selectModel(const ServerInfo& expected, int slot, const std::string& engine = {});
+    ServerInfo confirmSharedSwitch(const ServerInfo& previous, const ServerInfo& candidate);
     ServerInfo applySettings(const ServerInfo& expected, const Tuning& desired);
     ServerInfo importModel(const ServerInfo& expected, int slot, const std::filesystem::path& model,
         const std::filesystem::path& index = {}, const std::string& name = {},

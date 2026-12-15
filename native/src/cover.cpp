@@ -29,19 +29,25 @@ std::wstring resource(const ModelSlot& model) {
     return path;
 }
 
-// Only allow a bounded GET on the same loopback Host. Never follow a path or
+// Only allow a bounded GET on the selected Host. Never follow a path or
 // external image URL supplied by a model. Cover failure is non-fatal.
-Pixels fetch(unsigned short port,const std::wstring& path) {
+Pixels fetch(unsigned short port,const std::wstring& path,const LanTarget& target) {
+    std::wstring address=L"127.0.0.1",header;
+    if (target.remote()) {
+        LanTarget::parse(target.address+":"+std::to_string(port)+" "+target.token,port);
+        address.assign(target.address.begin(),target.address.end());
+        header=L"Authorization: Bearer "+std::wstring(target.token.begin(),target.token.end())+L"\r\n";
+    }
     Internet session(WinHttpOpen(L"VCNative/1",WINHTTP_ACCESS_TYPE_NO_PROXY,nullptr,nullptr,0),WinHttpCloseHandle);
     if (!session || !WinHttpSetTimeouts(session.get(),500,500,800,1000)) return {};
-    Internet server(WinHttpConnect(session.get(),L"127.0.0.1",port,0),WinHttpCloseHandle);
+    Internet server(WinHttpConnect(session.get(),address.c_str(),port,0),WinHttpCloseHandle);
     if (!server) return {};
     Internet get(WinHttpOpenRequest(server.get(),L"GET",path.c_str(),nullptr,nullptr,nullptr,
-                                    WINHTTP_FLAG_ESCAPE_DISABLE),WinHttpCloseHandle);
+                                    WINHTTP_FLAG_ESCAPE_DISABLE|(target.remote()?WINHTTP_FLAG_SECURE:0)),WinHttpCloseHandle);
     DWORD flags=WINHTTP_DISABLE_REDIRECTS|WINHTTP_DISABLE_AUTHENTICATION|WINHTTP_DISABLE_COOKIES;
     DWORD status=0,size=sizeof status;
     if (!get || !WinHttpSetOption(get.get(),WINHTTP_OPTION_DISABLE_FEATURE,&flags,sizeof flags)
-        || !WinHttpSendRequest(get.get(),nullptr,0,nullptr,0,0,0)
+        || !WinHttpSendRequest(get.get(),header.c_str(),static_cast<DWORD>(header.size()),nullptr,0,0,0)
         || !WinHttpReceiveResponse(get.get(),nullptr)
         || !WinHttpQueryHeaders(get.get(),WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,
                                nullptr,&status,&size,nullptr) || status!=200) return {};
@@ -95,10 +101,12 @@ std::shared_ptr<core::render::ImageStream> decode(BYTE* bytes,DWORD length,UINT 
 }
 }
 
-std::shared_ptr<core::render::ImageStream> cover(unsigned short port,const ModelSlot& model) {
-    auto path=resource(model);
+std::shared_ptr<core::render::ImageStream> cover(unsigned short port,const ModelSlot& model,
+                                                const LanTarget& target,bool hybrid) {
+    if (model.slot<0 || model.slot>=500 || (target.remote() && !hybrid)) return {};
+    auto path=hybrid?L"/api/v1/cover/"+std::to_wstring(model.slot):resource(model);
     if (path.empty()) return {};
-    auto bytes=fetch(port,path);
+    auto bytes=fetch(port,path,target);
     return decode(bytes.data(),static_cast<DWORD>(bytes.size()),192);
 }
 
