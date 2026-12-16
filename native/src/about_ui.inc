@@ -30,12 +30,15 @@ const std::vector<std::string>& noticeLines(int index) {
 }
 
 void aboutPanel(Layout& l,float w) {
-    static const auto version=product::appVersion(desktop::imageDirectory(),"client");
+    static const auto release=product::appRelease(desktop::imageDirectory(),"client");
+    const auto& version=release.version;
+    auto label=version.empty()?tr("开发版"):"v"+version;
+    if(!release.date.empty()) label+="   ·   "+release.date;
     l.box("info.hero",24,65,w-48,86,navy,12);
     if(overlay.aboutLogo) l.ui.image("info.logo").stream(overlay.aboutLogo)
         .position(l.left+40*l.s,l.top+78*l.s).size(60*l.s,60*l.s).contain().build();
     l.text("info.brand",112,74,w-156,32,"Voice Changer Client",21,mint,700);
-    l.text("info.runtime",112,108,w-150,28,(version.empty()?tr("开发版"):"v"+version)+"   ·   Windows x64   ·   WASAPI",14,white);
+    l.text("info.runtime",112,108,w-150,28,label+"   ·   Windows x64   ·   WASAPI",14,white);
     const std::string tabs[]={tr("产品信息"),tr("许可协议"),tr("第三方组件")};
     for(int i=0;i<3;++i) {
         const bool current=overlay.infoTab==i;
