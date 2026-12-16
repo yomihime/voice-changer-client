@@ -22,10 +22,12 @@ struct DesktopSettings {
     unsigned short port=18888;
     int page=0;
     WindowBounds bounds;
-    int language=0; // 0 zh-CN, 1 ja, 2 en
+    int language=3; // 0 zh-CN, 1 ja, 2 en, 3 follow system
     CloseAction closeAction=CloseAction::Ask;
     ThemeMode theme=ThemeMode::System;
     std::string hybridProfile;
+    int accent=0;
+    std::string beatriceProfile;
 };
 
 nlohmann::json routeProfile(const Options&);

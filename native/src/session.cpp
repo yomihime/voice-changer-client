@@ -177,8 +177,9 @@ struct LiveBacklog {
         if (stats.inputQueued <= limit && stats.inputDropped == clearedDrops &&
             (started == Clock::time_point{} || Clock::now()-started <= std::chrono::milliseconds(limit/48)))
             return false;
-        automatic = gate.requestReset(); // Simultaneous F7 wins if it muted first.
-        return true;
+        if (lastReset != Clock::time_point{} && Clock::now()-lastReset < 1s) return false;
+        automatic = engine->requestQuietReset();
+        return automatic || gate.pending();
     }
 
     void measure(Progress& p) {
@@ -353,12 +354,6 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
                     p.overloaded = now < backlog.warningUntil;
                 }
                 notify(true);
-                // Avoid a reset storm if the GPU remains saturated. A manual
-                // clear is immediate. Remain muted and responsive to Stop.
-                if (automatic && backlog.lastReset!=Clock::time_point{}) {
-                    while (Clock::now()-backlog.lastReset < 1s && !done.load() && !stop())
-                        std::this_thread::sleep_for(10ms);
-                }
                 if (done.load() || stop()) break;
                 // Recheck instance, worker, model, block size, and device
                 // ownership. A failed reset remains muted until shutdown.
@@ -440,7 +435,9 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
             converting = false;
             if (done.load() || stop()) break;
             backlog.measure(p);
-            const bool discard = backlog.expired();
+            // Publish a completed voiced block even if the sink is currently
+            // between packets. A manual mute always takes precedence.
+            const bool discard = gate.pending() || (p.peak <= .0001 && backlog.expired());
             backlog.started = {};
             if (discard) {
                 ++p.resetDiscarded;

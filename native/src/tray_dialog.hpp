@@ -22,7 +22,7 @@ class TrayDialog {
     std::vector<Item> items;
     static constexpr COLORREF color(unsigned n) { return RGB(n>>16,n>>8,n); }
     Palette<COLORREF,color> colors;
-    COLORREF header=color(navy),heading=RGB(255,255,255);
+    COLORREF header=color(colors.tone.nav),heading=RGB(255,255,255);
     HICON icon;
     POINT anchor;
     std::wstring section,warning;

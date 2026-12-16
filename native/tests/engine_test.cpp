@@ -364,10 +364,23 @@ void liveBacklog() {
     CHECK(!engine.stats().inputDropped && !engine.stats().inputQueued);
     engine.render(false,out.data(),480);
     const auto stats=engine.stats();
-    CHECK(stats.mainDropped==38400-9600-2880 && stats.mainQueued<=12480);
+    CHECK(!stats.mainDropped && stats.mainQueued==38400 && !engine.requestQuietReset());
     CHECK(!stats.monitorDropped && stats.monitorQueued==38400);
     for (int i=0;i<5;++i) engine.capture(out.data(),out.size());
-    CHECK(engine.stats().inputQueued==33600 && engine.stats().inputDropped==14400);
+    CHECK(engine.stats().inputQueued==48000 && !engine.stats().inputDropped);
+    for (int i=0;i<10;++i) engine.render(false,out.data(),4800);
+    CHECK(!engine.requestQuietReset()); // monitor still contains speech
+    for (int i=0;i<9;++i) engine.render(true,out.data(),4800);
+    CHECK(!engine.requestQuietReset()); // less than 50 ms of silence
+    engine.render(true,out.data(),2400);
+    CHECK(engine.requestQuietReset());
+    engine.flush();
+    engine.resume();
+    Buffer silence(9600);
+    for (int i=0;i<4;++i) engine.publish(silence.data(),silence.size());
+    engine.render(false,out.data(),2400);
+    engine.render(false,out.data(),480);
+    CHECK(engine.stats().mainDropped>0 && !engine.stats().monitorDropped);
     CHECK(gate.requestReset() && !gate.requestReset());
     engine.flush();
     CHECK(!engine.stats().inputQueued && !engine.stats().monitorQueued && !engine.stats().mainQueued);

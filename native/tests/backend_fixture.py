@@ -375,7 +375,10 @@ class Handler(BaseHTTPRequestHandler):
             lag = mode == "edit_select" and self.server.requests.count(STATUS) == 3
             return self.reply(dict(
                 service_id="voice-changer-host", api_version=1,
-                engines=[dict(engine_id="rvc-hybrid" if backend == "hybrid" and mode != "hybrid_engine" else "vcc")],
+                server_version="0.1.0-alpha.1",
+                lan={"paired": True, "server_device_control": True} if mode == "edit_all" else None,
+                engines=[dict(engine_id="rvc-hybrid" if backend == "hybrid" and mode != "hybrid_engine" else "vcc",
+                              version="1.15.0" if backend == "hybrid" else "1.0.0")],
                 audio_session=dict(version=1),
                 model_management=dict(version=1) if mode.startswith(("model_", "hybrid_library")) and mode != "model_missing" else None,
                 instance_id="new" if mode == "edit_instance" and second else "fixture",
@@ -415,6 +418,12 @@ class Handler(BaseHTTPRequestHandler):
                 if mode == "hybrid_bad_epoch":
                     pipeline["inferenceMetricsEpoch"] = "other"
                 data["clientCapabilities"]["modelFormats"] = {"RVC": []}
+                if mode in ("hybrid_long", "hybrid_wide"):
+                    data["clientCapabilities"]["hybridWideWindows"] = mode == "hybrid_wide"
+                    data["clientCapabilities"].update(hybridContext=True, hybridLongContext=True,
+                                                      hybridPthImport=True, modelFormats={"RVC":["onnx","pth"]})
+                if mode == "hybrid_adjust":
+                    data["clientCapabilities"]["hybridContext"] = True
                 if mode == "hybrid_library":
                     data["clientCapabilities"].update(modelFormats={"RVC": ["onnx", "pth"], "BeatriceV2": ["zip"]},
                                                       coverUpload=True)
@@ -520,6 +529,9 @@ def cases():
     yield "hybrid_engine", "Hybrid engine mismatch", PROBE
     yield "hybrid_block", "block size", PROBE
     yield "hybrid_library", "", PROBE
+    yield "hybrid_adjust", "", preflight + confirmed * 2
+    yield "hybrid_long", "", preflight + confirmed * 2
+    yield "hybrid_wide", "", preflight + confirmed * 3
     for mode, error in {
         "extra": "fixed", "fade": "fixed", "detector": "fixed", "gpu": "Unknown GPU",
         "mix": "Invalid RMS mix", "speaker": "Invalid speaker", "chunk": "Invalid block size",

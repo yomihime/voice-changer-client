@@ -95,7 +95,7 @@ void newImport() {
 void saveCopy(bool full) {
     auto v=client.read();
     if(!v.model()) return;
-    bool onnx=v.model()->isONNX,zip=v.model()->beatrice();
+    bool onnx=v.model()->isONNX,zip=v.model()->beatrice()&&!onnx;
     auto path=full?selectPath(tr("输入要新建的导出文件夹名"),L"*\0*.*\0\0",nullptr,true):
         selectPath(tr("下载权重到新文件"),zip?L"Beatrice V2\0*.zip\0\0":onnx?L"ONNX\0*.onnx\0\0":L"PyTorch\0*.pth\0\0",
                    zip?L"zip":onnx?L"onnx":L"pth",true);
@@ -133,7 +133,7 @@ void manageModels(Layout& l,float w,const View& v) {
     l.text("shelf.title",20,11,side-156,42,tr("模型管理"),20,palette.ink,650);
     l.text("shelf.count",side-134,14,114,36,std::to_string(h.catalog?h.catalog->occupied.size():0)+" / 500",15,palette.muted,500,2);
     auto name=m?"#"+std::to_string(m->slot)+"   "+(m->name.empty()?m->modelFile:m->name):tr("暂无可选模型");
-    l.button("list",20,68,side-40,43,"",[]{selectSetting(0);},idle&&editing&&m,Style::Outline,name);
+    l.button("list",20,68,side-40,43,"",[]{selectSetting(0);},idle&&editing&&h.catalog&&!h.catalog->occupied.empty(),Style::Outline,name);
     l.text("list.slot",32,68,side-80,43,name,16,palette.ink,550);
     l.icon("list.arrow",side-50,80,18,"M6 9l6 6 6-6",palette.muted);
     l.tile("thumb",20,132,70,palette.tint,12);
@@ -240,9 +240,13 @@ void manageModels(Layout& l,float w,const View& v) {
             row(4,tr("目标空槽"),"#"+std::to_string(f.target),chooseSlot);
             l.text("weight",x+20,324,rw-40,28,f.weights.filename().u8string(),14,palette.muted);
         } else {
-            l.text("specs",x+20,237,rw-40,31,h.backend=="hybrid"?"Hybrid · RVC v2 · F0 · 48 kHz · ONNX":
+            l.text("specs",x+20,237,rw-40,31,h.backend=="hybrid"?
+                   h.catalog&&h.catalog->canImport("zip")?
+                   (h.catalog->canImport("pth")?"RVC v2 · PTH / ONNX    |    Beatrice rc.0 · ZIP / ONNX":"RVC v2 · ONNX    |    Beatrice rc.0 · ZIP / ONNX"):
+                   h.hybridRvcV2?(h.catalog&&h.catalog->canImport("pth")?"RVC v2 · 32 / 40 / 48 kHz · PTH / ONNX":"RVC v2 · 32 / 40 / 48 kHz · ONNX"):
+                   (h.catalog&&h.catalog->canImport("pth")?"RVC v2 · F0 · 48 kHz · PTH / ONNX":"Hybrid · RVC v2 · F0 · 48 kHz · ONNX"):
                    tr("封面支持 PNG、JPEG、BMP，最大 4 MB"),14,palette.muted);
-            l.text("notes",x+20,279,rw-40,31,m&&m->beatrice()?tr("完整导出包含 ZIP、封面及参数。"):tr("完整导出包含权重、索引、封面及参数。"),14,palette.muted);
+            l.text("notes",x+20,279,rw-40,31,m&&m->beatrice()&&!m->isONNX?tr("完整导出包含 ZIP、封面及参数。"):tr("完整导出包含权重、索引、封面及参数。"),14,palette.muted);
         }
     }
     l.button("commit",x+20,357,rw-40,43,converting?tr("确认转换"):adding?tr("确认导入"):moving?tr("确认移动"):removing?tr("确认删除"):tr("保存资料"),

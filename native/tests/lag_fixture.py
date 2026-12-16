@@ -143,10 +143,7 @@ def inspect(name, log, seconds, limit, block_ms):
         assert summary["resetCount"] == automatic == 0, name
         assert summary["limitMs"] == (3000 if name == "disabled" else limit), name
         assert summary["inputDropped"] == 0, name
-        if name != "catchup":
-            assert summary["dropped"] == 0, name
-        else:
-            assert summary["mainDropped"] > 0 and summary["monitorDropped"] > 0, name
+        assert summary["dropped"] == 0, name  # queued speech survives catch-up
         assert peak_rtf >= 2 and peak_queue >= 350, name
     elif name in ("manual", "open-manual"):
         assert summary["resetVerified"] and not automatic, name

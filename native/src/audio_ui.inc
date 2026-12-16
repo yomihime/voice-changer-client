@@ -43,11 +43,20 @@ void contextLength(bool extra) {
     auto v=client.read();
     std::vector<int> ms=extra?std::vector<int>{0,80,160,340,680,1360,2730,3000,4000,5000,6000,7000,8000,9000,10000}
                               :std::vector<int>{5,10,15,20,25,30,40,50,60,70,80,90,100,120,150,200};
+    if(v.connection.hybridContext) {
+        if(extra && v.connection.hybridWideWindows) ms.assign(vc::hybridWideExtraMs.begin(),vc::hybridWideExtraMs.end());
+        else if(extra) ms.assign(vc::hybridExtraMs.begin(),vc::hybridExtraMs.end());
+        else ms.assign(vc::hybridFadeMs.begin(),vc::hybridFadeMs.end());
+        if(!extra&&!v.connection.hybridWideWindows) ms.erase(std::remove(ms.begin(),ms.end(),80),ms.end());
+        if(!v.connection.hybridLongContext) {
+            ms.erase(std::upper_bound(ms.begin(),ms.end(),extra?640:60),ms.end());
+        }
+    }
     if(!extra && v.connection.backend=="official") ms.insert(ms.begin(),0);
     if(!extra) ms.erase(std::remove_if(ms.begin(),ms.end(),[&](int t){
         return t*48>v.draft.chunk*128;
     }),ms.end());
-    int current=extra?v.draft.extraFrames:v.draft.crossfadeFrames;
+    int current=extra?v.draft.extraFrames:std::min(v.draft.crossfadeFrames,v.draft.chunk*128);
     std::vector<std::string> labels;
     int selected=-1;
     for(int t:ms) {
@@ -95,27 +104,58 @@ void processingPanel(Layout& l,float w,const View& v) {
     row("context.block",x,66,tr("音频分块"),blockLabel(t.chunk),[]{selectSetting(3);},ready&&!client.options.shared);
     if(v.model()&&v.model()->beatrice()) {
         l.text("context.beatrice",x+20,131,side-40,35,
-            v.targetBackend()=="beatrice-open"?beatriceLabel(v.targetBackend())+" / CPU":tr("Beatrice V2 在 CPU 上进行流式推理。"),15,palette.ink,550);
+            v.targetBackend()=="hybrid"?"Beatrice  ·  FP32  ·  "+beatriceDevice(h.inference,h.inference.profile):v.targetBackend()=="beatrice-open"?beatriceLabel(v.targetBackend())+" / CPU":tr("Beatrice V2 在 CPU 上进行流式推理。"),15,palette.ink,550);
         l.text("context.hint",x+20,171,side-40,30,tr("声音断续时，请尝试更长的分块"),14,palette.muted);
         return;
     }
     const bool hybrid=h.backend=="hybrid";
-    row("context.extra",x,125,tr("额外推理"),durationLabel(t.extraFrames),[]{contextLength(true);},ready&&!hybrid&&t.extraFrames>=0);
+    row("context.extra",x,hybrid?116:125,tr("额外推理"),durationLabel(t.extraFrames),[]{contextLength(true);},ready&&(!hybrid||(h.hybridContext&&!client.options.shared))&&t.extraFrames>=0);
     const int overlap=std::min(t.crossfadeFrames,t.chunk*128);
-    row("context.fade",x,184,tr("交叉淡化"),durationLabel(overlap),[]{contextLength(false);},ready&&!hybrid&&t.crossfadeFrames>=0);
+    row("context.fade",x,hybrid?166:184,tr("交叉淡化"),durationLabel(overlap),[]{contextLength(false);},ready&&(!hybrid||h.hybridContext)&&t.crossfadeFrames>=0);
     if(hybrid) {
-        row("context.detector",x,243,tr("音高提取"),t.f0Detector,[]{},false);
-        const bool available=v.model()&&!v.switching()&&v.model()->supportsParameter("rms_mix",h.backend);
+        const auto supports=[&](const char* key){
+            return v.model()&&!v.switching()&&v.model()->supportsParameter(key,h.backend);
+        };
+        if(supports("rmvpe_threshold")) {
+            char text[40];
+            std::snprintf(text,sizeof(text),"RMVPE   %.4g",t.rmvpeThreshold);
+            row("context.threshold",x,216,tr("有声阈值"),text,[value=t.rmvpeThreshold]{
+                const std::vector<double> levels={0.,.01,.02,.03,.04,.05,.075,.1,.15,.2,.25,.3,.4,.5,.6,.7,.8,.9,1.};
+                std::vector<std::string> labels;
+                int selected=-1;
+                for(double level:levels) {
+                    if(std::abs(value-level)<1e-6) selected=int(labels.size());
+                    char label[32];
+                    std::snprintf(label,sizeof(label),"%.3g",level);
+                    labels.push_back(level==.03?std::string(label)+"  ·  "+tr("默认"):label);
+                }
+                menuChoice(std::move(labels),selected,[levels](int i){
+                    edit([&](auto& d){d.rmvpeThreshold=levels.at(i);});
+                });
+            },ready);
+        } else {
+            row("context.detector",x,216,tr("音高提取"),v.model()&&!v.model()->f0?"—":t.f0Detector,[]{},false);
+        }
+        const int mode=t.volumeMode=="sqrt"?1:t.volumeMode=="off"?2:0;
+        const std::vector<std::string> modes={tr("RMS 包络混合"),tr("分块平方根"),tr("关闭")};
+        row("context.volume",x,266,tr("音量处理"),modes[mode],[modes,mode]{
+            menuChoice(modes,mode,[](int i){
+                edit([i](auto& d){d.volumeMode=i==1?"sqrt":i==2?"off":"rms";});
+            });
+        },ready&&supports("volume_mode"));
+        const bool available=mode==0&&supports("rms_mix");
         const int n=int(std::round(t.rmsMixRate*100));
-        l.text("mix.title",x+20,302,124,40,tr("RMS 混合"),16,palette.ink,500);
-        l.text("mix.value",w-136,302,76,40,available?std::to_string(n)+"%":"—",17,palette.ink,550,1);
+        l.text("mix.title",x+20,316,124,40,tr("RMS 混合"),16,palette.ink,500);
+        l.text("mix.value",w-136,316,76,40,available?std::to_string(n)+"%":"—",17,palette.ink,550,1);
         for(int delta:{-1,1}) {
-            l.button(delta<0?"mix.minus":"mix.plus",w-(delta<0?176:60),302,40,40,delta<0?"−":"+",
+            l.button(delta<0?"mix.minus":"mix.plus",w-(delta<0?176:60),316,40,40,delta<0?"−":"+",
                 [n,delta]{edit([=](auto& d){d.rmsMixRate=std::clamp(n+5*delta,0,100)/100.;});},
                 ready&&available&&(client.options.shared||!client.options.target.remote())&&(delta<0?n>0:n<100),Style::Outline,
                 (delta<0?tr("降低"):tr("提高"))+tr("RMS 混合"));
         }
-        l.text("context.device",x+20,368,side-40,32,"Hybrid   /   "+h.device,15,palette.muted,550);
+        l.text("context.device",x+20,368,side-40,32,!h.hybridContext?tr("更新 Hybrid 至 1.7 后可调整衔接"):
+               h.device=="CPU"&&t.extraFrames>=48000?tr("CPU 负载过高时，请缩短额外推理"):
+               client.options.shared?tr("共享模式沿用服务端的额外推理长度"):tr("历史越长，推理负载通常越高。"),14,palette.muted,550);
         return;
     }
     l.box("context.info",x+20,250,side-40,103,palette.subtle,12);

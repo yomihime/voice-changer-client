@@ -47,6 +47,10 @@ class Live(Handler):
         if self.path == PREFIX + "acquire":
             server.acquired += 1
         if f"POST {self.path}" == RESET:
+            # Ensure both 10 ms virtual sinks actually observe the mute, even
+            # on machines where localhost completes in under one period.
+            if server.sent:
+                time.sleep(.035)
             with server.inference_lock:
                 return super().do_GET()
         if f"POST {self.path}" == UPDATE and server.inference_lock.locked():

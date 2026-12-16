@@ -91,7 +91,7 @@ void detailsPanel(Layout& l,float width) {
 void shortcutsPanel(Layout& l,float width) {
     static const auto mods=vc::Hotkeys::choices(true);
     static const auto keys=vc::Hotkeys::choices(false);
-    const auto lang=client.desktop.language;
+    const auto lang=language.load();
     const bool writable=client.hotkeys && client.hotkeys->writable();
     for(int i=0;i<int(overlay.keys.size());++i) {
         const auto id="binding."+std::to_string(i);
@@ -135,7 +135,7 @@ void shortcutsPanel(Layout& l,float width) {
     l.button("keys.save",width-138,486,112,42,tr("保存"),[]{
         auto bindings=overlay.keys;
         for(auto& chord:bindings) if(!HIWORD(chord)) chord=0;
-        overlay.error=client.hotkeys->apply(bindings,client.desktop.language);
+        overlay.error=client.hotkeys->apply(bindings,language.load());
         if(overlay.error.empty()) overlay.dismiss();
     },writable,Style::Primary);
 }
@@ -215,20 +215,33 @@ void preferencesPanel(Layout& l,float w) {
         l.text(id+".label",x+6,175,width-12,33,label,15,selected?palette.accent:palette.ink,selected?650:500,1);
         if(selected) l.icon(id+".check",x+width-28,182,18,tickPath,palette.accent);
     }
-    l.text("pref.language",26,231,178,38,tr("界面语言"),16,palette.ink,550);
+    l.text("pref.accent",26,230,70,38,tr("配色"),16,palette.ink,550);
+    const float step=(w-114)/vc::accentCount;
+    for (int i=0;i<vc::accentCount;++i) {
+        const auto key="accent."+std::to_string(i);
+        const auto title=tr(i==0?"樱花":i==1?"葡萄":i==2?"薄荷":i==3?"晴空":"蜂蜜");
+        const bool chosen=i==client.desktop.accent;
+        float left=96+i*step;
+        l.button(key,left,230,step-8,38,"",[i]{
+            client.desktop.accent=i;
+            requestUpdate();
+        },true,chosen?Style::Soft:Style::Outline,title,chosen);
+        const auto tone=vc::accents[i];
+        l.box(key+".swatch",left+10,241,16,16,rgb(palette.dark?tone.light:tone.base),8);
+        if (chosen) l.box(key+".dot",left+15,246,6,6,palette.paper,3);
+        l.text(key+".name",left+27,230,step-36,38,title,13,chosen?palette.accent:palette.ink,550,1);
+    }
+    l.text("pref.language",26,283,178,38,tr("界面语言"),16,palette.ink,550);
     const bool idle=!client.read().running;
-    l.button("pref.lang",w-286,231,260,38,client.desktop.language==0?"简体中文":client.desktop.language==1?"日本語":"English",[]{
-        menuChoice({"简体中文","日本語","English"},client.desktop.language,
-                   [](int i){setLanguage(client.desktop.language=i);});
-    },idle);
-    l.icon("pref.lang.arrow",w-56,241,18,downPath,palette.muted);
-    l.text("pref.close",26,283,w-324,38,tr("关闭窗口时"),16,palette.ink,550);
-    l.button("pref.action",w-286,283,260,38,closeChoices().at(static_cast<int>(client.desktop.closeAction)),
+    l.button("pref.lang",w-286,283,260,38,languageChoices().at(client.desktop.language),chooseLanguage,idle);
+    l.icon("pref.lang.arrow",w-56,293,18,downPath,palette.muted);
+    l.text("pref.close",26,335,w-324,38,tr("关闭窗口时"),16,palette.ink,550);
+    l.button("pref.action",w-286,335,260,38,closeChoices().at(static_cast<int>(client.desktop.closeAction)),
              chooseCloseAction,bool(client.tray));
-    l.icon("pref.action.arrow",w-56,293,18,downPath,palette.muted);
-    l.box("pref.rule",26,341,w-52,1,palette.line);
-    l.button("pref.server",26,360,275,42,tr("服务器与音频设备"),[]{overlay.begin(Panel::Server);},idle,Style::Outline);
-    l.button("pref.done",w-138,360,112,42,tr("完成"),[]{overlay.dismiss();},true,Style::Primary);
+    l.icon("pref.action.arrow",w-56,345,18,downPath,palette.muted);
+    l.box("pref.rule",26,393,w-52,1,palette.line);
+    l.button("pref.server",26,412,275,42,tr("服务器与音频设备"),[]{overlay.begin(Panel::Server);},idle,Style::Outline);
+    l.button("pref.done",w-138,412,112,42,tr("完成"),[]{overlay.dismiss();},true,Style::Primary);
 }
 
 void modal(eui::Ui& ui,const eui::Screen& screen,float scale) {
@@ -237,7 +250,7 @@ void modal(eui::Ui& ui,const eui::Screen& screen,float scale) {
     const bool server=overlay.panel==Panel::Server;
     const bool inference=overlay.panel==Panel::Inference;
     const bool embedding=overlay.panel==Panel::Embedder;
-    const float w=inference?700.f:server?664.f:embedding?570.f:about?674.f:close?508.f:keys?646.f:550.f,h=inference?inferenceHeight():server?576.f:embedding?405.f:about?562.f:close?380.f:keys?548.f:430.f;
+    const float w=inference?700.f:server?664.f:embedding?570.f:about?674.f:close?508.f:keys?646.f:550.f,h=inference?inferenceHeight():server?576.f:embedding?405.f:about?562.f:close?380.f:keys?548.f:preferences?482.f:430.f;
     const auto title=tr(inference?"推理设置":server?"服务器与音频设备":preferences?"客户端设置":embedding?"嵌入器覆盖":about?"关于与许可证":close?"关闭 Voice Changer":keys?"全局快捷键":"编辑模型资料");
     ui.stack("modal").stackingContext().focusScope().zIndex(50).size(screen.width,screen.height)
         .accessible(eui::AccessibleRole::Dialog,title).onDismiss([]{overlay.dismiss();}).content([&]{
@@ -303,22 +316,24 @@ void dropdown(eui::Ui& ui,const eui::Screen& screen,float s) {
             }).build();
         for(int j=0;j<m.visible;++j) {
             const int i=m.first+j;
-            const bool selected=i==m.selected;
+            const bool disabled=m.disabled(i);
+            const bool selected=i==m.selected && !disabled;
             const auto id="option."+std::to_string(i);
             const float top=6+j*row,w=width-(paged?18:12);
             auto b=ui.rect(id);
             b.position(x+6*s,y+top*s).size(w*s,(row-2)*s).radius(9*s)
-                .states(selected?palette.tint:palette.paper,palette.hover,palette.pressed)
+                .states(selected?palette.tint:palette.paper,disabled?palette.paper:palette.hover,disabled?palette.paper:palette.pressed)
                 .accessible(eui::AccessibleRole::ListItem,m.items[i]).accessibleSelected(selected)
-                .onClick([i]{overlay.choose(i);}).focusable(false).tabStop(false).cursor(eui::CursorShape::Hand);
-            if(m.current==i && !selected) b.border(s,rgb(0x47abbe));
+                .focusable(false).tabStop(false);
+            if (!disabled) b.onClick([i]{overlay.choose(i);}).cursor(eui::CursorShape::Hand);
+            if(m.current==i && !selected) b.border(s,disabled?palette.line:palette.accent);
             b.build();
             if(m.models) {
-                const auto& model=m.models->models.at(i);
+                const auto& model=m.voices.at(i);
                 l.box(id+".badge",16,top+11,53,32,selected?palette.paper:palette.subtle,8);
                 l.text(id+".slot",16,top+11,53,32,"#"+std::to_string(model.slot),14,palette.accent,600,1);
-                l.text(id+".name",81,top+3,w-113,26,model.name.empty()?model.modelFile:model.name,16,selected?palette.accent:palette.ink,600);
-                l.text(id+".format",81,top+28,w-113,21,modelFormat(model),13,palette.muted);
+                l.text(id+".name",81,top+3,w-113,26,model.name,16,disabled?palette.muted:selected?palette.accent:palette.ink,600);
+                l.text(id+".format",81,top+28,w-113,21,model.format,13,disabled?palette.red:palette.muted);
             } else l.text(id+".name",18,top,w-45,row-2,m.items[i],15,selected?palette.accent:palette.ink,selected?620:450);
             if(selected) l.icon(id+".tick",w-23,top+row/2-11,20,tickPath,palette.accent);
         }

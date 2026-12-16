@@ -35,6 +35,10 @@ std::string ovCardLabel(const vc::Inference& plan,int card) {
     return ovLabel(card)+(it==plan.openvinoDevices.end() || it->second.empty()?"":"   ·   "+it->second);
 }
 
+const std::array<Route,4> npuRoutes{{{"n","c","c"},{"c","n","c"},{"c","c","n"},{"n","n","n"}}};
+const std::array<Route,4> rocmRoutes{{{"r","o","o"},{"o","r","o"},{"o","o","r"},{"r","r","r"}}};
+bool hasRocm(const Route& route) {return std::find(route.begin(),route.end(),"r")!=route.end();}
+bool hasNpu(const Route& route) {return std::find(route.begin(),route.end(),"n")!=route.end();}
 constexpr std::array<const char*,4> ovPresets{"ov-f32","ov-cpu-f32","ov-balanced","ov-f16"};
 Route ovRoute(int card,const std::string& id) {
     const std::string token="v"+std::to_string(card)+(id=="ov-f32" || id=="ov-cpu-f32"?"a":"h");
@@ -70,13 +74,15 @@ std::string routeSummary(const Route& route) {
     for (const auto& token:route) {
         if (!text.empty()) text+="  /  ";
         const int id=vc::cudaIndex(token);
-        text+=id>=0?gpuLabel(id):vc::ovIndex(token)>=0?"OV."+std::to_string(vc::ovIndex(token)):token=="o"?"ORT":"CPU";
+        text+=id>=0?gpuLabel(id):vc::ovIndex(token)>=0?"OV."+std::to_string(vc::ovIndex(token)):token=="r"?"ROCm":token=="n"?"NPU":token=="o"?"ORT":"CPU";
     }
     return text;
 }
 std::string presetLabel(const std::string& id) {
     const auto route=vc::hybridRoute(id);
     if (!route) return "—";
+    if (hasRocm(*route)) return tr("ROCm · 实验性")+" · "+routeSummary(*route);
+    if (hasNpu(*route)) return tr("NPU · 实验性")+" · "+routeSummary(*route);
     const int ov=firstOv(*route);
     if (ov>=0) {
         for (auto id:ovPresets) if (ovRoute(ov,id)==*route) return ovLabel(ov)+" · "+ovTier(id);
@@ -90,6 +96,7 @@ std::string presetLabel(const std::string& id) {
 }
 
 std::string stagePrecision(const std::string& token) {
+    if (token=="n") return tr("自动");
     if (vc::ovIndex(token)>=0) return token.back()=='h'?"FP16":"FP32";
     switch(token.back()) {
     case 'e': return "FP16";
@@ -116,6 +123,8 @@ void addChoice(Choices& choices,const std::string& value) {
 std::array<Choices,3> optionsFor(const vc::Inference& plan,bool shared) {
     auto options=plan.stageOptions;
     if (shared && plan.sharedProfiles.empty()) return {};
+    if (shared) for (auto& stage:options)
+        stage.erase(std::remove_if(stage.begin(),stage.end(),[](const auto& t){return t=="n" || t=="r";}),stage.end());
     for (const auto& id:plan.profiles) if (plan.blocked(id,shared)==Block::None) {
         const auto route=vc::hybridRoute(id);
         if (route) for (int i=0;i<3;++i) addChoice(options[i],(*route)[i]);
@@ -143,6 +152,8 @@ void stageControls(Layout& l,float w,const vc::Inference& plan,const std::array<
         const auto token=overlay.stages[i];
         const auto device=[](const std::string& t){return t.size()>1?t.substr(0,t.size()-1):t;};
         const auto name=[&](const std::string& t)->std::string {
+            if (t=="r") return tr("ROCm · 实验性");
+            if (t=="n") return tr("NPU · 实验性");
             if (t=="c") return "CPU · OpenVINO";
             if (t=="o") return "CPU · ONNX Runtime";
             if (vc::ovIndex(t)>=0) return ovCardLabel(plan,vc::ovIndex(t));
@@ -188,9 +199,10 @@ void stageControls(Layout& l,float w,const vc::Inference& plan,const std::array<
 }
 
 void inferenceButton(Layout& l,float x,float y,float w,const View& v) {
-    const auto& saved=client.desktop.hybridProfile;
+    const auto& saved=v.connection.inference.beatrice?client.desktop.beatriceProfile:client.desktop.hybridProfile;
     const auto& plan=v.connection.inference;
-    const auto name=v.running?presetLabel(plan.profile):saved.empty()?tr("跟随服务端"):presetLabel(saved);
+    const auto name=plan.beatrice?beatriceDevice(plan,v.running?plan.profile:saved.empty()?plan.defaultProfile:saved):
+        v.running?presetLabel(plan.profile):saved.empty()?tr("跟随服务端"):presetLabel(saved);
     l.button("inference.open",x,y,w,35,"",[]{overlay.begin(Panel::Inference);},!v.running,
         v.running?Style::Outline:Style::Soft,tr("推理设置")+" · "+name);
     l.text("inference.open.name",x+12,y,w-38,35,tr("推理设置")+"   ·   "+name,14,
@@ -205,13 +217,54 @@ void inferencePanel(Layout& l,float w) {
     const auto& plan=v.connection.inference;
     const bool shared=client.options.shared;
     const auto& selected=overlay.profile;
+    if (plan.beatrice) {
+        const auto& id=selected.empty()?plan.defaultProfile:selected;
+        const bool valid=plan.blocked(id,shared)==Block::None;
+        l.text("inference.current",200,18,w-277,40,tr("已确认")+"   "+beatriceDevice(plan,plan.profile),14,palette.green,600,2);
+        l.text("bea.title",26,78,w-52,34,"Beatrice V2   ·   FP32",19,palette.ink,650);
+        l.text("bea.label",26,133,150,39,tr("推理设备"),15,palette.muted);
+        Choices ids{""},names{tr("服务端默认")+"  ·  "+beatriceDevice(plan,plan.defaultProfile)};
+        for (const auto& option:plan.profiles) if (plan.blocked(option,false)==Block::None) {
+            ids.push_back(option);
+            const auto route=*vc::hybridRoute(option);
+            const int ov=firstOv(route), cuda=singleGPU(route);
+            names.push_back(ov>=0?ovCardLabel(plan,ov):cuda>=0?cardLabel(plan,cuda):beatriceDevice(plan,option));
+        }
+        const auto it=std::find(ids.begin(),ids.end(),selected);
+        inferencePicker(l,"bea.device",178,133,w-204,tr("推理设备"),it==ids.end()?"—":names[it-ids.begin()],
+            names,it==ids.end()?-1:int(it-ids.begin()),[ids](int i){overlay.profile=ids.at(i);});
+        const auto route=vc::hybridRoute(id);
+        l.text("bea.note",26,202,w-52,52,route && firstOv(*route)>=0?
+            tr("首次使用 GPU 需编译模型，可能需要几十秒。发声相位由 CPU 计算。"):id=="cpu"?
+            tr("OpenVINO 负责推理，CPU 使用双精度计算发声相位。"):
+            tr("仅列出服务端已安装且允许使用的推理方式。"),15,palette.muted);
+        l.text("bea.scope",26,258,w-52,44,tr("Beatrice 使用独占会话，设备选择与 RVC 分开保存。"),
+            14,shared?palette.red:palette.muted);
+        l.box("inference.rule",26,342,w-52,1,palette.line);
+        l.text("bea.selected",26,354,w-199,30,tr("所选方案")+"   "+beatriceDevice(plan,id),15,valid?palette.accent:palette.red,600);
+        l.text("bea.save",26,383,w-199,34,client.prefs && client.prefs->status()==vc::Preferences::Status::ReadOnly?
+            tr("仅此窗口生效，下次开始转换时使用"):tr("保存在本机，下次开始变声或文件转换时生效"),13,palette.muted);
+        l.button("inference.save",w-164,364,138,45,tr("确认选择"),[]{
+            const auto now=client.read();
+            const auto& p=now.connection.inference;
+            if (now.running || !p.beatrice || p.blocked(overlay.profile.empty()?p.defaultProfile:overlay.profile,client.options.shared)!=Block::None) return;
+            client.desktop.beatriceProfile=overlay.profile;
+            client.captureSettings();
+            overlay.dismiss();
+        },!v.running && valid,Style::Primary);
+        return;
+    }
     const auto& stages=overlay.stages;
     const auto base=plan.defaultProfile.empty()?plan.profile:plan.defaultProfile;
     const auto blocked=selected.empty()?Block::None:plan.blocked(selected,shared);
     const bool follow=selected.empty();
     const int gpu=singleGPU(stages);
     const int ov=firstOv(stages);
-    const bool cpu=ov<0 && std::none_of(stages.begin(),stages.end(),[](const auto& t){return vc::cudaIndex(t)>=0;});
+    const bool npu=hasNpu(stages);
+    const bool rocm=hasRocm(stages);
+    const bool experimental=npu || rocm;
+    const auto& experimentalRoutes=rocm?rocmRoutes:npuRoutes;
+    const bool cpu=!experimental && ov<0 && std::none_of(stages.begin(),stages.end(),[](const auto& t){return vc::cudaIndex(t)>=0;});
     const auto preset=vc::profileId(onCard(stages,0));
     auto allowed=[&](const Route& route){return plan.blocked(vc::profileId(route),shared)==Block::None;};
     auto preferredOv=[&](int card) {
@@ -238,13 +291,16 @@ void inferencePanel(Layout& l,float w) {
     l.text("inference.current",200,18,w-277,40,tr("已确认")+"   "+presetLabel(plan.profile),14,palette.green,600,2);
 
     // The current draft is independent of the server profile until the next session.
-    const float col=(w-84)/5;
+    const bool showRocm=rocm || std::any_of(plan.stageOptions.begin(),plan.stageOptions.end(),[](const auto& choices) {
+        return std::find(choices.begin(),choices.end(),"r")!=choices.end();
+    });
+    const float col=showRocm?(w-92)/6:(w-84)/5;
     auto mode=[&](int i,const std::string& key,const std::string& title,bool chosen,bool enabled,Action action) {
         const float x=26+(col+8)*i;
         l.button(key,x,68,col,42,title,action,enabled,chosen&&enabled?Style::Soft:Style::Outline,title,chosen&&enabled);
         if (chosen && enabled) l.box(key+".selected",x+20,107,col-40,3,palette.accent,1.5f);
     };
-    mode(0,"inference.follow",tr("跟随服务端"),follow,true,[base]{
+    mode(0,"inference.follow",tr("服务端默认"),follow,true,[base]{
         overlay.profile.clear();
         overlay.stages=vc::hybridRoute(base).value_or(Route{"c","c","c"});
     });
@@ -256,15 +312,25 @@ void inferencePanel(Layout& l,float w) {
         }
     }
     mode(1,"inference.cuda","CUDA",!follow&&gpu>=0,preferred>=0,[cudaChoice]{chooseRoute(cudaChoice);});
-    const auto ovChoice=ov>=0 && allowed(stages)?stages:ovCards.empty()?Route{}:preferredOv(ovCards.front());
-    mode(2,"inference.ov","OpenVINO",!follow&&ov>=0,!ovChoice[0].empty(),[ovChoice]{chooseRoute(ovChoice);});
+    const auto ovChoice=!experimental && ov>=0 && allowed(stages)?stages:ovCards.empty()?Route{}:preferredOv(ovCards.front());
+    mode(2,"inference.ov","OpenVINO",!follow&&!experimental&&ov>=0,!ovChoice[0].empty(),[ovChoice]{chooseRoute(ovChoice);});
     mode(3,"inference.cpu","CPU",!follow&&cpu,cpuChoice!=cpuPresets.end(),
         [id=cpuChoice!=cpuPresets.end()?*cpuChoice:"cpu",keep=cpu && allowed(stages)]{
             chooseRoute(keep?overlay.stages:*vc::hybridRoute(id));
         });
-    mode(4,"inference.npu",tr("NPU · 未验证"),false,false,[]{});
+    auto firstNpu=std::find_if(npuRoutes.begin(),npuRoutes.end(),allowed);
+    mode(4,"inference.npu",tr("NPU 实验性"),!follow&&npu&&!rocm,firstNpu!=npuRoutes.end(),
+         [firstNpu]{if(firstNpu!=npuRoutes.end()) chooseRoute(*firstNpu);});
 
-    if (ov>=0) {
+    if (showRocm) {
+        const auto first=std::find_if(rocmRoutes.begin(),rocmRoutes.end(),allowed);
+        mode(5,"inference.rocm",tr("ROCm 实验性"),!follow&&rocm,first!=rocmRoutes.end(),
+             [first]{if(first!=rocmRoutes.end()) chooseRoute(*first);});
+    }
+    if (experimental) {
+        l.text("experimental.device",26,126,174,39,rocm?"ROCm · MIGraphX":"OpenVINO · NPU",15,palette.ink,600);
+        l.text("experimental.route",200,126,w-226,39,routeSummary(stages),15,palette.muted,550,2);
+    } else if (ov>=0) {
         Choices names;
         std::vector<Route> routes;
         int index=-1;
@@ -299,20 +365,20 @@ void inferencePanel(Layout& l,float w) {
     const bool warm=std::find(plan.warmProfiles.begin(),plan.warmProfiles.end(),effective)!=plan.warmProfiles.end();
     const auto status=blocked!=Block::None?routeReason(blocked):warm?tr("已加载"):
         shared && !follow?tr("尚未预热，可能需要等待服务端空闲"):"";
-    const auto group=cpu?tr("CPU 模式"):ov<0&&gpu<0&&preferred>=0?gpuLabel(preferred)+" · "+tr("质量预设"):tr("质量预设");
+    const auto group=rocm?tr("ROCm · 实验性"):npu?tr("NPU · 实验性"):cpu?tr("CPU 模式"):ov<0&&gpu<0&&preferred>=0?gpuLabel(preferred)+" · "+tr("质量预设"):tr("质量预设");
     l.text("inference.tiers",26,176,202,32,group,16,palette.ink,650);
     l.text("inference.status",224,176,w-250,32,status,13,blocked!=Block::None?palette.red:warm?palette.green:palette.muted,500,2);
-    const int count=ov>=0?4:cpu?3:5;
+    const int count=experimental||ov>=0?4:cpu?3:5;
     const float cell=(w-52-8*(count-1))/count;
     for (int i=0;i<count;++i) {
-        const std::string id=ov>=0?ovPresets[i]:cpu?cpuPresets[i]:cudaPresets[i];
-        const auto route=ov>=0?ovRoute(ov,id):onCard(*vc::hybridRoute(id),gpu>=0?gpu:std::max(0,preferred));
+        const std::string id=experimental?vc::profileId(experimentalRoutes[i]):ov>=0?ovPresets[i]:cpu?cpuPresets[i]:cudaPresets[i];
+        const auto route=experimental?experimentalRoutes[i]:ov>=0?ovRoute(ov,id):onCard(*vc::hybridRoute(id),gpu>=0?gpu:std::max(0,preferred));
         const auto key="preset."+id;
         const bool chosen=route==stages;
         const auto why=plan.blocked(vc::profileId(route),shared);
         const bool enabled=why==Block::None;
         const float x=26+(cell+8)*i;
-        const auto caption=ov>=0?ovTier(id):tierLabel(id);
+        const auto caption=experimental?tr(i==0?"内容特征":i==1?"音高检测":i==2?"解码器":"全部阶段"):ov>=0?ovTier(id):tierLabel(id);
         const auto note=!enabled?routeReason(why):chosen?(follow?tr("服务端默认"):tr("已选择")):(id=="cuda-all-d" || id=="ov-balanced" || (id=="ov-cpu-f32" && !allowed(ovRoute(ov,"ov-balanced"))))?tr("推荐"):"";
         l.button(key,x,214,cell,59,"",[route]{chooseRoute(route);},enabled,
             chosen&&enabled?Style::Soft:Style::Outline,caption+" "+note,chosen&&enabled);
@@ -349,7 +415,7 @@ void inferenceStrip(Layout& l,float w,const View& v) {
     const auto& h=v.connection;
     const auto& p=v.progress;
     const bool running=v.streaming && p.phase=="running" && !v.commandPending && !p.passthrough;
-    const auto& saved=client.desktop.hybridProfile;
+    const auto& saved=h.inference.beatrice?client.desktop.beatriceProfile:client.desktop.hybridProfile;
     const auto& load=h.load;
     const auto number=[](double n,const char* unit) {
         return n<0?std::string("—"):std::to_string(static_cast<int>(std::round(n)))+unit;
@@ -360,21 +426,35 @@ void inferenceStrip(Layout& l,float w,const View& v) {
         l.ui.image("voice.cover").stream(v.liveImage).position(l.left+12*l.s,l.top+9*l.s)
             .size(51*l.s,51*l.s).cover().radius(10*l.s).build();
     else l.icon("voice.wave",23,20,29,"M3 10v4 M7.5 6v12 M12 3v18 M16.5 8v8 M21 10v4",palette.accent);
-    const float split=w-502;
-    l.text("voice.name",74,7,split-84,29,h.modelName.empty()?"#"+std::to_string(h.slot):h.modelName,17,palette.ink,650);
+    const bool hybrid=h.backend=="hybrid";
+    const bool loadVisible=load.cpu>=0 || load.gpu>=0 || load.memory>=0 || load.vram>=0;
+    const float split=w-(loadVisible?516:330);
+    l.text("voice.name",74,7,split-84,29,h.slot<0?tr("暂无可选模型"):h.modelName.empty()?"#"+std::to_string(h.slot):h.modelName,17,palette.ink,650);
     const auto& base=h.inference.defaultProfile;
-    const auto current=v.running && p.phase!="connecting"?tr("已确认")+"  "+presetLabel(h.inference.profile):
+    const auto current=!hybrid?(vc::isBeatriceBackend(h.backend)?"Beatrice V2":h.backend=="official"?"Official":"Legacy")+std::string("   ·   ")+h.device:
+        h.inference.beatrice?"Beatrice  ·  "+beatriceDevice(h.inference,v.running?h.inference.profile:saved.empty()?base:saved):
+        v.running && p.phase!="connecting"?presetLabel(h.inference.profile):
         saved.empty()?tr("跟随服务端")+"  ·  "+presetLabel(base.empty()?h.inference.profile:base):
         tr("所选方案")+"  "+presetLabel(saved);
     l.text("voice.profile",74,35,split-82,25,current,13,palette.accent,550);
     l.box("voice.rule",split,12,1,45,palette.line);
-    l.text("voice.compute",split+13,7,210,27,tr("本次推理")+"  "+number(running?p.server.processing:-1," ms")+
-        "  ·  RTF "+rtfText(running?p.server.rtf:-1),13,running&&p.server.rtf>1?palette.red:palette.ink,600);
-    l.text("voice.queue",split+13,34,210,26,tr("推理排队")+"  "+number(running?p.server.workerQueue:-1," ms")+
-        (load.capacity>0?"    "+tr("共享")+" "+std::to_string(load.active)+"/"+std::to_string(load.capacity):""),13,palette.muted);
-    l.text("voice.usage",split+224,7,192,27,tr("服务端")+"  CPU "+number(load.cpu,"%")+"  GPU "+number(load.gpu,"%"),13,palette.ink,600);
-    l.text("voice.memory",split+224,34,192,26,tr("可用")+"  RAM "+number(load.memory<0?-1:load.memory/1024,"G")+
-        "  VRAM "+number(load.vram<0?-1:load.vram/1024,"G"),13,palette.muted);
-    l.button("inference.open",w-94,15,84,38,tr("推理设置"),[]{overlay.begin(Panel::Inference);},!v.running,
-        v.running?Style::Outline:Style::Soft);
+    if (running) {
+        l.text("voice.compute",split+13,7,196,27,tr("本次推理")+"  "+number(p.server.processing," ms")+
+            "  ·  RTF "+rtfText(p.server.rtf),13,p.server.rtf>1?palette.red:palette.ink,600);
+        l.text("voice.queue",split+13,34,196,26,tr("推理排队")+"  "+number(p.server.workerQueue," ms")+
+            (load.capacity>0?"    "+tr("共享")+" "+std::to_string(load.active)+"/"+std::to_string(load.capacity):""),13,palette.muted);
+    } else {
+        l.text("voice.state",split+12,7,188,27,stateText(v),15,h.ready?palette.green:palette.muted,600);
+        l.text("voice.engine",split+12,34,188,26,hybrid?"RVC Hybrid":tr("音频分块")+"   "+blockLabel(h.tuning.chunk),13,palette.muted);
+    }
+    if (loadVisible) {
+        l.box("voice.separator",split+207,12,1,45,palette.line);
+        l.text("voice.usage",split+218,7,184,27,"CPU "+number(load.cpu,"%")+"  GPU "+number(load.gpu,"%"),13,palette.ink,600);
+        l.text("voice.memory",split+218,34,184,26,tr("可用")+"  RAM "+number(load.memory<0?-1:load.memory/1024,"G")+
+            "  VRAM "+number(load.vram<0?-1:load.vram/1024,"G"),13,palette.muted);
+    }
+    l.button("voice.settings",w-108,hybrid?3:14,98,hybrid?30:40,tr("模型设置"),[]{client.settings();},
+        !v.running || v.streaming,Style::Soft);
+    if (hybrid) l.button("inference.open",w-108,36,98,30,tr("推理设置"),[]{overlay.begin(Panel::Inference);},
+                         !v.running,Style::Outline);
 }

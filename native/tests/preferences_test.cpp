@@ -1,4 +1,5 @@
 #include "preferences.hpp"
+#include "desktop.hpp"
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -62,7 +63,7 @@ int main() {
         CHECK(fs::create_directory(root));
         const auto dir=root/"config";
         Options o;
-        for (const char* id:{"cuda-all","cuda-all-e","cuda-all-d","cuda-all-f","cuda-all-g","mix-g1e-c-g0d","mix-o-g15f-g10d",""}) {
+        for (const char* id:{"cuda-all","cuda-all-e","cuda-all-d","cuda-all-f","cuda-all-g","mix-g1e-c-g0d","mix-o-g15f-g10d","mix-n-n-n","mix-n-c-c",""}) {
             const auto isolated=root/"tiers";
             {
                 Preferences prefs(isolated);
@@ -95,8 +96,14 @@ int main() {
             Preferences p(root);
             auto d=p.load(o);
             CHECK(d.port==18888 && d.closeAction==CloseAction::Ask && d.theme==ThemeMode::System);
+            CHECK(d.language==desktop::systemLanguage);
+            CHECK(desktop::displayLanguage(d.language,0x0804)==0 && desktop::displayLanguage(3,0x0404)==0);
+            CHECK(desktop::displayLanguage(3,0x0409)==2 && desktop::displayLanguage(3,0x0411)==1);
+            CHECK(desktop::displayLanguage(3,0x040c)==1 && desktop::displayLanguage(0,0x0409)==0);
             d.theme=ThemeMode::Dark;
+            d.accent=4;
             d.hybridProfile="cuda-f0";
+            d.beatriceProfile="ort";
             d.closeAction=CloseAction::Tray;
             CHECK(o.autoClear && o.bufferLimitMs==600);
             o.autoClear=false;
@@ -123,8 +130,8 @@ int main() {
         {
             Preferences p(root);
             auto d=p.load(fresh);
-            CHECK(d.closeAction==CloseAction::Tray && d.theme==ThemeMode::Dark);
-            CHECK(d.hybridProfile=="cuda-f0");
+            CHECK(d.closeAction==CloseAction::Tray && d.theme==ThemeMode::Dark && d.accent==4);
+            CHECK(d.hybridProfile=="cuda-f0" && d.beatriceProfile=="ort");
             CHECK(d.port==19489 && d.bounds.x==-100 && d.page==1 && d.bounds.height==650);
             CHECK(fresh.source.empty() && fresh.input==o.input && fresh.dry && fresh.monitorGain==10 && fresh.inGain==10);
             CHECK(fresh.output==o.output && fresh.monitor==o.monitor);
@@ -192,6 +199,46 @@ int main() {
             beatrice.tuning.chunk=60;
             auto experimental=p.recall(d.port,beatrice);
             CHECK(experimental.speaker==1 && experimental.chunk==60);
+            auto onnxVoice=beatrice;
+            onnxVoice.backend="hybrid";
+            auto& plan=onnxVoice.inference;
+            plan.beatrice=true;
+            plan.policy="333";
+            plan.cuda=true;
+            plan.profiles={"ort","cuda-all","cuda-all-d","mix-g1a-g1a-g1a"};
+            CHECK(plan.blocked("cpu",false)==Inference::Block::Missing);
+            plan.profiles.push_back("cpu");
+            plan.profiles.push_back("mix-v2a-v2a-v2a");
+            plan.profiles.push_back("mix-v2a-v2a-v0a");
+            plan.profiles.push_back("mix-v2h-v2h-v2h");
+            CHECK(plan.blocked("mix-v2a-v2a-v2a",false)==Inference::Block::Missing);
+            plan.openvinoDevices.emplace(2,"UHD");
+            CHECK(plan.blocked("mix-v2a-v2a-v2a",false)==Inference::Block::None);
+            CHECK(plan.blocked("mix-v2a-v2a-v2a",true)==Inference::Block::Shared);
+            CHECK(plan.blocked("mix-v2a-v2a-v0a",false)==Inference::Block::Missing);
+            CHECK(plan.blocked("mix-v2h-v2h-v2h",false)==Inference::Block::Missing);
+            CHECK(plan.blocked("cpu",false)==Inference::Block::None);
+            CHECK(plan.blocked("cpu",true)==Inference::Block::Shared);
+            plan.policy="323";
+            CHECK(plan.blocked("cpu",false)==Inference::Block::Policy);
+            plan.policy="333";
+            CHECK(plan.blocked("ort",false)==Inference::Block::None);
+            CHECK(plan.blocked("cuda-all",false)==Inference::Block::None);
+            CHECK(plan.blocked("mix-g1a-g1a-g1a",false)==Inference::Block::None);
+            CHECK(plan.blocked("cuda-all-d",false)!=Inference::Block::None);
+            CHECK(plan.blocked("ort",true)==Inference::Block::Shared);
+            model.descriptor.backends.push_back("hybrid");
+            CHECK(!model.supportsBackend("hybrid"));
+            model.hybridBeatrice=true;
+            CHECK(model.supportsBackend("hybrid"));
+            onnxVoice.tuning.speaker=1;
+            onnxVoice.tuning.chunk=30;
+            p.remember(d.port,onnxVoice);
+            onnxVoice.tuning.chunk=60;
+            CHECK(p.recall(d.port,onnxVoice).chunk==30);
+            model.beatriceBlockMs=160;
+            CHECK(p.recall(d.port,onnxVoice).chunk==60);
+            model.beatriceBlockMs=0;
             model.speakers.pop_back();
             CHECK(p.recall(d.port,beatrice).speaker==0);
             auto hybrid=h;
@@ -199,17 +246,42 @@ int main() {
             auto slots=std::make_shared<Catalog>();
             slots->models={{10,48000,"sample_voice","","sample_voice.onnx","sample_voice.index",true,true}};
             auto& onnx=slots->models.front();
-            onnx.descriptor={"RVC","onnx","v2.0","fp32",{"hybrid"},{"pitch","speaker","index","protect","rms_mix"}};
+            onnx.descriptor={"RVC","onnx","v2.0","fp32",{"hybrid"},{"pitch","speaker","index","protect","rms_mix","volume_mode","rmvpe_threshold"}};
             onnx.speakers={"A","B"};
             hybrid.catalog=slots;
             hybrid.slot=10;
             hybrid.tuning.speaker=1;
             hybrid.tuning.rmsMixRate=0.35;
+            hybrid.tuning.volumeMode="sqrt";
+            hybrid.tuning.rmvpeThreshold=.15;
+            hybrid.hybridContext=true;
+            hybrid.tuning.extraFrames=15360;
+            hybrid.tuning.crossfadeFrames=1440;
             p.remember(d.port,hybrid);
             hybrid.tuning.speaker=0;
             hybrid.tuning.rmsMixRate=1;
+            hybrid.tuning.volumeMode="rms";
+            hybrid.tuning.rmvpeThreshold=.03;
+            hybrid.tuning.extraFrames=7680;
+            hybrid.tuning.crossfadeFrames=2400;
             auto recalled=p.recall(d.port,hybrid);
             CHECK(recalled.speaker==1 && recalled.rmsMixRate==0.35);
+            CHECK(recalled.volumeMode=="sqrt" && recalled.rmvpeThreshold==.15);
+            CHECK(recalled.extraFrames==15360 && recalled.crossfadeFrames==1440);
+            hybrid.hybridLongContext=true;
+            hybrid.hybridWideWindows=true;
+            hybrid.tuning.extraFrames=480000;
+            hybrid.tuning.crossfadeFrames=4080;
+            hybrid.tuning.chunk=375;
+            p.remember(d.port,hybrid);
+            hybrid.tuning.chunk=75;
+            hybrid.tuning.extraFrames=7680;
+            recalled=p.recall(d.port,hybrid);
+            CHECK(recalled.extraFrames==480000 && recalled.chunk==375);
+            hybrid.hybridWideWindows=false;
+            CHECK(p.recall(d.port,hybrid).extraFrames==7680 && p.recall(d.port,hybrid).chunk==75);
+            hybrid.hybridContext=false;
+            CHECK(p.recall(d.port,hybrid).extraFrames==7680);
             onnx.descriptor.parameters={"pitch"};
             recalled=p.recall(d.port,hybrid);
             CHECK(recalled.speaker==0 && recalled.rmsMixRate==1);

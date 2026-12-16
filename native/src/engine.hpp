@@ -64,6 +64,8 @@ public:
     // After closing the monitor, suspend its producer until the next render
     // can discard the old queue. Capture and main playback remain live.
     void detachMonitor() noexcept;
+    // Worker only. Never mute an active callback or discard queued speech.
+    bool requestQuietReset() noexcept;
     void setGains(float input, float main, float monitor) noexcept;
     EngineStats stats() const noexcept;
 

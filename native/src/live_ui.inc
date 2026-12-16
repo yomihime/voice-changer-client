@@ -106,7 +106,7 @@ void liveBar(Layout& l,float w,const View& v) {
     const auto last=c.recorder.lastFile();
     const auto failure=c.recorder.error();
     const int copying=c.exportStatus.load();
-    const auto keys=c.hotkeys?c.hotkeys->error(c.desktop.language):std::string{};
+    const auto keys=c.hotkeys?c.hotkeys->error(language.load()):std::string{};
     const float keyWidth=134,recordWidth=144,passWidth=156;
     l.button("pass",0,0,passWidth,40,dry?tr("恢复变声"):tr("主输出原声直通"),
              []{dispatch(vc::HotAction::Bypass);},v.adjustable(),dry?Style::Danger:Style::Outline);
