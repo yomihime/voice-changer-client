@@ -30,36 +30,85 @@ const std::vector<std::string>& noticeLines(int index) {
 }
 
 void aboutPanel(Layout& l,float w) {
-    auto v=client.read();
-    const auto& h=v.connection;
-    l.box("info.hero",24,68,w-48,88,navy,12);
+    static const auto version=product::appVersion(desktop::imageDirectory(),"client");
+    l.box("info.hero",24,65,w-48,86,navy,12);
     if(overlay.aboutLogo) l.ui.image("info.logo").stream(overlay.aboutLogo)
-        .position(l.left+40*l.s,l.top+82*l.s).size(60*l.s,60*l.s).contain().build();
-    l.text("info.brand",112,77,w-155,32,"Voice Changer   /   Native",20,mint,700);
-    std::string connection=h.instance.empty()?tr("未连接服务"):h.backend+"   "+h.device;
-    l.text("info.runtime",112,111,w-155,30,"Windows x64   ·   WASAPI   ·   Host API v1   ·   "+connection,13,white);
+        .position(l.left+40*l.s,l.top+78*l.s).size(60*l.s,60*l.s).contain().build();
+    l.text("info.brand",112,74,w-156,32,"Voice Changer Client",21,mint,700);
+    l.text("info.runtime",112,108,w-150,28,(version.empty()?tr("开发版"):"v"+version)+"   ·   Windows x64   ·   WASAPI",14,white);
+    const std::string tabs[]={tr("产品信息"),tr("许可协议"),tr("第三方组件")};
+    for(int i=0;i<3;++i) {
+        const bool current=overlay.infoTab==i;
+        l.button("info.tab."+std::to_string(i),24+i*212.f,162,202,36,tabs[i],[i]{
+            overlay.infoTab=i;
+            overlay.notice=i==2?1:0;
+            overlay.page=0;
+            overlay.infoFeedback.clear();
+        },true,current?Style::Soft:Style::Outline,{},current);
+    }
+    if(!overlay.infoTab) {
+        auto v=client.read();
+        const auto& h=v.connection;
+        const bool connected=!h.instance.empty();
+        const auto server=product::version(h.serverVersion),engine=product::version(h.engineVersion);
+        auto name=product::engineName(h.engineId);
+        if(name.empty()) name=h.backend=="hybrid"?"Hybrid":h.backend=="official"?"RVC Official":h.backend=="legacy"?"VCC Legacy":"—";
+        const auto link=connected?tr(h.remoteHost?"局域网连接":"本机连接"):tr("未连接服务");
+        const auto backend=connected?name+(engine.empty()?"":"  "+engine):"—";
+        const auto device=connected?product::device(h.device):"—";
+        l.box("info.state",24,211,w-48,110,palette.subtle,12);
+        auto row=[&](int i,const std::string& title,const std::string& value) {
+            l.text("info.key"+std::to_string(i),42,218+32.f*i,165,32,title,14,palette.muted);
+            l.text("info.value"+std::to_string(i),208,218+32.f*i,w-255,32,value,14,palette.ink,550,2);
+        };
+        row(0,"Server",link+(connected && !server.empty()?"   ·   "+server:""));
+        row(1,tr("推理引擎"),backend);
+        row(2,tr("推理设备"),device);
+        l.text("info.credit",26,328,w-52,30,"yomihime   ·   Based on VCClient by w-okada",14,palette.muted,500);
+        const std::string titles[]={"GitHub","Client","Hybrid",tr("使用指南"),tr("反馈问题")};
+        const float edges[]={24,130,234,342,494,658};
+        for(int i=0;i<5;++i)
+            l.button("info.link."+std::to_string(i),edges[i],364,edges[i+1]-edges[i]-8,38,titles[i],[i]{
+                if(reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",product::url(i,language.load()),nullptr,nullptr,SW_SHOWNORMAL))<=32)
+                    overlay.infoFeedback=tr("无法打开浏览器");
+            });
+        l.text("info.note",26,407,w-52,32,tr("模型和权重遵循各自的许可条款。"),13,palette.muted);
+        const auto report=std::string("Voice Changer Client ")+(version.empty()?"dev":version)+
+            "\nWindows x64 / WASAPI\nConnection: "+(!connected?"offline":h.remoteHost?"LAN":"local")+
+            (connected?"\nHost API v1 / Server "+(server.empty()?"unknown":server)+"\nEngine: "+backend+"\nDevice: "+device:"");
+        l.button("info.copy",24,449,228,37,tr("复制诊断信息"),[report]{
+            glfwGetError(nullptr);
+            glfwSetClipboardString(glfwGetCurrentContext(),report.c_str());
+            overlay.infoFeedback=tr(glfwGetError(nullptr)==GLFW_NO_ERROR?"已复制诊断信息":"无法复制，请重试");
+        },true,Style::Soft);
+        l.text("info.status",266,449,w-292,37,overlay.error.empty()?overlay.infoFeedback:overlay.error,14,palette.muted);
+    } else {
     std::vector<std::string> titles={tr("项目许可")+"   ·   MIT","EUI-NEO  6daac64   ·   Apache-2.0",
         "miniaudio  0.11.25   ·   Unlicense / MIT-0","nlohmann/json  3.12.0   ·   MIT","GLFW  3.4   ·   zlib"};
-    l.button("info.choose",24,170,w-48,40,"",[titles]{
-        menuChoice(titles,overlay.notice,[](int i){overlay.notice=i;overlay.page=0;});
-    },true,Style::Outline,titles.at(overlay.notice));
-    l.text("info.name",40,170,w-108,40,titles.at(overlay.notice),15,palette.ink,600);
-    l.icon("info.dropdown",w-57,181,17,downPath,palette.muted);
+    if(overlay.infoTab==2) {
+        titles.erase(titles.begin());
+        l.button("info.choose",24,208,w-48,36,"",[titles]{
+            menuChoice(titles,overlay.notice-1,[](int i){overlay.notice=i+1;overlay.page=0;});
+        },true,Style::Outline,titles.at(overlay.notice-1));
+        l.text("info.name",40,208,w-108,36,titles.at(overlay.notice-1),14,palette.ink,600);
+        l.icon("info.dropdown",w-57,217,17,downPath,palette.muted);
+    } else l.text("info.project",27,208,w-56,36,titles[0],15,palette.ink,600);
     const auto& lines=noticeLines(overlay.notice);
-    constexpr int perPage=10;
+    constexpr int perPage=9;
     const int last=std::max(0,(int(lines.size())-1)/perPage);
     overlay.page=std::clamp(overlay.page,0,last);
-    l.box("info.document",24,221,w-48,206,palette.subtle,12);
+    l.box("info.document",24,251,w-48,181,palette.subtle,12);
     for(int i=0;i<perPage;++i) {
         const int at=overlay.page*perPage+i;
         if(at>=int(lines.size())) break;
-        l.text("info.row."+std::to_string(i),39,229+i*19,w-78,19,lines[at],12.6f,palette.ink);
+        l.text("info.row."+std::to_string(i),39,256+i*19,w-78,19,lines[at],12.6f,palette.ink);
     }
-    l.text("info.note",26,431,w-52,30,overlay.error.empty()?tr("模型和权重遵循各自的许可条款。"):overlay.error,
+    l.text("info.note",26,432,w-52,28,overlay.error.empty()?tr("模型和权重遵循各自的许可条款。"):overlay.error,
            13,overlay.error.empty()?palette.muted:palette.red);
     l.button("info.previous",24,462,156,36,tr("上一页"),[]{--overlay.page;},overlay.page>0);
     l.text("info.pages",183,462,90,36,std::to_string(overlay.page+1)+" / "+std::to_string(last+1),14,palette.muted,550,1);
     l.button("info.next",276,462,156,36,tr("下一页"),[]{++overlay.page;},overlay.page<last);
+    }
     l.button("info.manage",24,506,180,36,tr("应用管理"),[]{showCenter(L"manage");},true,Style::Soft);
     l.button("info.check",214,506,218,36,tr("检查更新"),[]{showCenter(L"check");});
     l.button("info.ok",w-146,506,122,36,tr("确定"),[]{overlay.dismiss();},true,Style::Primary);

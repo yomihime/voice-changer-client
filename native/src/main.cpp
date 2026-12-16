@@ -27,17 +27,18 @@ Json describe(const vc::ServerInfo& i, int created = -1) {
         if (!plan.policy.empty()) result["inference"]={{"policy",plan.policy},{"cuda",plan.cuda},
             {"profiles",plan.profiles},{"sharedProfiles",plan.sharedProfiles},{"warmProfiles",plan.warmProfiles},
             {"defaultProfile",plan.defaultProfile}};
-        if (plan.stageControls) {
+        if (plan.stageControls || plan.beatrice) {
             auto& caps=result["inference"];
             caps["version"]=1;
-            for (int j=0;j<3;++j) caps["stageOptions"][vc::stageNames[j]]=plan.stageOptions[j];
+            if (plan.beatrice) caps["family"]="BeatriceV2";
+            else for (int j=0;j<3;++j) caps["stageOptions"][vc::stageNames[j]]=plan.stageOptions[j];
             caps["cudaDevices"]=Json::array();
             for (const auto& [id,name]:plan.cudaDevices)
                 caps["cudaDevices"].push_back({{"id",id},{"name",name}});
             caps["openvinoDevices"]=Json::array();
             for (const auto& [id,name]:plan.openvinoDevices)
                 caps["openvinoDevices"].push_back({{"id",id},{"name",name}});
-            if (const auto route=vc::hybridRoute(plan.profile); i.ready && route)
+            if (const auto route=vc::hybridRoute(plan.profile); !plan.beatrice && i.ready && route)
                 for (int j=0;j<3;++j) result["stageSelection"][vc::stageNames[j]]=(*route)[j];
         }
         if (i.load.cpu>=0) result["load"]["cpu_percent"]=i.load.cpu;
@@ -48,6 +49,7 @@ Json describe(const vc::ServerInfo& i, int created = -1) {
         result["stageMs"]=i.stageMs;
         if (i.catalog) {
             result["importFormats"]=i.catalog->rvcFormats;
+            if (!i.catalog->beatriceFormats.empty()) result["beatriceFormats"]=i.catalog->beatriceFormats;
             result["occupiedModelSlots"]=i.catalog->occupied;
         }
     }
@@ -65,6 +67,8 @@ Json describe(const vc::ServerInfo& i, int created = -1) {
                 if (model.supportsParameter("index",i.backend)) result["indexRatio"]=i.tuning.indexRatio;
                 if (model.supportsParameter("protect",i.backend)) result["protect"]=i.tuning.protect;
                 if (model.supportsParameter("rms_mix",i.backend)) result["rmsMixRate"]=i.tuning.rmsMixRate;
+                if (model.supportsParameter("volume_mode",i.backend)) result["volumeMode"]=i.tuning.volumeMode;
+                if (model.supportsParameter("rmvpe_threshold",i.backend)) result["rmvpeThreshold"]=i.tuning.rmvpeThreshold;
             }
             if (model.supportsParameter("speaker",i.backend)) {
                 result["speaker"]=i.tuning.speaker;
@@ -93,14 +97,14 @@ void help() {
   vc-native quantize --source 7 --target 23 --calibration speech.wav --exclusive [--port 18888]
   vc-native select --slot 23 [--backend ENGINE] --exclusive [--port 18888]
 Beatrice V2: beatrice-open (experimental PyTorch CPU). See probe for available engines.
-  vc-native tune [--pitch -12] [--speaker 0] [--chunk 75] --exclusive [--port 18888]
-Hybrid also accepts [--index-rate 0.4] [--protect 0.25] [--rms-mix 0.5] where available.
-Chunk units are 128 frames. Hybrid 45 or 75, Legacy 32..375, beatrice-open 30..375, others 8..375.
+  vc-native tune [--pitch -12] [--speaker 0] [--chunk 75] [--extra-ms 3000] [--fade-ms 85] --exclusive [--port 18888]
+Hybrid also accepts [--index-rate 0.4] [--protect 0.25] [--volume-mode rms|sqrt|off] [--rms-mix 0.5] [--rmvpe-threshold 0.03] where available.
+Chunk units are 128 frames. Hybrid 15..375 (step 15 on 1.9+, 45 or 75 on older servers), Legacy 32..375, beatrice-open 30..375, others 8..375.
 Import and static INT8 quantization require a free target slot. Select it separately.
 Calibration: 3-30 s PCM16 WAV, mono or stereo, 16-96 kHz, up to 16 MiB.
   vc-native convert --in input.wav --out new.wav --exclusive [--port 18888]
   vc-native convert --in input.wav --out new.wav --shared [--slot N] [--port 18888]
-                    [--pitch -3] [--speaker 0] [--index-rate 0.4] [--protect 0.25] [--rms-mix 0.5]
+                    [--pitch -3] [--speaker 0] [--index-rate 0.4] [--protect 0.25] [--volume-mode rms|sqrt|off] [--rms-mix 0.5] [--rmvpe-threshold 0.03]
 Local shared conversions: see probe for capacity (1..5). The block size is fixed.
 Hybrid CPU or shared_switch: choose a slot (0..499) or use the current slot.
 Hybrid streams: current slot only.
@@ -138,10 +142,10 @@ int wmain(int argc, wchar_t** argv) try {
     else if (mode == "import") allowed = {"--model","--target","--port","--exclusive"};
     else if (mode == "quantize") allowed = {"--source","--target","--calibration","--port","--exclusive"};
     else if (mode == "select") allowed = {"--slot","--backend","--port","--exclusive"};
-    else if (mode == "tune") allowed = {"--chunk","--port","--exclusive"};
+    else if (mode == "tune") allowed = {"--chunk","--extra-ms","--fade-ms","--port","--exclusive"};
     else if (mode != "devices") throw std::invalid_argument("Unknown mode. See --help");
     if (mode=="convert" || mode=="live" || mode=="tune")
-        allowed.insert({"--pitch","--speaker","--index-rate","--protect","--rms-mix"});
+        allowed.insert({"--pitch","--speaker","--index-rate","--protect","--rms-mix","--volume-mode","--rmvpe-threshold"});
     if(mode=="live" || mode=="convert") allowed.insert({"--gate","--high-pass","--low-pass","--denoise","--profile"});
     std::map<std::string, std::string> args;
     for (int i=2; i<argc; ++i) {
@@ -202,7 +206,9 @@ int wmain(int argc, wchar_t** argv) try {
     SetConsoleCtrlHandler(interrupt,TRUE);
     const auto stop = [] {return cancelled.load();};
     const bool tuning=args.count("--speaker") || args.count("--pitch") || args.count("--chunk")
-        || args.count("--index-rate") || args.count("--protect") || args.count("--rms-mix");
+        || args.count("--extra-ms") || args.count("--fade-ms")
+        || args.count("--index-rate") || args.count("--protect") || args.count("--rms-mix")
+        || args.count("--volume-mode") || args.count("--rmvpe-threshold");
     if (mode=="tune" && !tuning)
         throw std::invalid_argument("Specify at least one tuning option");
     if ((mode=="convert" || mode=="live") && !o.shared && tuning)
@@ -238,12 +244,19 @@ int wmain(int argc, wchar_t** argv) try {
             ratio("--index-rate","index",next.indexRatio);
             ratio("--protect","protect",next.protect);
             ratio("--rms-mix","rms_mix",next.rmsMixRate);
+            ratio("--rmvpe-threshold","rmvpe_threshold",next.rmvpeThreshold);
+            if (args.count("--volume-mode")) {
+                if (!supports("volume_mode")) throw std::invalid_argument("Volume mode unavailable");
+                next.volumeMode=args.at("--volume-mode");
+            }
             if (speaker>=0) {
                 if (!supports("speaker")) throw std::invalid_argument("Speaker unavailable for this model");
                 next.speaker=speaker;
             }
             if (args.count("--pitch")) next.tran=pitch;
             if (chunk) next.chunk=chunk;
+            if (args.count("--extra-ms")) next.extraFrames=int(number(args.at("--extra-ms"),10000,true))*48;
+            if (args.count("--fade-ms")) next.crossfadeFrames=int(number(args.at("--fade-ms"),1000,true))*48;
             return api.applySettings(info,next);
         };
     }

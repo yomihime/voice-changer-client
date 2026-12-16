@@ -142,7 +142,7 @@ bool hybridDevices(const std::string& summary,std::vector<std::string> expected=
     for (size_t start=0;;) {
         auto end=summary.find('+',start);
         auto id=summary.substr(start,end-start);
-        if (id!="CUDA" && id!="CPU" && (id.rfind("GPU.",0)!=0 || ovIndex("v"+id.substr(4)+"a")<0))
+        if (id!="ROCm" && id!="NPU" && id!="CUDA" && id!="CPU" && (id.rfind("GPU.",0)!=0 || ovIndex("v"+id.substr(4)+"a")<0))
             return false;
         if (seen.size()==3 || std::find(seen.begin(),seen.end(),id)!=seen.end()) return false;
         seen.push_back(id);
@@ -167,7 +167,7 @@ bool consistentRoute(const Json& pipeline,const HybridRoute& route,bool strict) 
         const auto& option=route[index++];
         const int card=cudaIndex(option);
         const int ovCard=ovIndex(option);
-        const std::string target=ovCard>=0?"GPU."+std::to_string(ovCard):card>=0?"CUDA":"CPU";
+        const std::string target=option=="r"?"ROCm":option=="n"?"NPU":ovCard>=0?"GPU."+std::to_string(ovCard):card>=0?"CUDA":"CPU";
         const auto& actual=field(stages,key);
         if (!requested.is_null() && field(requested,key)!=(option=="o"?"ORT":target))
             return false;
@@ -187,10 +187,12 @@ bool consistentRoute(const Json& pipeline,const HybridRoute& route,bool strict) 
 ModelDescriptor descriptor(const Json& item, const ModelSlot& model, bool legacyCatalog) {
     const auto& d = field(item, "descriptor");
     if (field(item, "voiceChangerType") == "BeatriceV2") {
-        if (legacyCatalog || field(d, "family") != "BeatriceV2" || field(d, "format") != "zip"
-            || model.revision.empty() || model.isONNX || extension(fs::u8path(model.modelFile)) != ".zip")
+        const std::string format=model.isONNX?"onnx":"zip";
+        if (legacyCatalog || field(d, "family") != "BeatriceV2" || field(d, "format") != format
+            || model.revision.empty() || extension(fs::u8path(model.modelFile)) != "."+format
+            || (model.isONNX && !contains(labels(field(d,"backends")),"hybrid")))
             return {};
-        return {"BeatriceV2", "zip", label(field(d, "version")), label(field(d, "precision")),
+        return {"BeatriceV2", format, label(field(d, "version")), label(field(d, "precision")),
             labels(field(d, "backends")), labels(field(d, "parameters"))};
     }
     const std::string format = model.isONNX ? "onnx" : "pth";
@@ -221,13 +223,16 @@ void readCatalog(ServerInfo& result, const Json& info) {
     auto catalog = std::make_shared<Catalog>();
     result.catalog = catalog;
     const auto& capabilities = field(info, "clientCapabilities");
+    result.hybridRvcV2 = result.backend=="hybrid" && field(capabilities,"hybridRvcV2")==true;
     const bool legacyCatalog = !capabilities.contains("modelFormats");
     if (!legacyCatalog) catalog->rvcFormats = labels(field(field(capabilities, "modelFormats"), "RVC"));
     catalog->beatriceFormats = labels(field(field(capabilities, "modelFormats"), "BeatriceV2"));
     if (result.backend == "hybrid") {
+        const bool pth = field(capabilities, "hybridPthImport") == true && contains(catalog->rvcFormats, "pth");
         catalog->rvcFormats = !legacyCatalog && contains(catalog->rvcFormats, "onnx")
             ? std::vector<std::string>{"onnx"} : std::vector<std::string>{};
-        catalog->beatriceFormats.clear();
+        if (pth && !catalog->rvcFormats.empty()) catalog->rvcFormats.push_back("pth");
+        if (legacyCatalog || field(capabilities,"hybridBeatrice")!=true) catalog->beatriceFormats.clear();
         catalog->coverUpload = field(capabilities, "coverUpload") == true;
     }
     for (const auto& item : field(info, "modelSlots")) {
@@ -244,6 +249,12 @@ void readCatalog(ServerInfo& result, const Json& info) {
             metadata(field(item, "description"), true), label(field(item, "revision"))});
         auto& entry=catalog->models.back();
         entry.descriptor = descriptor(item, entry, legacyCatalog);
+        entry.hybridRvcV2 = result.hybridRvcV2;
+        if (result.backend=="hybrid" && entry.beatrice()) {
+            entry.hybridBeatrice=contains(catalog->beatriceFormats,entry.descriptor.format);
+            const auto& ms=field(item,"beatriceBlockMs");
+            if (entry.isONNX) entry.beatriceBlockMs=integer(ms,1,200)?ms.get<int>():-1;
+        }
         if (!entry.beatrice()) {
             entry.embedder=label(field(item,"embedder"));
             entry.overrideEmbedder=label(field(item,"override_embedder"));
@@ -279,6 +290,12 @@ void readCatalog(ServerInfo& result, const Json& info) {
         for (const auto& entry : disk)
             if (integer(entry, 0, 499)) used.push_back(entry.get<int>());
     }
+    for (const auto& item : field(info,"unavailableModelSlots")) {
+        const auto& id=field(item,"slotIndex");
+        if (integer(id,0,499) && std::find(used.begin(),used.end(),id.get<int>())!=used.end())
+            catalog->unavailable.emplace(id.get<int>(),std::make_pair(
+                metadata(field(item,"name"),false),label(field(item,"voiceChangerType"))));
+    }
     std::sort(used.begin(), used.end());
     used.erase(std::unique(used.begin(), used.end()), used.end());
     catalog->gpus.push_back({-1, "CPU"});
@@ -301,11 +318,13 @@ void readCatalog(ServerInfo& result, const Json& info) {
     auto& tuning = result.tuning;
     tuning.chunk = static_cast<int>(result.blockFrames / 128);
     const auto& tran = field(info, "tran");
-    if (isBeatriceBackend(result.backend)) {
+    if (isBeatriceBackend(result.backend) || result.inference.beatrice) {
+        result.hybridWideWindows=result.inference.beatrice;
         const auto& speaker = field(info, "dstId");
         const auto& slot = field(info, "modelSlotIndex");
         const auto* active = integer(slot, 0, 499) ? findSlot(result, slot.get<int>()) : nullptr;
-        if (!active || !active->beatrice() || !integer(tran, -24, 24) || active->speakers.empty()
+        if (!active || !active->beatrice() || (result.inference.beatrice && !active->beatriceChunk(tuning.chunk))
+            || !integer(tran, -24, 24) || active->speakers.empty()
             || !integer(speaker, 0, int(active->speakers.size()) - 1)) return;
         tuning.tran = tran.get<int>();
         tuning.speaker = speaker.get<int>();
@@ -331,11 +350,24 @@ void readCatalog(ServerInfo& result, const Json& info) {
     if (result.backend == "hybrid") {
         const auto& speaker = field(info, "dstId");
         const auto& mix = field(info, "rmsMixRate");
+        result.hybridContext = field(field(info, "clientCapabilities"), "hybridContext") == true;
+        result.hybridWideWindows = field(field(info, "clientCapabilities"), "hybridWideWindows") == true;
+        result.hybridLongContext = result.hybridContext && field(field(info, "clientCapabilities"), "hybridLongContext") == true;
         if (!integer(speaker, 0, 255) || !mix.is_number() || mix < 0 || mix > 1
-            || tuning.f0Detector != "rmvpe_onnx" || tuning.extraFrames != 7680
-            || tuning.crossfadeFrames != 2400) return;
+            || tuning.f0Detector != "rmvpe_onnx" || !validHybridContext(tuning.extraFrames, tuning.crossfadeFrames, result.hybridLongContext, result.hybridWideWindows)
+            || (!result.hybridContext && (tuning.extraFrames != 7680 || tuning.crossfadeFrames != 2400))) return;
         tuning.speaker = speaker.get<int>();
         tuning.rmsMixRate = mix.get<double>();
+        if (info.contains("volumeMode")) {
+            const auto& mode = field(info, "volumeMode");
+            if (!mode.is_string() || !Tuning::validVolumeMode(mode.get<std::string>())) return;
+            tuning.volumeMode = mode.get<std::string>();
+        }
+        if (info.contains("rmvpeThreshold")) {
+            const auto& threshold = field(info, "rmvpeThreshold");
+            if (!threshold.is_number() || threshold < 0 || threshold > 1) return;
+            tuning.rmvpeThreshold = threshold.get<double>();
+        }
     }
     result.tuningAvailable = !catalog->detectors.empty();
 }
@@ -552,6 +584,12 @@ ServerDeviceInfo describeServerDevice(const Json& host, const Json& info) {
 ServerInfo describe(const Json& host, const Json& info) {
     ServerInfo result;
     result.instance = label(field(host, "instance_id"));
+    result.serverVersion = label(field(host, "server_version"));
+    const auto& installed = field(host,"engines");
+    if (installed.is_array() && installed.size()==1) {
+        result.engineId=label(field(installed.front(),"engine_id"));
+        result.engineVersion=label(field(installed.front(),"version"));
+    }
     result.generation = field(field(host, "worker"), "generation").get<int>();
     result.modelManagement = field(field(host, "model_management"), "version") == 1
         && field(field(host, "audio_session"), "version") == 1;
@@ -590,6 +628,11 @@ ServerInfo describe(const Json& host, const Json& info) {
             plan.sharedProfiles=labels(field(caps,"sharedProfiles"));
             plan.warmProfiles=labels(field(caps,"warmProfiles"));
             plan.defaultProfile=label(field(caps,"defaultProfile"));
+            // An empty library has no loaded pipeline to report yet. The
+            // first selection must match the advertised startup profile.
+            if (slot == -1 && field(pipeline,"ready")==false && plan.profile.empty()
+                    && hybridRoute(plan.defaultProfile))
+                plan.profile=plan.defaultProfile;
             const auto& options=field(caps,"stageOptions");
             plan.stageControls=options.is_object();
             for (int i=0;i<3;++i)
@@ -608,7 +651,21 @@ ServerInfo describe(const Json& host, const Json& info) {
             if (field(pipeline,"ready")==true) {
                 const auto route=hybridRoute(plan.profile);
                 const bool mix=plan.profile.rfind("mix-",0)==0;
-                require(route && (!mix || plan.stageControls)
+                plan.beatrice=field(caps,"family")=="BeatriceV2";
+                if (plan.beatrice) {
+                    const int ov=route?ovIndex(route->front()):-1;
+                    const int id=ov>=0?ov:route?cudaIndex(route->front()):-1;
+                    const std::string device=ov>=0?"GPU."+std::to_string(ov):id<0?"CPU":"CUDA";
+                    require(plan.blocked(plan.profile,false)==Inference::Block::None
+                        && plan.blocked(plan.defaultProfile,false)==Inference::Block::None
+                        && field(pipeline,"family")=="BeatriceV2" && field(pipeline,"precision")=="fp32"
+                        && (plan.profile=="cpu" || ov>=0 ? field(pipeline,"runtime")=="openvino"
+                                && field(pipeline,"phasePrecision")=="fp64"
+                            : field(pipeline,"runtime")=="onnxruntime")
+                        && field(pipeline,"device")==device
+                        && (id<0?field(pipeline,"deviceId").is_null():field(pipeline,"deviceId")==id),
+                        "Hybrid profile readback failed");
+                } else require(route && (!mix || plan.stageControls)
                     && consistentRoute(pipeline,*route,plan.stageControls),"Hybrid profile readback failed");
             }
         }
@@ -645,7 +702,7 @@ ServerInfo describe(const Json& host, const Json& info) {
     // and the actual pitch extractor out of sync.
     const auto& extractor = field(field(pipeline, "pitchExtractor"), "pitchExtractorType");
     result.ready = (result.backend == "legacy" || result.backend == "official"
-        || (hybrid && result.tuningAvailable && validChunk(result.backend, result.tuning.chunk))
+        || (hybrid && result.inference.beatrice==selected->beatrice() && result.tuningAvailable && validChunk(result.backend, result.tuning.chunk, result.hybridWideWindows))
         || (isBeatriceBackend(result.backend) && selected->beatrice() && result.device == "cpu")) && !result.device.empty()
         && (selected->supportsBackend(result.backend) || (!hybrid && selected->descriptor.playbackOnly
             && (result.backend == "legacy" || (!selected->isONNX
@@ -661,6 +718,7 @@ ServerInfo describe(const Json& host, const Json& info) {
 bool sameTuning(const Tuning& a, const Tuning& b) {
     return a.gpu == b.gpu && a.tran == b.tran && a.speaker == b.speaker && a.chunk == b.chunk
         && a.extraFrames == b.extraFrames && a.crossfadeFrames == b.crossfadeFrames
+        && a.volumeMode == b.volumeMode && a.rmvpeThreshold == b.rmvpeThreshold
         && a.silentThreshold == b.silentThreshold && a.rmsMixRate == b.rmsMixRate
         && a.indexRatio == b.indexRatio && a.protect == b.protect && a.f0Detector == b.f0Detector;
 }
@@ -736,11 +794,18 @@ void validateSettings(const ServerInfo& current, const ModelSlot& model, const T
     require(std::any_of(options.gpus.begin(), options.gpus.end(),
         [&](const Gpu& gpu) { return gpu.id == next.gpu; }), "Unknown GPU");
     require(next.tran >= -24 && next.tran <= 24, "Pitch must be -24 to 24");
-    require(validChunk(current.backend, next.chunk), "Invalid block size");
-    if (current.backend == "hybrid")
-        require(next.gpu == prior.gpu && next.extraFrames == prior.extraFrames
-                && next.crossfadeFrames == prior.crossfadeFrames && next.f0Detector == prior.f0Detector,
-            "Hybrid device, context and detector are fixed");
+    require(validChunk(current.backend, next.chunk, current.hybridWideWindows), "Invalid block size");
+    if (current.inference.beatrice) require(model.beatriceChunk(next.chunk),"Invalid Beatrice block size");
+    else if (current.backend == "hybrid")
+        require(next.gpu == prior.gpu && next.f0Detector == prior.f0Detector
+                && validHybridContext(next.extraFrames, next.crossfadeFrames, current.hybridLongContext, current.hybridWideWindows)
+                && (current.hybridContext || (next.extraFrames == prior.extraFrames
+                    && next.crossfadeFrames == prior.crossfadeFrames)),
+            "Hybrid detector is fixed or context unsupported");
+    require(next.volumeMode == prior.volumeMode || (model.supportsParameter("volume_mode", current.backend)
+            && Tuning::validVolumeMode(next.volumeMode)), "Invalid volume mode");
+    require(next.rmvpeThreshold == prior.rmvpeThreshold || (model.supportsParameter("rmvpe_threshold", current.backend)
+            && next.rmvpeThreshold >= 0 && next.rmvpeThreshold <= 1), "Invalid RMVPE threshold");
     require(next.rmsMixRate == prior.rmsMixRate || (model.supportsParameter("rms_mix", current.backend)
             && next.rmsMixRate >= 0 && next.rmsMixRate <= 1), "Invalid RMS mix");
     require((prior.extraFrames == -1) == (next.extraFrames == -1)
@@ -942,7 +1007,7 @@ int cudaIndex(const std::string& option) {return cardIndex(option,'g');}
 int ovIndex(const std::string& option) {return cardIndex(option,'v');}
 
 bool validOption(int stage,const std::string& option) {
-    if (option=="c" || option=="o") return true;
+    if (option=="r" || option=="n" || option=="c" || option=="o") return true;
     if (ovIndex(option)>=0) return option.back()=='a' || option.back()=='h';
     constexpr std::string_view precision[]{"ae","afg","ad"};
     return cudaIndex(option)>=0 && precision[stage].find(option.back())!=std::string_view::npos;
@@ -973,14 +1038,22 @@ Inference::Block Inference::blocked(const std::string& id,bool shared) const {
     if (!route || policy.size()!=3 || policy.find_first_not_of("123")!=std::string::npos)
         return Block::Unknown;
     const bool mix=id.rfind("mix-",0)==0;
+    if (beatrice) {
+        if (shared) return Block::Shared;
+        const auto& first=route->front();
+        if (!contains(profiles,id) || (id!="ort" && id!="cpu" &&
+                ((cudaIndex(first)<0 && ovIndex(first)<0) || first.back()!='a' || first!=(*route)[1] || first!=(*route)[2])))
+            return Block::Missing;
+    }
     for (int i=0;i<3;++i) {
         const auto& option=(*route)[i];
         const bool gpu=cudaIndex(option)>=0;
         const int ovCard=ovIndex(option);
         if (ovCard>=0 && !openvinoDevices.count(ovCard)) return Block::Missing;
-        if (ovCard<0 && policy[i]==(gpu?'1':'2')) return Block::Policy;
+        if (shared && (option=="n" || option=="r")) return Block::Shared;
+        if (option!="r" && option!="n" && ovCard<0 && policy[i]==(gpu?'1':'2')) return Block::Policy;
         if (gpu && !cuda) return Block::Cuda;
-        if (mix && (!stageControls || !contains(stageOptions[i],option))) return Block::Missing;
+        if (mix && !beatrice && (!stageControls || !contains(stageOptions[i],option))) return Block::Missing;
     }
     if (!mix && !contains(profiles,id)) return Block::Missing;
     if (shared && (mix?sharedProfiles.empty():!contains(sharedProfiles,id))) return Block::Shared;
@@ -1003,16 +1076,21 @@ std::string ServerInfo::backendFor(const ModelSlot& model) const {
 }
 
 bool ModelSlot::supportsBackend(const std::string& backend) const {
+    if (beatrice() && backend=="hybrid")
+        return hybridBeatrice && descriptor.version=="2.0.0-rc.0" && descriptor.precision=="fp32"
+            && (!isONNX || beatriceBlockMs==80 || beatriceBlockMs==160 || beatriceBlockMs==200)
+            && contains(descriptor.backends,backend);
     if (backend == "hybrid")
-        return descriptor.family == "RVC" && descriptor.format == "onnx" && isONNX
+        return descriptor.family == "RVC" && descriptor.format == (isONNX ? "onnx" : "pth")
             && (descriptor.version == "v2" || descriptor.version == "v2.0"
                 || descriptor.version == "v2.1" || descriptor.version == "v2.2")
-            && f0 && samplingRate == 48000
+            && ((f0 && samplingRate==48000) || (hybridRvcV2 && channels==768 && layer==12
+                && !projection && (samplingRate==32000 || samplingRate==40000 || samplingRate==48000)))
             && contains(descriptor.backends, backend);
-    if (beatrice()) return isBeatriceBackend(backend) && contains(descriptor.backends, backend);
+    if (beatrice()) return !isONNX && isBeatriceBackend(backend) && contains(descriptor.backends, backend);
     // No active pipeline yet on an empty Host. Legacy is the default there.
     const auto& kind = backend.empty() ? "legacy" : backend;
-    return (kind == "legacy" || (kind == "official" && !isONNX)) && contains(descriptor.backends, kind);
+    return (kind == "legacy" || kind == "official") && contains(descriptor.backends, kind);
 }
 
 bool ModelSlot::supportsParameter(const std::string& key, const std::string& backend) const {
@@ -1020,7 +1098,8 @@ bool ModelSlot::supportsParameter(const std::string& key, const std::string& bac
     if (beatrice()) return key == "pitch" || (key == "speaker" && !speakers.empty());
     if (backend == "hybrid") {
         if (key == "speaker") return !speakers.empty();
-        if (key == "rms_mix") return true;
+        if (key == "rms_mix" || key == "volume_mode") return true;
+        if (key == "rmvpe_threshold") return f0;
         if (key == "detector") return false;
     }
     if (key == "pitch" || key == "detector") return f0;
@@ -1475,6 +1554,8 @@ ServerInfo BackendClient::probeForWrite(bool reserve) {
     if (reserve) connection_->reserve(host);
     const auto details = connection_->request(L"/info", 4 * 1024 * 1024, 4500);
     auto info = describe(host, details);
+    // A local status response can also describe a separate LAN listener.
+    info.remoteHost = !connection_->authorization.empty();
     const auto& session = field(host, "audio_session");
     info.binaryPcm = connection_->authorization.empty() && field(session, "binary_pcm") == true;
     const auto& capacity = field(session, "shared_capacity");
@@ -1710,7 +1791,9 @@ ServerInfo BackendClient::importModel(const ServerInfo& expected, int slot, cons
     if (!icon.empty()) sources.emplace_back("icon", icon);
     const auto prior = modelPreflight(expected, slot, true);
     const auto format = extension(model).substr(1);
-    require(prior.backend != "hybrid" || format == "onnx", "hybrid_incompatible");
+    const bool convert = prior.backend == "hybrid" && format == "pth";
+    require(prior.backend != "hybrid" || format == "onnx" || format == "zip" || (convert && prior.catalog->canImport("pth")),
+        "hybrid_incompatible");
     require(icon.empty() || prior.catalog->coverUpload, "invalid_icon");
     require(expected.catalog->canImport(format) && prior.catalog->canImport(format), "unsupported_model");
     require(format != "zip" || index.empty(), "unsupported_model");
@@ -1719,17 +1802,20 @@ ServerInfo BackendClient::importModel(const ServerInfo& expected, int slot, cons
     auto now = probe();
     checkWriter(expected, now);
     const auto* item = findSlot(now, slot);
-    require(item && item->modelFile == model.filename().u8string() && item->indexFile == index.filename().u8string()
+    auto installed = model.filename();
+    const bool oldExport = convert && item && item->isONNX;
+    if (oldExport) installed.replace_extension(".hybrid.onnx");
+    require(item && item->modelFile == installed.u8string() && item->indexFile == index.filename().u8string()
             && item->iconFile == icon.filename().u8string() && item->name == title
             && item->description == description && !item->revision.empty()
-            && item->descriptor.format == format, "Model import readback failed");
+            && item->descriptor.format == (oldExport ? "onnx" : format), "Model import readback failed");
     return now;
 }
 
 ServerInfo BackendClient::changeEmbedder(const ServerInfo& expected, const std::string& key) {
     auto prior=modelPreflight(expected,expected.slot);
     const auto& old=*findSlot(prior,expected.slot);
-    require(prior.ready && prior.backend=="legacy" && old.canOverride && !old.beatrice() &&
+    require(prior.ready && (prior.backend=="legacy" || prior.backend=="hybrid") && old.canOverride && !old.beatrice() &&
             (key.empty() || std::find(old.embedders.begin(),old.embedders.end(),key)!=old.embedders.end()),
             "embedder_incompatible");
     connection_->models({{"op","embedder"},{"slot",prior.slot},{"revision",old.revision},
@@ -1737,7 +1823,7 @@ ServerInfo BackendClient::changeEmbedder(const ServerInfo& expected, const std::
     auto now=probe();
     checkWriter(expected,now);
     auto* item=findSlot(now,expected.slot);
-    require(item && now.slot==expected.slot && now.ready && now.backend=="legacy" && item->modelFile==old.modelFile &&
+    require(item && now.slot==expected.slot && now.ready && now.backend==prior.backend && item->modelFile==old.modelFile &&
             item->overrideEmbedder==key && item->activeOverride==key, "Embedder readback failed");
     return now;
 }
@@ -1861,7 +1947,8 @@ ServerInfo BackendClient::selectModel(const ServerInfo& expected, int slot, cons
     const auto& target = checkSlot(expected, prior, slot);
     require(engine.empty() || (prior.backend != "hybrid" && target.beatrice() && isBeatriceBackend(engine)), "unsupported_model");
     const auto backend = engine.empty() ? prior.backendFor(target) : engine;
-    require(backend != "official" || !target.isONNX, "Official requires a PyTorch model");
+    if (backend == "official" && target.isONNX)
+        require(target.supportsBackend(backend), "This Official worker requires a PyTorch model");
     require(target.supportsBackend(backend), "unsupported_model");
     if (prior.slot == slot && prior.ready && prior.backend == backend) return prior;
     if (target.beatrice() && isBeatriceBackend(prior.beatricePreference)) {
@@ -1872,7 +1959,7 @@ ServerInfo BackendClient::selectModel(const ServerInfo& expected, int slot, cons
     }
     auto now = readback(*this, prior, slot);
     require((!target.beatrice() && backend != "hybrid") || now.backend == backend, "Model backend readback failed");
-    require(backend!="hybrid" || now.inference.profile==prior.inference.profile,"Hybrid profile readback failed");
+    require(backend!="hybrid" || now.inference.beatrice!=prior.inference.beatrice || now.inference.profile==prior.inference.profile,"Hybrid profile readback failed");
     return now;
 }
 
@@ -1900,6 +1987,9 @@ ServerInfo BackendClient::applySettings(const ServerInfo& expected, const Tuning
         if (current.backend == "hybrid") {
             permitted.speaker = desired.speaker;
             permitted.rmsMixRate = desired.rmsMixRate;
+            permitted.volumeMode = desired.volumeMode;
+            permitted.rmvpeThreshold = desired.rmvpeThreshold;
+            if (current.hybridContext) permitted.crossfadeFrames = desired.crossfadeFrames;
         }
         require(sameTuning(desired, permitted), "Unsupported shared tuning change");
     }
@@ -1916,7 +2006,7 @@ ServerInfo BackendClient::applySettings(const ServerInfo& expected, const Tuning
         connection_->setting(key, planned.*member);
         current = readback(*this, expected, expected.slot, &planned);
     };
-    if (!validChunk(current.backend, planned.chunk))
+    if (!validChunk(current.backend, planned.chunk, current.hybridWideWindows))
         apply("serverReadChunkSize",&Tuning::chunk);
     apply("gpu", &Tuning::gpu);
     apply("f0Detector", &Tuning::f0Detector);
@@ -1924,6 +2014,8 @@ ServerInfo BackendClient::applySettings(const ServerInfo& expected, const Tuning
     apply("dstId", &Tuning::speaker);
     apply("indexRatio", &Tuning::indexRatio);
     apply("protect", &Tuning::protect);
+    apply("volumeMode", &Tuning::volumeMode);
+    apply("rmvpeThreshold", &Tuning::rmvpeThreshold);
     apply("rmsMixRate", &Tuning::rmsMixRate);
     apply("extraConvertSize", &Tuning::extraFrames);
     apply("crossFadeOverlapSize", &Tuning::crossfadeFrames);
@@ -1977,7 +2069,7 @@ void BackendClient::begin() {
     // A different client can persist shorter or longer chunks. Allow the
     // settings page to repair those values, but never start an invalid stream.
     require(info.blockFrames <= 48000 && info.blockFrames >= 1024, "Invalid VCC block size");
-    require(validChunk(info.backend, info.tuning.chunk),
+    require(validChunk(info.backend, info.tuning.chunk, info.hybridWideWindows),
         info.backend == "legacy" ? "Legacy requires at least 4096 frames per block" : "Invalid VCC block size");
     require(info.ready, "VCC model not ready");
     validateContext(info.tuning, info.backend == "legacy");

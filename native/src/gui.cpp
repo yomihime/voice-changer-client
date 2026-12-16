@@ -7,6 +7,7 @@
 #include "tray.hpp"
 #include "palette.hpp"
 #include "desktop.hpp"
+#include "product.hpp"
 #include "window_frame.hpp"
 #include "recorder.hpp"
 #include "locale.hpp"
@@ -128,17 +129,28 @@ struct View {
         if(model()->beatrice()&&!requestedEngine.empty()) return requestedEngine;
         return connection.backendFor(*model());
     }
+    void selectFirstCompatible() {
+        if (model() || !connection.catalog) return;
+        for (const auto& candidate:connection.catalog->models) {
+            if (!candidate.descriptor.playbackOnly && candidate.supportsBackend(connection.backendFor(candidate))) {
+                selected=candidate.slot;
+                break;
+            }
+        }
+    }
     bool switching() const {
         return selected!=connection.slot || (!requestedEngine.empty() && requestedEngine!=connection.backend);
     }
     bool validChunk() const {
-        return vc::validChunk(connection.backend,draft.chunk);
+        if (connection.inference.beatrice && model()) return model()->beatriceChunk(draft.chunk);
+        return vc::validChunk(connection.backend,draft.chunk,connection.hybridWideWindows);
     }
     bool reload() const {return !switching() && model() && !connection.ready;}
     bool differs(const vc::Tuning& t) const {
         return draft.extraFrames!=t.extraFrames || draft.crossfadeFrames!=t.crossfadeFrames ||
             draft.tran!=t.tran || draft.speaker!=t.speaker || draft.chunk!=t.chunk || draft.gpu!=t.gpu ||
             draft.f0Detector!=t.f0Detector || std::abs(draft.indexRatio-t.indexRatio)>1e-6 ||
+            draft.volumeMode!=t.volumeMode || std::abs(draft.rmvpeThreshold-t.rmvpeThreshold)>1e-6 ||
             std::abs(draft.protect-t.protect)>1e-6 || std::abs(draft.rmsMixRate-t.rmsMixRate)>1e-6;
     }
     bool changed() const { return differs(connection.tuning) || (preset && differs(*preset)); }
@@ -283,7 +295,7 @@ struct Controller {
     void sampleLive() {
 #ifndef VC_RENDER_FIXTURE
         std::lock_guard lock(mutex);
-        if (shutdown || probing || sampling || !live || studio || view.connection.backend!="hybrid") return;
+        if (shutdown || probing || sampling || !live || studio || view.connection.instance.empty()) return;
         if (!reader.joinable()) reader=std::thread([this]{readProbes();});
         requested=Probe{options.port};
         requested->target=options.target;
@@ -352,7 +364,9 @@ struct Controller {
                         const auto* saved=retained(job.info,result.info);
                         const int slot=saved?saved->slot:result.info.slot;
                         auto it=std::find_if(items.begin(),items.end(),[&](auto& m){return m.slot==slot;});
-                        if(it==items.end()) it=items.begin();
+                        if(it==items.end()) it=std::find_if(items.begin(),items.end(),[&](const auto& m){
+                            return !m.descriptor.playbackOnly && m.supportsBackend(result.info.backendFor(m));
+                        });
                         if(it!=items.end()) {
                             if(job.cover && job.cachedSlot==it->slot && job.cachedInstance==result.info.instance &&
                                !job.cachedRevision.empty() && job.cachedRevision==it->revision)
@@ -514,8 +528,7 @@ struct Controller {
             v.requestedEngine.clear();
             v.draft=prefs&&!options.shared&&!options.target.remote()?prefs->recall(result.port,info):info.tuning;
             v.preset=v.draft;
-            if(studio && !v.model() && info.catalog && !info.catalog->models.empty())
-                v.selected=info.catalog->models.front().slot;
+            if (studio) v.selectFirstCompatible();
             resetForm(v);
         }
         if(!keep || v.selected==info.slot) v.image=std::move(result.cover);
@@ -622,7 +635,7 @@ struct Controller {
         if (mode==Job::Apply && (!studio || managing || !initial.canApply())) return;
         if (mode==Job::Embedder && (!studio || managing || initial.switching() || !initial.model() ||
             !initial.model()->canOverride || !initial.connection.modelManagement || !initial.connection.ready ||
-            initial.connection.backend!="legacy" || initial.connection.busy || initial.connection.passthrough)) return;
+            (initial.connection.backend!="legacy" && initial.connection.backend!="hybrid") || initial.connection.busy || initial.connection.passthrough)) return;
         if (mode==Job::Library && (!managing || !initial.connection.modelManagement)) return;
         if (mode!=Job::Scan) options.port=static_cast<unsigned short>(number);
         if ((mode==Job::File || mode==Job::Live) && initial.connection.busy) {
@@ -639,7 +652,9 @@ struct Controller {
         } else if (prefs && !options.target.remote()) options.restore=[this,number](vc::BackendClient& backend,const vc::ServerInfo& info) {
             return prefs->restore(static_cast<unsigned short>(number),backend,info);
         };
-        options.profile=initial.connection.backend=="hybrid" ? desktop.hybridProfile : "";
+        const auto& inference=initial.connection.inference;
+        options.profile=inference.beatrice?(desktop.beatriceProfile.empty()?inference.defaultProfile:desktop.beatriceProfile):
+            initial.connection.backend=="hybrid" ? desktop.hybridProfile : "";
         if ((mode==Job::Live || mode==Job::File || (mode==Job::Apply && options.shared)) &&
             ((!options.profile.empty() && initial.connection.inference.blocked(options.profile,options.shared)!=vc::Inference::Block::None)
              || (!desktop.hybridProfile.empty() && initial.connection.instance.empty()))) {
@@ -754,8 +769,7 @@ struct Controller {
                             v.selected=selected<0?info.slot:selected;
                             v.requestedEngine.clear();
                             v.image.reset();
-                            if (inStudio && !v.model() && info.catalog && !info.catalog->models.empty())
-                                v.selected=info.catalog->models.front().slot;
+                            if (inStudio) v.selectFirstCompatible();
                             resetForm(v);
                         });
                     }
@@ -826,6 +840,9 @@ struct ChoiceList {
     int selected=-1, current=0, first=0, visible=7;
     Anchor anchor;
     std::shared_ptr<const vc::Catalog> models;
+    struct Voice { int slot; std::string name, format; bool enabled; };
+    std::vector<Voice> voices;
+    bool disabled(int i) const {return !voices.empty() && !voices.at(i).enabled;}
     std::function<void(int)> select;
     void move(int target) {
         current=std::clamp(target,0,int(items.size())-1);
@@ -834,7 +851,8 @@ struct ChoiceList {
     bool open() const { return !items.empty(); }
 };
 struct Overlay {
-    int notice=0, page=0;
+    int notice=0, page=0, infoTab=0;
+    std::string infoFeedback;
     std::shared_ptr<core::render::ImageStream> aboutLogo;
     std::string embedder;
     std::string profile;
@@ -869,9 +887,9 @@ struct Overlay {
         if(panel!=Panel::None) dismiss();
         panel=next;
         if(next==Panel::Inference) {
-            profile=client.desktop.hybridProfile;
-            advanced=false;
             const auto plan=client.read().connection.inference;
+            profile=plan.beatrice?client.desktop.beatriceProfile:client.desktop.hybridProfile;
+            advanced=false;
             const auto base=plan.defaultProfile.empty()?plan.profile:plan.defaultProfile;
             stages=vc::hybridRoute(profile.empty()?base:profile).value_or(vc::HybridRoute{"c","c","c"});
             preferredCard=-1;
@@ -884,19 +902,20 @@ struct Overlay {
             confirmStart=false;
         }
         if(next==Panel::About) aboutLogo=vc::brand();
-        notice=page=0;
+        notice=page=infoTab=0;
+        infoFeedback.clear();
         remember=false;
         close=vc::CloseAction::Tray;
         error.clear();
         if(next==Panel::Keys && client.hotkeys) {
             keys=client.hotkeys->bindings();
             client.hotkeys->editing(true);
-            error=client.hotkeys->error(client.desktop.language);
+            error=client.hotkeys->error(language.load());
         }
         requestUpdate();
     }
     void choose(int i) {
-        if(i<0 || i>=int(menu.items.size())) return;
+        if(i<0 || i>=int(menu.items.size()) || menu.disabled(i)) return;
         auto fn=std::move(menu.select);
         menu={};
         fn(i);
@@ -907,7 +926,12 @@ struct Overlay {
         if(!active()) return false;
         if(key.key==K::Escape && key.action==eui::KeyAction::Press) dismiss();
         else if(panel==Panel::About && !menu.open()) {
-            if(key.key==K::PageDown || key.key==K::Right) ++page;
+            if(key.key==K::Right || key.key==K::Left) {
+                infoTab=(infoTab+(key.key==K::Right?1:2))%3;
+                notice=infoTab==2?1:0;
+                page=0;
+            }
+            if(infoTab && key.key==K::PageDown) ++page;
             if(key.key==K::PageUp || key.key==K::Left) page=std::max(0,page-1);
         }
         else if(menu.open()) {
@@ -942,6 +966,18 @@ void menuChoice(std::vector<std::string> items,int index,std::function<void(int)
     m.select=std::move(apply);
     m.models=models;
     requestUpdate();
+}
+
+std::vector<std::string> languageChoices() {
+    return {"简体中文","日本語","English",tr("跟随系统")};
+}
+
+void chooseLanguage() {
+    menuChoice(languageChoices(),client.desktop.language,[](int choice){
+        client.desktop.language=choice;
+        setLanguage(desktop::displayLanguage(choice));
+        client.captureSettings();
+    });
 }
 
 void chooseFile(bool save);
@@ -1036,8 +1072,11 @@ void startWindow() {
         client.live=client.desktop.page==1;
         client.studio=client.desktop.page>=2;
         client.processing=client.desktop.page==3;
-        setLanguage(client.desktop.language);
-    } catch (...) {client.settingsUnavailable=true;}
+        setLanguage(desktop::displayLanguage(client.desktop.language));
+    } catch (...) {
+        client.settingsUnavailable=true;
+        setLanguage(desktop::displayLanguage(desktop::systemLanguage));
+    }
     try {
         client.hotkeys=std::make_unique<vc::Hotkeys>(vc::appDirectory()/"config");
         client.hotkeys->onReady([]{
@@ -1232,7 +1271,7 @@ constexpr Color rgb(unsigned n) {
 }
 // The palette is only used on the UI thread. Keep the brand bar dark in both modes.
 using Palette=vc::Palette<Color,rgb>;
-constexpr Palette lightPalette{false}, darkPalette{true};
+Palette lightPalette{false}, darkPalette{true};
 Palette palette=lightPalette;
 constexpr auto white=rgb(0xffffff);
 
@@ -1271,7 +1310,9 @@ std::string userError(const std::string& error) {
     if (has("invalid_model")) return tr("请选择有效的 RVC 模型或 Beatrice V2 ZIP");
     if (has("invalid_calibration")) return tr("请检查校准 WAV 格式和时长");
     if (has("beatrice_unavailable")) return tr("请检查服务端的 Beatrice 推理引擎");
-    if (has("hybrid_incompatible")) return tr("Hybrid 仅支持带 F0 的 48 kHz RVC v2 ONNX 模型");
+    if (has("pth_export_failed")) return tr("PTH 转换失败，请检查模型和 VCC 环境");
+    if (has("pth_export_unavailable")) return tr("导入 PTH 需要本地 RVC 转换环境");
+    if (has("hybrid_incompatible")) return tr("请检查 RVC v2 模型与当前 Hybrid 版本是否兼容");
     if (has("invalid_onnx")) return tr("请选择兼容的 RVC ONNX 模型");
     if (has("unsupported_model")) return tr("模型或精度不受支持，请检查服务端版本");
     if (has("conversion_failed")) return tr("转换失败，请检查模型和精度后重试");
@@ -1357,7 +1398,7 @@ std::string stateText(const View& v) {
 }
 
 using Action=std::function<void()>;
-constexpr auto navy=rgb(vc::navy), mint=rgb(vc::mint), navActive=rgb(0x134961);
+auto navy=rgb(palette.tone.nav), mint=rgb(palette.tone.light), navActive=rgb(palette.tone.active);
 enum class Style { Plain, Outline, Primary, Soft, Danger, Selected, Nav, Current };
 struct Layout {
     eui::Ui& ui;
@@ -1401,7 +1442,7 @@ struct Layout {
         }
         auto b=ui.rect(id);
         b.position(left+x*s,row(y,h)).size(w*s,h*s).radius(9*s)
-         .states(bg,!enabled?bg:nav?rgb(0x1a3c55):style==Style::Danger?palette.dangerHover:solid?palette.primaryHover:palette.hover,
+         .states(bg,!enabled?bg:nav?navActive:style==Style::Danger?palette.dangerHover:solid?palette.primaryHover:palette.hover,
                     !enabled?bg:nav?navActive:style==Style::Danger?palette.dangerPressed:solid?palette.primaryPressed:palette.pressed)
          .accessible(eui::AccessibleRole::Button,name.empty()?title:name).accessibleSelected(selected || marked);
         if (style==Style::Outline || (selected && !nav)) b.border(s,palette.line);
@@ -1633,12 +1674,35 @@ void selectSetting(int row) {
     };
     int selected=-1;
     std::vector<int> sizes={32,39,45,48,54,60,66,75,90,120,150,188,225,300,375};
-    if(v.connection.backend=="hybrid") sizes={45,75};
+    if(v.connection.backend=="hybrid") {
+        sizes.clear();
+        for(int n=15;n<=375;n+=15)
+            if(vc::validChunk("hybrid",n,v.connection.hybridWideWindows)
+                && (!v.connection.inference.beatrice || (v.model()&&v.model()->beatriceChunk(n)))) sizes.push_back(n);
+    }
     if(v.connection.backend=="beatrice") sizes.insert(sizes.begin(),{8,12,15,24,30});
     if(v.connection.backend=="beatrice-open") sizes.insert(sizes.begin(),30);
-    if (row==0) for(auto& m:library->models)
-        add("#"+std::to_string(m.slot)+"   "+(m.name.empty()?m.modelFile:m.name)+"   ·   "+modelFormat(m),
-            m.slot==v.selected,selected);
+    std::vector<ChoiceList::Voice> voices;
+    if (row==0) {
+        std::map<int,ChoiceList::Voice> entries;
+        for (int slot:library->occupied) {
+            const auto it=library->unavailable.find(slot);
+            auto label=it==library->unavailable.end()?std::pair<std::string,std::string>{}:it->second;
+            entries[slot]={slot,label.first,label.second,false};
+        }
+        for (const auto& m:library->models) {
+            const auto& h=v.connection;
+            const bool enabled=!m.descriptor.playbackOnly && m.supportsBackend(h.backendFor(m));
+            entries[m.slot]={m.slot,m.name.empty()?m.modelFile:m.name,modelFormat(m),enabled};
+        }
+        for (auto& [number,entry]:entries) {
+            if (entry.name.empty()) entry.name=entry.format.empty()?tr("模型"):entry.format;
+            if (!entry.enabled) entry.format=tr("不支持")+(entry.format.empty()?"":"   ·   "+entry.format);
+            add("#"+std::to_string(number)+"   "+entry.name+"   ·   "+entry.format,number==v.selected,selected);
+            voices.push_back(entry);
+        }
+        if (voices.empty()) return;
+    }
     if (row==1) for(auto& gpu:library->gpus)
         add(gpu.id<0?"CPU":"GPU "+std::to_string(gpu.id)+"   "+gpu.name,gpu.id==v.draft.gpu,selected);
     if (row==2) for(auto& detector:library->detectors)
@@ -1653,12 +1717,12 @@ void selectSetting(int row) {
             add(beatriceLabel(engine),engine==v.targetBackend(),selected);
         }
     }
-    menuChoice(std::move(choices),selected,[v,selected,row,library,engines,sizes](int i){
+    menuChoice(std::move(choices),selected,[v,selected,row,library,engines,sizes,voices](int i){
         auto latest=client.read();
         if(latest.connection.catalog!=library || latest.selected!=v.selected ||
            latest.streaming!=v.streaming || (latest.running && !latest.adjustable())) return;
         if (i<0 || i==selected) return;
-        if (row==0) client.preview(library->models.at(i).slot);
+        if (row==0) { if (voices.at(i).enabled) client.preview(voices.at(i).slot); }
         else if(row==5) client.update([&](View& next) {
             if((next.running && !next.adjustable()) || next.selected!=v.selected || next.connection.catalog!=library) return;
             next.requestedEngine=engines.at(i);
@@ -1672,9 +1736,21 @@ void selectSetting(int row) {
             if (row==4) t.speaker=i;
         });
     },row==0?library:nullptr);
+    if (row==0) overlay.menu.voices=std::move(voices);
 }
 
 #include "library_ui.inc"
+std::string beatriceDevice(const vc::Inference& plan,const std::string& id) {
+    if (id=="ort") return "ONNX CPU";
+    if (id=="cpu") return "OpenVINO CPU";
+    const auto route=vc::hybridRoute(id);
+    if (!route) return "—";
+    const int ov=vc::ovIndex(route->front());
+    if (ov>=0) return "OpenVINO GPU."+std::to_string(ov);
+    const int cuda=vc::cudaIndex(route->front());
+    return cuda>=0?"CUDA "+std::to_string(cuda):"—";
+}
+
 #include "audio_ui.inc"
 #include "live_ui.inc"
 #include "server_ui.inc"
@@ -1691,7 +1767,7 @@ void studio(Layout& l,float w,const View& v) {
     const float side=std::clamp(w*.395f,302.f,380.f), x=side+18, rw=w-x;
     l.box("library",0,0,side,420,palette.paper,17,true);
     l.text("library.title",20,13,158,38,tr("我的模型"),20,palette.ink,650);
-    auto count=h.catalog?h.catalog->models.size():0;
+    auto count=h.catalog?std::max(h.catalog->models.size(),h.catalog->occupied.size()):0;
     l.button("manage",side-134,14,114,36,tr("模型管理"),[]{
         client.managing=true;
         cancelForm();
@@ -1725,7 +1801,7 @@ void studio(Layout& l,float w,const View& v) {
     if(beatrice) {
         const bool dual=vc::isBeatriceBackend(h.beatricePreference)&&m->supportsBackend("beatrice")&&m->supportsBackend("beatrice-open");
         if(dual) pick(5,20,305,side-40,beatriceLabel(target),idle&&!h.busy&&!h.passthrough);
-        else l.text("cpu",20,305,side-40,40,compatible?beatriceLabel(target):"—",17,palette.ink,550);
+        else l.text("cpu",20,305,side-40,40,compatible?(hybrid?"Beatrice V2   /   FP32":beatriceLabel(target)):"—",17,palette.ink,550);
     }
     else if(hybrid && !pending && h.stageDevices.size()==3) {
         std::string devices,timings;
@@ -1791,24 +1867,24 @@ void studio(Layout& l,float w,const View& v) {
              canEdit&&!client.options.shared&&parameter("detector")&&!h.catalog->detectors.empty());
     }
     l.text("block",x+20,276,113,40,tr("音频分块"),16);
-    pick(3,x+133,276,rw-153,pending?"—":blockLabel(d.chunk),canEdit&&!client.options.shared);
-    const float width=hybrid?(rw-48)/2:(rw-56)/3;
+    pick(3,x+133,276,rw-153,pending?"—":blockLabel(d.chunk),canEdit&&!client.options.shared&&!(beatrice&&m->isONNX));
+    const float width=hybrid&&!h.hybridWideWindows?(rw-48)/2:(rw-56)/3;
     int i=0;
-    const auto presets=target=="beatrice-open"?std::array{30,60,120}:beatrice?std::array{15,30,75}:std::array{45,75,120};
+    const auto presets=hybrid&&beatrice?std::array{30,60,75}:target=="beatrice-open"?std::array{30,60,120}:beatrice?std::array{15,30,75}:std::array{45,75,120};
     for (int chunk:presets) {
-        if(!vc::validChunk(target,chunk)) continue;
+        if(!vc::validChunk(target,chunk,h.hybridWideWindows)) continue;
         const bool selected=d.chunk==chunk&&!pending;
         l.button("preset"+std::to_string(i),x+20+i*(width+8),331,width,36,
                  i==0?tr("低延迟"):i==1?tr("均衡"):tr("稳定"),
                  [chunk]{edit([chunk](auto& t){t.chunk=chunk;});},
-                 canEdit&&!client.options.shared&&!selected,selected?Style::Soft:Style::Outline,blockLabel(chunk));
+                 canEdit&&!client.options.shared&&!selected&&!(beatrice&&m->isONNX),selected?Style::Soft:Style::Outline,blockLabel(chunk));
         ++i;
     }
     const auto advice=m&&!compatible?tr("请选择兼容的模型"):
         pending&&v.selected==h.slot?tr("切换引擎后可调整参数"):pending?tr("切换后再调整新模型参数"):
         client.options.shared?(h.sharedSwitch?tr("共享时分块固定，参数仅在本窗口生效"):tr("当前共享模式固定模型和分块")):
         d.indexRatio==0&&parameter("protect")?tr("启用索引混合后可调辅音保护"):tr("声音断续时，请尝试更长的分块");
-    if(!client.options.shared && m && !beatrice && m->canOverride && !pending && h.backend=="legacy") {
+    if(!client.options.shared && m && !beatrice && m->canOverride && !pending && (h.backend=="legacy" || h.backend=="hybrid")) {
         const auto title=tr("嵌入器覆盖");
         const bool fallback=m->overrideEmbedder!=m->activeOverride;
         const auto value=fallback?tr("覆盖不可用，使用默认"):m->activeOverride.empty()?
@@ -1849,7 +1925,7 @@ void queuePlot(Layout& l,float w,const View& v,unsigned chunk) {
     const auto& bars=v.history.bars;
     const auto& observed=v.history.observed;
     const bool monitor=!client.options.monitor.empty();
-    const Color colors[]={rgb(palette.dark?0x8cb2ff:0x4480dc),palette.accent,rgb(palette.dark?0xffbd79:0xc16a18)};
+    const Color colors[]={vc::accentIndex==3?rgb(palette.dark?0xffa6ca:0xbf326b):rgb(palette.dark?0x8cb2ff:0x4480dc),palette.accent,vc::accentIndex==4?rgb(palette.dark?0xff9cce:0xbf326b):rgb(palette.dark?0xffbd79:0xc16a18)};
     const std::size_t values[]={e.inputQueued,e.mainQueued,e.monitorQueued};
     unsigned ceiling=chunk+100;
     for(const auto& bar:bars) for(auto ms:bar) ceiling=std::max(ceiling,ms);
@@ -1906,10 +1982,9 @@ void bufferPanel(Layout& l,float w,const View& v) {
     l.text("live.state",18,6,w-104,32,v.commandPending?tr("正在应用设置"):clearing?tr("正在清理缓冲"):stateText(v),18,
            !v.error.empty()?palette.red:active?palette.green:palette.ink,600);
     l.text("clock",w-94,6,76,32,timeText(p.outputFrames),16,palette.muted,500,2);
-    const auto name=h.modelName.empty()?"#"+std::to_string(h.slot):h.modelName;
     const bool beatrice=vc::isBeatriceBackend(h.backend);
     l.text("live.model",18,36,w-(chunk?(beatrice?122:154):36),24,h.slot<0?tr("连接后显示当前模型"):
-        beatrice?beatriceLabel(h.backend):name+" / "+h.device,beatrice?13:14,palette.muted);
+        beatrice?beatriceLabel(h.backend):h.device,beatrice?13:14,palette.muted);
     if (chunk) {
         if(!beatrice) for(int i=0;i<3;++i) l.box("dash."+std::to_string(i),w-113+i*7,47,4,1.5f,palette.muted);
         l.text("chunk",w-109,36,91,24,tr("分块 ")+std::to_string(chunk)+" ms",13,palette.muted,400,2);
@@ -1948,7 +2023,7 @@ void bufferPanel(Layout& l,float w,const View& v) {
     l.button("flush",18,348,w-36,36,clearing?tr("正在清理…"):tr("清理缓冲    F7"),[]{client.resetBuffer();},
              canClear,canClear?Style::Soft:Style::Outline);
     const std::string note=o.autoClear&&limit>o.bufferLimitMs?tr("受分块限制，实际阈值 ")+std::to_string(limit)+" ms":
-        o.autoClear?tr("超过阈值自动丢弃积压，短暂静音"):tr("关闭后仍保留 3 秒保护上限");
+        o.autoClear?tr("超过阈值后在输出静音时清理"):tr("关闭后仍保留 3 秒保护上限");
     l.text("flush.note",12,386,w-24,27,note,13,palette.muted,400,1);
 }
 
@@ -1980,7 +2055,7 @@ void status(Layout& l,float w,const View& v) {
     pair(3,tr("处理分块"),h.blockFrames?std::to_string(h.blockFrames/48)+" ms":"—");
     l.box("rule",22,374,w-44,1,palette.line);
     l.text("backend",22,379,w-44,36,p.linkRtf>=0?rtfSummary(p):h.backend.empty()?tr("本机处理  ·  48 kHz"):
-           vc::isBeatriceBackend(h.backend)?beatriceLabel(h.backend)+" / CPU / 48 kHz":"RVC   /   "+h.backend+"   /   48 kHz",14,palette.muted);
+           h.inference.beatrice?"Beatrice / "+beatriceDevice(h.inference,h.inference.profile)+" / 48 kHz":vc::isBeatriceBackend(h.backend)?beatriceLabel(h.backend)+" / CPU / 48 kHz":"RVC   /   "+h.backend+"   /   48 kHz",14,palette.muted);
 }
 
 void openSharedWindow() {
@@ -2069,9 +2144,17 @@ void footer(Layout& l,float w,const View& v) {
         else if(v.result=="converted") next=tr("已创建 ONNX 模型，返回设置即可切换");
         else if(v.result=="edited") next=tr("模型资料已更新");
         else if(v.result=="moved") next=tr("已移动到新槽位");
+        else if(v.form.action==LibraryAction::Import && h.backend=="hybrid" &&
+                (v.form.weights.extension()==L".pth" || v.form.weights.extension()==L".PTH"))
+            next=tr("请仅导入可信 PTH，将自动转为 ONNX 并保留原件");
         else if(v.form.action==LibraryAction::Import) next=tr("请只导入可信来源的模型和索引");
         else if(h.backend=="hybrid"&&h.catalog&&!h.catalog->canImport("onnx"))
             next=tr("请更新 Hybrid 环境以启用 ONNX 导入");
+        else if(h.backend=="hybrid"&&h.catalog&&h.catalog->canImport("zip"))
+            next=tr("Beatrice 推荐导入原始 ZIP，保留说话人和分块选择。");
+        else if(h.backend=="hybrid"&&h.catalog&&h.catalog->canImport("pth"))
+            next=tr("可导入 PTH 或 ONNX，已有槽位将保留");
+        else if(h.backend=="hybrid"&&h.hybridLongContext) next=tr("导入 PTH 需要本地 RVC 转换环境");
         else if(h.backend=="hybrid"&&h.catalog&&h.catalog->occupied.size()>h.catalog->models.size())
             next=tr("不兼容或不完整的槽位已保留。Hybrid 仅支持带 F0 的 48 kHz RVC v2 ONNX 模型");
         else if(v.model()&&v.model()->descriptor.playbackOnly) next=tr("只读");
@@ -2082,7 +2165,10 @@ void footer(Layout& l,float w,const View& v) {
     else if(c.studio) {
         if(!idle && !v.streaming) next=tr("正在读取服务端状态，请稍候");
         else if(v.connection.busy || v.connection.passthrough) next=tr("请先停止服务端音频并关闭直通模式");
-        else if(h.backend=="hybrid"&&!v.model()) next=tr("Hybrid 仅支持带 F0 的 48 kHz RVC v2 ONNX 模型");
+        else if(h.backend=="hybrid"&&h.catalog&&h.catalog->canImport("zip")&&!v.model()) next=tr("请导入 RVC v2 或 Beatrice rc.0 模型");
+        else if(h.hybridRvcV2&&!v.model()) next=tr("请在模型管理中导入 RVC v2 模型");
+        else if(h.backend=="hybrid"&&!v.model()) next=h.catalog&&h.catalog->canImport("pth")?
+            tr("Hybrid 需要带 F0 的 48 kHz RVC v2 模型"):tr("Hybrid 仅支持带 F0 的 48 kHz RVC v2 ONNX 模型");
         else if(v.model()&&v.model()->descriptor.playbackOnly&&!v.switching()&&h.ready)
             next=tr("当前模型仅可使用，无法修改设置或资料");
         else if(v.model()&&v.model()->beatrice()&&!v.model()->supportsBackend(v.targetBackend()))
@@ -2151,7 +2237,15 @@ const DslAppConfig& dslAppConfig() {
 void compose(eui::Ui& ui,const eui::Screen& screen) {
     const auto mode=client.desktop.theme;
     const bool dark=mode==vc::ThemeMode::Dark || (mode==vc::ThemeMode::System && systemDark);
-    if(palette.dark!=dark) palette=dark?darkPalette:lightPalette;
+    if (vc::accentIndex!=client.desktop.accent) {
+        vc::accentIndex=std::clamp(client.desktop.accent,0,vc::accentCount-1);
+        lightPalette=Palette{false};
+        darkPalette=Palette{true};
+    }
+    palette=dark?darkPalette:lightPalette;
+    navy=rgb(palette.tone.nav);
+    mint=rgb(palette.tone.light);
+    navActive=rgb(palette.tone.active);
     // EUI captures the clear color once at startup. Repaint the entire client area on a theme change.
     ui.rect("window.background").size(screen.width,screen.height).color(palette.canvas).build();
     if (!overlay.active() || overlay.panel==Panel::Server) {
@@ -2187,16 +2281,18 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
     const bool showName=w>=876;
     if(showName) {
         l.text("brand",55,0,122,26,"Voice Changer",17,white,700);
-        l.text("product",55,26,122,18,"N A T I V E",12,mint,650);
+        l.text("product",55,26,122,18,"C L I E N T",12,mint,650);
     }
     const float tabX=showName?178.f:55.f;
     // Keep language selection in Settings when a separate shortcut would compress the tabs.
     const bool quickLanguage=tools-tabX>=330;
     const float gear=tools-(quickLanguage?38.f:0.f);
     const float tabWidth=std::min(116.f,(gear-tabX-6)/4);
-    for(int i=0;i<4;++i) {
+    for (int position=0;position<4;++position) {
+        constexpr int order[]{1,2,3,0};
+        const int i=order[position];
         bool selected=client.studio?(client.processing?i==3:i==2):int(client.live)==i;
-        l.button(i==3?"audio":i==2?"studio":i?"live":"file",tabX+4+i*tabWidth,5,tabWidth-2,38,
+        l.button(i==3?"audio":i==2?"studio":i?"live":"file",tabX+4+position*tabWidth,5,tabWidth-2,38,
                  i==3?tr("音频处理"):i==2?tr("模型设置"):i?tr("实时变声"):tr("文件变声"),
                  [i]{if(i>=2) client.settings(i==3);else client.setMode(i!=0);},
                  (idle || (v.streaming && i!=0))&&!selected,selected?Style::Current:Style::Nav);
@@ -2207,10 +2303,7 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
            "M10 1.5h4l.5 2.4 1.5.6 2-1.3 2.8 2.8-1.3 2 .6 1.5 2.4.5v4l-2.4.5-.6 1.5 1.3 2-2.8 2.8-2-1.3-1.5.6-.5 2.4h-4l-.5-2.4-1.5-.6-2 1.3-2.8-2.8 1.3-2-.6-1.5-2.4-.5v-4l2.4-.5.6-1.5-1.3-2 2.8-2.8 2 1.3 1.5-.6z M15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0",mint);
     l.button("about",gear+38,5,38,38,"",[]{overlay.begin(Panel::About);},true,Style::Nav,tr("关于与许可证"));
     l.icon("about.glyph",gear+46,13,22,"M12 2a10 10 0 1 1 0 20a10 10 0 1 1 0-20 M12 11v6 M12 7v.4",mint);
-    if(quickLanguage) l.button("lang",tools+39,5,36,38,client.desktop.language==0?"中":client.desktop.language==1?"JA":"EN",[]{
-        menuChoice({"简体中文","日本語","English"},client.desktop.language,
-                   [](int choice){setLanguage(client.desktop.language=choice);});
-    },idle,Style::Nav,"Language");
+    if(quickLanguage) l.button("lang",tools+39,5,36,38,language.load()==0?"中":language.load()==1?"JA":"EN",chooseLanguage,idle,Style::Nav,"Language");
     l.box("signal",tools+80,20,9,9,linked?mint:rgb(0x93afbf),5);
     l.button("port",tools+91,5,61,38,client.options.target.remote()?"LAN":client.port,
              []{overlay.begin(Panel::Server);},idle,Style::Nav,tr("服务器与音频设备"));
@@ -2225,7 +2318,7 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
         const float x=buttons+2+i*37;
         const auto id="window."+std::to_string(i);
         ui.rect(id).position(l.left+x*s,l.top+5*s).size(36*s,38*s).radius(8*s)
-            .states(navy,i==2?rgb(0xc53a52):rgb(0x1a3c55),i==2?rgb(0x99203c):navActive)
+            .states(navy,i==2?rgb(0xc53a52):navActive,i==2?rgb(0x99203c):navActive)
             .accessible(eui::AccessibleRole::Button,tr(title)).cursor(eui::CursorShape::Hand)
             .onClick([hwnd,action]{
                 if(action==SC_CLOSE) PostMessageW(hwnd,WM_CLOSE,0,0);
@@ -2249,7 +2342,7 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
         panel.left+=(w-right)*s;
         if(client.live) {
             auto inputs=l;
-            if (v.connection.backend=="hybrid") {
+            if (!v.connection.backend.empty()) {
                 client.sampleLive();
                 inferenceStrip(l,w,v);
                 constexpr float density=.81f;

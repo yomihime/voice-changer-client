@@ -181,6 +181,7 @@ void compose(eui::Ui& ui,const eui::Screen& screen) try {
         auto& v=client.view;
         auto lib=std::make_shared<vc::Catalog>();
         lib->gpus={{-1,"CPU"},{0,"NVIDIA GeForce RTX"}};
+        lib->occupied={10};
         lib->models={{10,48000,"sample_voice","","sample_voice.pth","sample_voice.index",true,false}};
         lib->models[0].canOverride=true;
         lib->models[0].channels=768;
@@ -296,6 +297,10 @@ void compose(eui::Ui& ui,const eui::Screen& screen) try {
         snapshot("audio");
         client.processing=false;
         client.managing=true;
+    }
+    if(frame==89) {
+        snapshot("library-zh");
+        setLanguage(client.desktop.language=1);
     }
     if(frame==92) {
         snapshot("library");
@@ -720,17 +725,19 @@ void compose(eui::Ui& ui,const eui::Screen& screen) try {
     if(frame==314) {
         if(overlay.panel!=Panel::About) throw std::runtime_error("Missing about panel");
         snapshot("about");
+        onKey({K::Right});
         onKey({K::PageDown});
         if(overlay.page!=1) throw std::runtime_error("License page was not changed");
     }
-    if(frame==316) {
+    if(frame==317) {
         snapshot("license-menu");
         onKey({K::Down}); onKey({K::Enter});
-        if(overlay.page || overlay.notice!=1) throw std::runtime_error("License selection failed");
+        if(overlay.page || overlay.notice!=2) throw std::runtime_error("License selection failed");
         setLanguage(client.desktop.language=2);
     }
     if(frame==320) {
-        snapshot("about-en");
+        snapshot("third-party-en");
+        onKey({K::Right});
         onKey({K::Escape});
         if(overlay.active()) throw std::runtime_error("About did not close");
         setLanguage(client.desktop.language=1);
@@ -915,7 +922,26 @@ void compose(eui::Ui& ui,const eui::Screen& screen) try {
         client.control.reset();
         v.error.clear();
     }
-    if (frame==524) glfwSetWindowShouldClose(glfwGetCurrentContext(),1);
+    if (frame==564) {
+        overlay.dismiss();
+        auto& h=client.view.connection;
+        h.engineId="rvc-hybrid";
+        h.engineVersion="1.15.0";
+        client.live=true;
+        client.studio=client.processing=client.managing=false;
+        client.desktop.accent=0;
+        h.device="cuda:0";
+        h.modelName="Voice A";
+        client.desktop.theme=vc::ThemeMode::Light;
+        client.view.error.clear();
+        overlay.begin(Panel::About);
+    }
+    if (frame>=564 && frame<576) {
+        int lang=(frame-564)/4;
+        setLanguage(client.desktop.language=lang);
+        if(frame%4==3) snapshot("product-"+std::to_string(lang));
+    }
+    if(frame==576) glfwSetWindowShouldClose(glfwGetCurrentContext(),1);
     composeClient(ui,screen);
     // Switching modes or starting a stream must not move window controls,
     // change the navigation scale, or push the footer below the client area.
@@ -1023,6 +1049,7 @@ void compose(eui::Ui& ui,const eui::Screen& screen) try {
             v.history.sample(e,i);
         }
     }
+    if(frame==423) client.desktop.theme=vc::ThemeMode::Light;
     if (frame==425 || frame==428 || frame==431) {
         if (ui.find("inference.open")->onClick || !ui.find("voice.cover"))
             throw std::runtime_error("Live reconfiguration or missing cover");
@@ -1243,7 +1270,86 @@ void compose(eui::Ui& ui,const eui::Screen& screen) try {
             if (!ui.find(id) || !ui.find(id)->onClick) throw std::runtime_error("Shared Official setting missing");
         click("session.mode");
     }
-    if (frame==516) overlay.dismiss();
+    if (frame==516) {
+        overlay.dismiss();
+        auto& h=client.view.connection;
+        auto catalog=std::make_shared<vc::Catalog>(*h.catalog);
+        catalog->occupied.push_back(99);
+        catalog->unavailable[99]={"Studio Voice","BeatriceV2"};
+        h.catalog=catalog;
+        client.options.shared=h.shared=false;
+        selectSetting(0);
+    }
+    if (frame==519) {
+        snapshot("compatibility");
+        auto& list=overlay.menu;
+        int last=int(list.items.size())-1;
+        if (!list.disabled(last) || ui.find("option."+std::to_string(last))->onClick)
+            throw std::runtime_error("Unsupported slot enabled");
+        list.move(last);
+        onKey({K::Enter});
+        if (!list.open() || client.view.selected==99) throw std::runtime_error("Unsupported slot selected");
+        overlay.dismiss();
+        auto& h=client.view.connection;
+        h.backend="hybrid";
+        h.inference.policy="111";
+        h.inference.stageControls=true;
+        h.inference.profiles={"cpu"};
+        for (auto& options:h.inference.stageOptions) options={"c","n"};
+        overlay.begin(Panel::Inference);
+    }
+    if (frame==522) click("inference.npu");
+    if (frame==525) {
+        click("preset.mix-n-n-n");
+        click("inference.advanced");
+    }
+    if (frame==528) {
+        snapshot("experimental-npu");
+        if (overlay.profile!="mix-n-n-n") throw std::runtime_error("NPU preset unavailable");
+        overlay.dismiss();
+        overlay.begin(Panel::Preferences);
+    }
+    if (frame==531) click("accent.1");
+    if (frame==534) {
+        snapshot("accent-grape");
+        if (vc::accentIndex!=1) throw std::runtime_error("Accent switch failed");
+        click("accent.2");
+        client.desktop.theme=vc::ThemeMode::Dark;
+    }
+    if (frame==538) {
+        snapshot("accent-mint-dark");
+        click("accent.4");
+    }
+    if (frame==541) {
+        if (vc::accentIndex!=4) throw std::runtime_error("Honey accent missing");
+        snapshot("honey-dark");
+        setLanguage(client.desktop.language=1);
+        client.desktop.theme=vc::ThemeMode::Light;
+    }
+    if (frame==544) {
+        snapshot("honey-ja");
+        setLanguage(client.desktop.language=2);
+    }
+    if (frame==547) snapshot("honey-en");
+    if (frame==550) {
+        overlay.dismiss();
+        auto& plan=client.view.connection.inference;
+        if (plan.blocked("mix-r-r-r",false)==vc::Inference::Block::None) throw std::runtime_error("Unadvertised ROCm");
+        for (auto& options:plan.stageOptions) options={"o","r","n","c"};
+        if (plan.blocked("mix-r-r-r",true)!=vc::Inference::Block::Shared) throw std::runtime_error("Shared ROCm");
+        overlay.begin(Panel::Inference);
+    }
+    if (frame==553) click("inference.rocm");
+    if (frame==556) {
+        click("preset.mix-r-r-r");
+        if (!overlay.advanced) click("inference.advanced");
+    }
+    if (frame==559) {
+        if (overlay.profile!="mix-r-r-r") throw std::runtime_error("ROCm preset unavailable");
+        snapshot("experimental-rocm");
+        setLanguage(client.desktop.language=0);
+    }
+    if (frame==562) snapshot("experimental-rocm-zh");
 
     if (frame==408 || frame==410) {
         for (auto id:{"server.start","server.stop","server.device.0","server.chunk"})
@@ -1369,7 +1475,10 @@ void compose(eui::Ui& ui,const eui::Screen& screen) try {
         client.reader.join();
     }
     if(frame==310 || frame==321) click("about");
-    if(frame==314) click("info.choose");
+    if(frame==313 && (!ui.find("info.copy") || !ui.find("info.link.4")))
+        throw std::runtime_error("Product info missing");
+    if(frame==314) click("info.tab.2");
+    if(frame==315) click("info.choose");
     if(frame==324) click("info.ok");
     if(frame==47) click("embedder");
     if(frame==50) {

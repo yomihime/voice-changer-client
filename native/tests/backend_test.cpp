@@ -43,6 +43,8 @@ void edit(vc::BackendClient& client, const std::string& scenario, const std::str
     } else if (scenario == "edit_reload") {
         expect(!info.ready && client.selectModel(info,info.slot).ready,"Failed to reload current slot");
     } else if (scenario == "edit_all") {
+        expect(info.serverVersion=="0.1.0-alpha.1" && info.engineVersion=="1.0.0" &&
+               info.engineId=="vcc" && !info.remoteHost, "Host version metadata lost");
         next = {-1, -12, 32, 0.7, 0.25, "dio"};
         const auto out = client.applySettings(info, next);
         expect(out.ready && out.device == "cpu" && out.tuning.tran == -12 && out.blockFrames == 4096
@@ -349,6 +351,26 @@ void hybrid(vc::BackendClient& client, const std::string& scenario, const std::s
         return;
     }
     const auto info=client.probe();
+    if (scenario=="hybrid_wide") {
+        expect(info.hybridWideWindows && !vc::validChunk("hybrid",60) &&
+               vc::validChunk("hybrid",15,true) && !vc::validChunk("hybrid",16,true),"Window negotiation");
+        auto desired=info.tuning;
+        desired.extraFrames=480000;
+        desired.crossfadeFrames=4080;
+        desired.chunk=375;
+        const auto now=client.applySettings(info,desired);
+        expect(now.ready && now.tuning.extraFrames==480000 && now.tuning.chunk==375,"Wide window readback");
+        return;
+    }
+    if (scenario=="hybrid_long") {
+        expect(info.hybridLongContext && info.catalog->canImport("pth"),"Missing Hybrid 1.8 capabilities");
+        auto desired=info.tuning;
+        desired.extraFrames=144000;
+        desired.crossfadeFrames=4080;
+        const auto now=client.applySettings(info,desired);
+        expect(now.ready && now.tuning.extraFrames==144000 && now.tuning.crossfadeFrames==4080,"Long context readback");
+        return;
+    }
     if (scenario=="hybrid_library") {
         expect(info.ready && info.modelManagement && info.catalog->canImport("onnx")
             && !info.catalog->canImport("pth") && !info.catalog->canImport("zip")
@@ -366,6 +388,15 @@ void hybrid(vc::BackendClient& client, const std::string& scenario, const std::s
         "Invalid hybrid descriptor");
     auto next=info.tuning;
     next.tran=1;
+    if (scenario=="hybrid_adjust") {
+        next.tran=info.tuning.tran;
+        next.extraFrames=15360;
+        next.crossfadeFrames=1440;
+        const auto applied=client.applySettings(info,next);
+        expect(applied.hybridContext && applied.tuning.extraFrames==15360 && applied.tuning.crossfadeFrames==1440,
+            "Hybrid context readback failed");
+        return;
+    }
     if (scenario=="hybrid_extra") next.extraFrames=0;
     if (scenario=="hybrid_fade") next.crossfadeFrames=64;
     if (scenario=="hybrid_gpu") next.gpu=0;

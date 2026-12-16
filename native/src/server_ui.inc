@@ -25,8 +25,8 @@ void useLocalPort() {
 
 void showCenter(const wchar_t* action) {
     overlay.error.clear();
-    if(!desktop::App(true).launch(action,client.desktop.language))
-        overlay.error=tr("无法打开 VoiceChangerCenter.exe，请重新解压完整的客户端包。");
+    if(!desktop::App(true).launch(action,language.load()))
+        overlay.error=tr("无法打开 update.exe，请重新解压完整的客户端包。");
 }
 
 void serverPanel(Layout& l,float w) {

@@ -21,6 +21,8 @@ static_assert(std::atomic<double>::is_always_lock_free);
 constexpr size_t sampleRate = 48000;
 constexpr size_t jitter = sampleRate / 50; // 20 ms, independent of network block size
 constexpr size_t maxJitter = 5 * jitter;
+constexpr size_t quietWindow = sampleRate / 20; // 50 ms, not a zero crossing
+constexpr float quietPeak = .001f; // -60 dBFS
 
 void validateLayout(size_t frames, size_t limit) {
     if (frames < 128 || frames > sampleRate ||
@@ -45,7 +47,7 @@ class Fifo {
     std::vector<float> data_;
     const size_t mask_;
     std::atomic<uint64_t> write_{0};
-    std::atomic<uint64_t> read_{0};
+    std::atomic<uint64_t> read_{0}, lastSound_{0};
 
 public:
     std::atomic<uint64_t> dropped{0};
@@ -57,8 +59,13 @@ public:
         const auto start = write_.load(std::memory_order_relaxed);
         const auto used = start - read_.load(std::memory_order_acquire);
         const auto count = std::min(frames, capacity_ - static_cast<size_t>(used));
-        for (size_t i = 0; i < count; ++i)
-            data_[(start + i) & mask_] = scale(samples[i], gain);
+        uint64_t audible = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const float sample = scale(samples[i], gain);
+            data_[(start + i) & mask_] = sample;
+            if (std::abs(sample) > quietPeak / maxGain) audible = start + i + 1;
+        }
+        if (audible) lastSound_.store(audible);
         write_.store(start + count, std::memory_order_release);
         if (count < frames) dropped.fetch_add(frames - count, std::memory_order_relaxed);
     }
@@ -83,7 +90,10 @@ public:
         read_.store(view.start + frames, std::memory_order_release);
     }
 
+    bool silentTail() const noexcept { return read_.load() >= lastSound_.load(); }
+
     void reset(bool clearCounters) noexcept {
+        lastSound_.store(0);
         std::fill(data_.begin(), data_.end(), 0.f);
         write_.store(0);
         read_.store(0);
@@ -172,6 +182,7 @@ class Output {
     size_t margin_;
     size_t startup_;
     DriftResampler drift_;
+    std::atomic<size_t> quiet_{0};
 
 public:
     Fifo queue;
@@ -179,14 +190,15 @@ public:
     std::atomic<float> gain{1};
 
     explicit Output(size_t batch, size_t limit = 0, bool cpuJitter = false)
-        : batch_(batch), limit_(batch ? limit : 0),
+        : batch_(batch), limit_(limit),
           initial_(batch && cpuJitter ? maxJitter : std::clamp(batch / 2, jitter, 3 * jitter)),
           margin_(initial_), startup_(initial_),
-          queue(limit_ ? limit_ + batch : 3 * batch + 4 * jitter) {}
+          queue(limit_ ? 3 * sampleRate + batch : 3 * batch + 4 * jitter) {}
 
     double ppm() const noexcept { return drift_.ppm(); }
 
     void restart() noexcept {
+        quiet_.store(0);
         startup_ = margin_ = initial_;
         drift_.reset();
     }
@@ -197,17 +209,38 @@ public:
         restart();
     }
 
+    bool quiet() const noexcept { return queue.silentTail() && quiet_.load() >= quietWindow; }
+
     void render(float* out, size_t frames) noexcept {
+        read(out, frames);
+        size_t n = quiet_.load(std::memory_order_relaxed);
+        for (size_t i = 0; i < frames; ++i)
+            n = std::abs(out[i]) > quietPeak ? 0 : std::min(quietWindow, n + 1);
+        quiet_.store(n);
+    }
+
+private:
+    void read(float* out, size_t frames) noexcept {
         auto view = queue.view();
         const size_t batch = batch_ ? batch_ : frames;
         // Each sink can catch up independently. Keep the newest packet and its cushion.
-        if (view.count > (limit_ ? limit_ : 2 * batch + 2 * margin_)) {
-            const auto skip = view.count - batch - margin_;
-            queue.dropped.fetch_add(skip, std::memory_order_relaxed);
-            view.start += skip;
-            view.count -= skip;
-            drift_.reset();
-            startup_ = 0;
+        if (view.count > (limit_ ? std::max(limit_, batch + margin_) : 2 * batch + 2 * margin_)) {
+            size_t skip = view.count - batch - margin_;
+            // In live mode only shorten an established pause. Stop at the
+            // first consonant, including any speech not yet rendered.
+            if (limit_) {
+                size_t blank = 0;
+                if (quiet_.load() >= quietWindow)
+                    while (blank < skip && std::abs(view[blank]) <= quietPeak / maxGain) ++blank;
+                skip = blank;
+            }
+            if (skip) {
+                queue.dropped.fetch_add(skip, std::memory_order_relaxed);
+                view.start += skip;
+                view.count -= skip;
+                drift_.reset();
+                startup_ = 0;
+            }
         }
         // Start a device-time delay upon first receipt. Waiting for another
         // whole packet to cross a depth threshold adds a full block of latency.
@@ -254,7 +287,7 @@ struct AudioEngine::State {
     State(size_t frames, bool enabled, bool dryMonitor, size_t threshold = 0, bool pass = false,
           bool extraJitter = false)
         : block(frames), limit(threshold), monitorEnabled(enabled), dry(enabled && dryMonitor), passthrough(pass),
-          cpuJitter(extraJitter), input(limit ? limit + maxJitter : std::max(3 * frames, 3 * jitter)),
+          cpuJitter(extraJitter), input(limit ? 3 * sampleRate + maxJitter : std::max(3 * frames, 3 * jitter)),
           main(pass ? 0 : frames, limit, cpuJitter),
           monitor(dry || !enabled ? 0 : frames, limit, cpuJitter) {}
 };
@@ -316,6 +349,14 @@ void AudioEngine::publish(const float* converted, size_t frames) noexcept {
         if (monitorWriters_.enter()) s.monitor.queue.push(converted, frames, 1);
         monitorWriters_.leave();
     }
+}
+
+bool AudioEngine::requestQuietReset() noexcept {
+    const auto& s = *state_;
+    if (!control_ || !s.main.quiet() ||
+        (s.monitorEnabled && !monitorWriters_.pending() && !s.monitor.quiet())) return false;
+    uint64_t idle = 0;
+    return control_->state_.compare_exchange_strong(idle, StreamControl::muted);
 }
 
 void AudioEngine::detachMonitor() noexcept {

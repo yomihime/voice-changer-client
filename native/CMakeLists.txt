@@ -138,7 +138,7 @@ if(VC_GUI)
         "EUI-NEO\n${EUI_LICENSE}\n\nGLFW\n${GLFW_LICENSE}\n\nminiaudio\n${AUDIO_LICENSE}\n\n"
         "nlohmann/json\nMIT License\nCopyright (c) 2013 - 2025 Niels Lohmann <https://nlohmann.me>\n\n${mit_terms}\n")
     set_property(SOURCE src/gui.cpp tests/render_test.cpp APPEND PROPERTY OBJECT_DEPENDS
-        "${CMAKE_CURRENT_BINARY_DIR}/notices.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/about_ui.inc")
+        "${CMAKE_CURRENT_BINARY_DIR}/notices.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/about_ui.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/product.hpp")
     add_executable(VoiceChangerNative WIN32 "${brand_rc}" src/gui.cpp "${eui_main}")
     target_compile_definitions(VoiceChangerNative PRIVATE EUI_APP_RUNNER_LIBRARY)
     set_property(SOURCE src/gui.cpp src/tray.cpp tests/render_test.cpp APPEND PROPERTY OBJECT_DEPENDS

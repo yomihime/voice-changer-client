@@ -28,7 +28,7 @@ struct Inference {
     std::array<std::vector<std::string>,3> stageOptions;
     std::map<int,std::string> cudaDevices;
     std::map<int,std::string> openvinoDevices;
-    bool stageControls=false;
+    bool stageControls=false, beatrice=false;
     enum class Block { None, Unknown, Policy, Cuda, Missing, Shared };
     Block blocked(const std::string& id,bool shared) const;
 };
@@ -46,8 +46,8 @@ inline int minimumChunk(const std::string& backend) {
     return backend == "legacy" ? 32 : 8;
 }
 
-inline bool validChunk(const std::string& backend, int chunk) {
-    if (backend == "hybrid") return chunk == 45 || chunk == 75;
+inline bool validChunk(const std::string& backend, int chunk, bool wide=false) {
+    if (backend == "hybrid") return wide ? chunk>=15 && chunk<=375 && chunk%15==0 : chunk==45 || chunk==75;
     return chunk >= minimumChunk(backend) && chunk <= 375;
 }
 
@@ -73,6 +73,11 @@ struct ModelSlot {
     int channels=0, layer=0;
     bool projection=false, canOverride=false;
     std::vector<std::string> embedders;
+    bool hybridRvcV2=false, hybridBeatrice=false;
+    int beatriceBlockMs=0;
+    bool beatriceChunk(int n) const {
+        return (n==30 || n==60 || n==75) && (!beatriceBlockMs || n*128==beatriceBlockMs*48);
+    }
 
     bool beatrice() const { return descriptor.family == "BeatriceV2"; }
     bool supportsBackend(const std::string& backend) const;
@@ -85,6 +90,22 @@ struct Gpu {
     std::string name;
 };
 
+inline constexpr std::array hybridExtraMs{160,240,320,480,640,1000,1500,2000,2740,3000};
+inline constexpr std::array hybridWideExtraMs{160,240,320,480,640,800,1000,1200,1500,1800,2000,2500,2740,
+    3000,3500,4000,4500,5000,5500,6000,6500,7000,7500,8000,8500,9000,9500,10000};
+inline constexpr std::array hybridFadeMs{10,20,30,40,50,60,70,80,85,90,100};
+inline bool validHybridContext(int extra, int fade, bool extended, bool wide=false) {
+    if ((!wide && fade==80*48) || (!extended && (extra>640*48 || fade>60*48))) return false;
+    for (int f : hybridFadeMs) if (f*48==fade) {
+        if (wide) {
+            for (int e : hybridWideExtraMs) if (e*48==extra) return true;
+        } else {
+            for (int e : hybridExtraMs) if (e*48==extra) return true;
+        }
+    }
+    return false;
+}
+
 struct Tuning {
     int gpu = -1, tran = 0, chunk = 0; // One chunk unit is 128 mono frames.
     double indexRatio = 0, protect = 0.5;
@@ -93,10 +114,17 @@ struct Tuning {
     double silentThreshold = 0.00001; // Read-only Worker silence threshold.
     int speaker = 0;
     double rmsMixRate = 0;
+    double rmvpeThreshold = .03;
+    std::string volumeMode = "rms";
+    static bool validVolumeMode(const std::string& mode) {
+        return mode=="rms" || mode=="sqrt" || mode=="off";
+    }
 };
 
 struct Catalog {
     std::vector<ModelSlot> models;
+    // Display only. These entries never participate in selection or library writes.
+    std::map<int,std::pair<std::string,std::string>> unavailable;
     std::vector<Gpu> gpus;
     std::vector<std::string> detectors;
     std::vector<int> occupied; // Includes unsupported models that cannot be overwritten.
@@ -132,6 +160,7 @@ struct ServerInfo {
     Tuning tuning;
     int generation = 0;
     bool tuningAvailable = false;
+    bool hybridContext = false, hybridLongContext = false, hybridWideWindows = false, hybridRvcV2 = false;
     std::string modelInstance; // Optional Worker runtime UUID, changes even on a same-slot reload.
     bool modelManagement = false;
     std::string rvcBackend; // Retained when another family is active.
@@ -154,6 +183,8 @@ struct ServerInfo {
     std::map<std::string, double> stageMs; // Last successful Hybrid block, when available.
     Inference inference;
     ServerLoad load;
+    std::string serverVersion, engineVersion, engineId;
+    bool remoteHost=false;
 };
 
 // Negative measurements are unavailable. Queue and processing times are ms.
