@@ -941,7 +941,27 @@ void compose(eui::Ui& ui,const eui::Screen& screen) try {
         setLanguage(client.desktop.language=lang);
         if(frame%4==3) snapshot("product-"+std::to_string(lang));
     }
-    if(frame==576) glfwSetWindowShouldClose(glfwGetCurrentContext(),1);
+    if (frame==576) {
+        auto& plan=client.view.connection.inference;
+        plan={};
+        plan.profile="cuda-all-e";
+        plan.defaultProfile=plan.profile;
+        plan.policy="333";
+        plan.cuda=plan.runtimeControls=true;
+        plan.sharedProfiles=plan.profiles={"cuda-all","cuda-all-e","cuda-all-d","cuda-all-f","cuda-all-g","cpu","ort"};
+        plan.runtime="ort";
+        plan.runtimePreference="auto";
+        plan.runtimes={"torch","ort","ov"};
+        plan.sharedRuntimes={"ort","ov"};
+        plan.cudaRuntimes={"torch","ort"};
+        plan.stageOptions={{{"c","o","g0e"},{"c","o","g0a"},{"c","o","g0a"}}};
+        client.desktop.hybridProfile.clear();
+        client.desktop.hybridRuntime="auto";
+        client.options.shared=false;
+        setLanguage(client.desktop.language=0);
+        overlay.begin(Panel::Inference);
+    }
+    if(frame==592) glfwSetWindowShouldClose(glfwGetCurrentContext(),1);
     composeClient(ui,screen);
     // Switching modes or starting a stream must not move window controls,
     // change the navigation scale, or push the footer below the client area.
@@ -1093,6 +1113,8 @@ void compose(eui::Ui& ui,const eui::Screen& screen) try {
     }
     if (frame==444) {
         snapshot("tiers-partial-en");
+        if (!ui.find("preset.cuda-all-e.status") || ui.find("preset.cuda-all-d.status"))
+            throw std::runtime_error("Quality should be the recommended CUDA tier");
         if (ui.find("preset.cuda-all-g")->onClick || !ui.find("preset.cuda-all-d")->onClick)
             throw std::runtime_error("Shared tier availability mismatch");
         client.view.connection.inference.sharedProfiles.push_back("cuda-all-g");
@@ -1212,7 +1234,7 @@ void compose(eui::Ui& ui,const eui::Screen& screen) try {
         click("preset.ort");
         if (overlay.stages!=Route{"o","o","o"}) throw std::runtime_error("Invalid ORT preset");
         click("inference.cuda");
-        if (overlay.profile!="mix-g1e-g1a-g1d") throw std::runtime_error("Lost card after CPU switch");
+        if (overlay.profile!="mix-g1e-g1a-g1a") throw std::runtime_error("Expected Quality on GPU 1 after CPU switch");
         click("inference.follow");
         click("inference.save");
     }
@@ -1336,6 +1358,7 @@ void compose(eui::Ui& ui,const eui::Screen& screen) try {
         auto& plan=client.view.connection.inference;
         if (plan.blocked("mix-r-r-r",false)==vc::Inference::Block::None) throw std::runtime_error("Unadvertised ROCm");
         for (auto& options:plan.stageOptions) options={"o","r","n","c"};
+        plan.qualityTiers={"a","e","d","f","g"};
         if (plan.blocked("mix-r-r-r",true)!=vc::Inference::Block::Shared) throw std::runtime_error("Shared ROCm");
         overlay.begin(Panel::Inference);
     }
@@ -1345,11 +1368,47 @@ void compose(eui::Ui& ui,const eui::Screen& screen) try {
         if (!overlay.advanced) click("inference.advanced");
     }
     if (frame==559) {
-        if (overlay.profile!="mix-r-r-r") throw std::runtime_error("ROCm preset unavailable");
+        if (overlay.profile!="mix-r-r-r-qe" || !ui.find("inference.quality")->onClick)
+            throw std::runtime_error("ROCm quality preset unavailable");
         snapshot("experimental-rocm");
         setLanguage(client.desktop.language=0);
     }
     if (frame==562) snapshot("experimental-rocm-zh");
+    if (frame==579) {
+        snapshot("runtime-zh");
+        if (!ui.find("runtime.ov") || ui.find("runtime.ov")->onClick || overlay.stages[0]!="g0e")
+            throw std::runtime_error("Incompatible runtime enabled or incorrect device");
+        click("runtime.torch");
+        click("preset.cuda-all-f");
+        click("inference.advanced");
+        setLanguage(client.desktop.language=2);
+        client.desktop.theme=vc::ThemeMode::Dark;
+    }
+    if (frame==582) {
+        snapshot("runtime-en");
+        auto* surface=ui.find("modal.surface");
+        if (!surface || surface->y<0 || surface->y+surface->height.value>screen.height+.1f)
+            throw std::runtime_error("Runtime panel clipped");
+        click("inference.save");
+        if (client.desktop.hybridRuntime!="torch" || client.desktop.hybridProfile!="cuda-all-f" ||
+            client.view.connection.inference.runtime!="ort") throw std::runtime_error("Runtime draft leaked");
+        client.options.shared=true;
+        setLanguage(client.desktop.language=1);
+        overlay.begin(Panel::Inference);
+    }
+    if (frame==585) {
+        snapshot("runtime-blocked-ja");
+        if (ui.find("runtime.torch")->onClick || ui.find("inference.save")->onClick)
+            throw std::runtime_error("Unavailable shared runtime");
+        click("runtime.ort");
+    }
+    if (frame==588) {
+        click("inference.save");
+        if (client.desktop.hybridRuntime!="ort") throw std::runtime_error("Shared runtime selection");
+        client.view.running=client.view.streaming=true;
+        client.view.progress.phase="running";
+    }
+    if (frame==591) snapshot("runtime-live-ja");
 
     if (frame==408 || frame==410) {
         for (auto id:{"server.start","server.stop","server.device.0","server.chunk"})

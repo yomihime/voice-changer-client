@@ -351,6 +351,11 @@ void hybrid(vc::BackendClient& client, const std::string& scenario, const std::s
         return;
     }
     const auto info=client.probe();
+    if (scenario=="hybrid_pth_only" || scenario=="hybrid_pth_disabled") {
+        expect(info.catalog->canImport("pth") == (scenario=="hybrid_pth_only")
+               && !info.catalog->canImport("onnx"),"PTH-only import negotiation");
+        return;
+    }
     if (scenario=="hybrid_wide") {
         expect(info.hybridWideWindows && !vc::validChunk("hybrid",60) &&
                vc::validChunk("hybrid",15,true) && !vc::validChunk("hybrid",16,true),"Window negotiation");

@@ -507,6 +507,8 @@ struct Controller {
                 info.device=prior.device;
                 info.stageDevices=prior.stageDevices;
                 info.inference.profile=prior.inference.profile;
+                info.inference.runtime=prior.inference.runtime;
+                info.inference.runtimePreference=prior.inference.runtimePreference;
             }
             info.inferenceFailures.reset();
             info.stageMs.clear();
@@ -655,9 +657,11 @@ struct Controller {
         const auto& inference=initial.connection.inference;
         options.profile=inference.beatrice?(desktop.beatriceProfile.empty()?inference.defaultProfile:desktop.beatriceProfile):
             initial.connection.backend=="hybrid" ? desktop.hybridProfile : "";
+        options.runtime=inference.runtimeControls && !inference.beatrice?desktop.hybridRuntime:"";
+        if (mode==Job::Apply && initial.model() && initial.model()->beatrice()) options.runtime.clear();
         if ((mode==Job::Live || mode==Job::File || (mode==Job::Apply && options.shared)) &&
-            ((!options.profile.empty() && initial.connection.inference.blocked(options.profile,options.shared)!=vc::Inference::Block::None)
-             || (!desktop.hybridProfile.empty() && initial.connection.instance.empty()))) {
+            (inference.selection(options.profile,options.shared,options.runtime,initial.model())!=vc::Inference::Block::None
+             || ((!desktop.hybridProfile.empty() || desktop.hybridRuntime!="auto") && initial.connection.instance.empty()))) {
             update([](View& v){v.error="shared_profile";});
             return;
         }
@@ -739,7 +743,7 @@ struct Controller {
                             // Verify in a short-lived lease. Starting conversion
                             // reacquires this slot and applies this private draft.
                             auto before=read();
-                            info=backend.acquireShared(before.selected,&before.connection,config.profile);
+                            info=backend.acquireShared(before.selected,&before.connection,config.profile,config.runtime);
                             if (!before.switching()) info=backend.applySettings(info,before.draft);
                         } else if (mode==Job::Apply) {
                             auto before=read();
@@ -750,7 +754,8 @@ struct Controller {
                                     info=std::move(switched.host);
                                     recovered=std::move(switched.commandError);
                                 } else if (before.switching() || before.reload()) {
-                                    info=backend.selectModel(before.connection,before.selected,before.requestedEngine);
+                                    info=backend.selectModel(before.connection,before.selected,before.requestedEngine,
+                                        config.runtime,config.runtime.empty()?std::string{}:config.profile);
                                     if (prefs && !config.target.remote()) info=prefs->restore(config.port,backend,info);
                                 } else info=backend.applySettings(before.connection,before.draft);
                                 if (prefs && !config.target.remote() && recovered.empty()) prefs->remember(config.port,info);
@@ -785,8 +790,9 @@ struct Controller {
             } catch (const std::exception& ex) {
                 const std::string message=ex.what();
                 update([&](View& v){
-                    const bool refusedProfile=!config.profile.empty() && v.progress.phase=="connecting" &&
+                    const bool refusedProfile=(!config.profile.empty() || !config.runtime.empty()) && v.progress.phase=="connecting" &&
                         (message.find("shared_profile")!=std::string::npos ||
+                         message.find("shared_runtime")!=std::string::npos ||
                          message.find("model_update_failed")!=std::string::npos ||
                          message.find("shared_memory")!=std::string::npos ||
                          message.find("shared_vram")!=std::string::npos);
@@ -856,6 +862,7 @@ struct Overlay {
     std::shared_ptr<core::render::ImageStream> aboutLogo;
     std::string embedder;
     std::string profile;
+    std::string runtime;
     vc::HybridRoute stages;
     int preferredCard=-1;
     bool advanced=false;
@@ -889,8 +896,9 @@ struct Overlay {
         if(next==Panel::Inference) {
             const auto plan=client.read().connection.inference;
             profile=plan.beatrice?client.desktop.beatriceProfile:client.desktop.hybridProfile;
+            runtime=plan.runtimeControls && !plan.beatrice?client.desktop.hybridRuntime:"";
             advanced=false;
-            const auto base=plan.defaultProfile.empty()?plan.profile:plan.defaultProfile;
+            const auto base=plan.followProfile();
             stages=vc::hybridRoute(profile.empty()?base:profile).value_or(vc::HybridRoute{"c","c","c"});
             preferredCard=-1;
             for (const auto& t:stages) if (vc::cudaIndex(t)>=0) {preferredCard=vc::cudaIndex(t); break;}
@@ -1284,7 +1292,8 @@ std::string userError(const std::string& error) {
     if (has("shared_vram")) return tr("服务端显存不足，请稍后重试");
     if (has("shared_cold")) return tr("请在服务端空闲时预热该模型");
     if (has("Hybrid inference failed") || has("inference_failed")) return tr("服务端推理失败，请检查模型和推理设备");
-    if (has("shared_profile") || has("Hybrid profile")) return tr("请按 F5 刷新并重新选择推理方案");
+    if (has("shared_profile") || has("Hybrid profile") || has("shared_runtime") || has("Hybrid runtime"))
+        return tr("请按 F5 刷新并重新选择推理方案");
     if (has("shared_switch_unconfirmed")) return tr("无法确认切换结果，已停止输出");
     if (has("shared_switch_failed")) return tr("首次推理失败");
     if (has("shared_slot_unavailable") || has("shared_model_unavailable")) return tr("共享模型不可用，请按 F5 刷新");
@@ -2023,7 +2032,7 @@ void bufferPanel(Layout& l,float w,const View& v) {
     l.button("flush",18,348,w-36,36,clearing?tr("正在清理…"):tr("清理缓冲    F7"),[]{client.resetBuffer();},
              canClear,canClear?Style::Soft:Style::Outline);
     const std::string note=o.autoClear&&limit>o.bufferLimitMs?tr("受分块限制，实际阈值 ")+std::to_string(limit)+" ms":
-        o.autoClear?tr("超过阈值后在输出静音时清理"):tr("关闭后仍保留 3 秒保护上限");
+        o.autoClear?tr("超限后等停说 300 ms 且输出静音再清理"):tr("关闭后仍保留 3 秒保护上限");
     l.text("flush.note",12,386,w-24,27,note,13,palette.muted,400,1);
 }
 
@@ -2146,8 +2155,11 @@ void footer(Layout& l,float w,const View& v) {
         else if(v.result=="moved") next=tr("已移动到新槽位");
         else if(v.form.action==LibraryAction::Import && h.backend=="hybrid" &&
                 (v.form.weights.extension()==L".pth" || v.form.weights.extension()==L".PTH"))
-            next=tr("请仅导入可信 PTH，将自动转为 ONNX 并保留原件");
+            next=h.inference.runtimeControls?tr("请只导入可信来源的模型和索引"):h.catalog&&!h.catalog->canImport("onnx")?
+                tr("仅导入可信的 RVC v2 PTH，直接使用原文件"):tr("请仅导入可信 PTH，将自动转为 ONNX 并保留原件");
         else if(v.form.action==LibraryAction::Import) next=tr("请只导入可信来源的模型和索引");
+        else if(h.backend=="hybrid"&&h.catalog&&!h.catalog->canImport("onnx")&&h.catalog->canImport("pth"))
+            next=tr("仅导入可信的 RVC v2 PTH，直接使用原文件");
         else if(h.backend=="hybrid"&&h.catalog&&!h.catalog->canImport("onnx"))
             next=tr("请更新 Hybrid 环境以启用 ONNX 导入");
         else if(h.backend=="hybrid"&&h.catalog&&h.catalog->canImport("zip"))

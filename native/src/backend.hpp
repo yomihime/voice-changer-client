@@ -16,21 +16,36 @@ namespace vc {
 using HybridRoute=std::array<std::string,3>;
 inline constexpr std::array<const char*,3> stageNames{"vec","f0","rvc"};
 std::optional<HybridRoute> hybridRoute(const std::string& id);
-std::string profileId(const HybridRoute& route);
+std::string profileId(const HybridRoute& route, char tier=0);
+char profileTier(const std::string& id);
 int cudaIndex(const std::string& option);
 int ovIndex(const std::string& option);
 bool validOption(int stage,const std::string& option);
+inline bool validRuntime(const std::string& id) {
+    return id=="auto" || id=="torch" || id=="ort" || id=="ov";
+}
 
+struct ModelSlot;
 struct Inference {
     std::string profile, policy, defaultProfile;
     bool cuda=false;
-    std::vector<std::string> profiles, sharedProfiles, warmProfiles;
+    std::vector<std::string> profiles, sharedProfiles, warmProfiles, qualityTiers;
     std::array<std::vector<std::string>,3> stageOptions;
     std::map<int,std::string> cudaDevices;
     std::map<int,std::string> openvinoDevices;
     bool stageControls=false, beatrice=false;
-    enum class Block { None, Unknown, Policy, Cuda, Missing, Shared };
+    bool runtimeControls=false, autoQuality=false;
+    std::string runtime, runtimePreference;
+    std::vector<std::string> runtimes, sharedRuntimes, cudaRuntimes;
+    std::string followProfile() const { return defaultProfile.empty()?profile:defaultProfile; }
+    bool sameExecution(const Inference& other) const {
+        return profile==other.profile && autoQuality==other.autoQuality &&
+            runtime==other.runtime && runtimePreference==other.runtimePreference;
+    }
+    bool acceptsQuality(const Inference& next) const;
+    enum class Block { None, Unknown, Policy, Cuda, Missing, Shared, Runtime };
     Block blocked(const std::string& id,bool shared) const;
+    Block selection(const std::string& id,bool shared,const std::string& preference,const ModelSlot* model) const;
 };
 struct ServerLoad {
     double cpu=-1,gpu=-1,memory=-1,vram=-1;
@@ -75,6 +90,7 @@ struct ModelSlot {
     std::vector<std::string> embedders;
     bool hybridRvcV2=false, hybridBeatrice=false;
     int beatriceBlockMs=0;
+    std::optional<std::vector<std::string>> runtimes;
     bool beatriceChunk(int n) const {
         return (n==30 || n==60 || n==75) && (!beatriceBlockMs || n*128==beatriceBlockMs*48);
     }
@@ -213,15 +229,16 @@ public:
 
     ServerInfo probe();
     ServerLoad serverLoad(const std::string& instance,int generation);
-    ServerInfo selectProfile(const ServerInfo& expected,const std::string& profile);
+    ServerInfo selectProfile(const ServerInfo& expected,const std::string& profile,const std::string& runtime={});
     // A desktop preview pins the intended catalog entry across leases.
     ServerInfo acquireShared(std::optional<int> slot = {}, const ServerInfo* preview = nullptr,
-                             const std::string& profile = {});
+                             const std::string& profile = {},const std::string& runtime = {});
     // Only explicit actions change Worker audio ownership. Re-probe on failure.
     ServerInfo startServerDevice(const ServerInfo& expected, const ServerDeviceInfo& desired);
     ServerInfo stopServerDevice(const ServerInfo& expected);
     // Settings are serial, non-transactional writes. Refresh on any error.
-    ServerInfo selectModel(const ServerInfo& expected, int slot, const std::string& engine = {});
+    ServerInfo selectModel(const ServerInfo& expected, int slot, const std::string& engine = {},
+                           const std::string& runtime = {}, const std::string& profile = {});
     ServerInfo confirmSharedSwitch(const ServerInfo& previous, const ServerInfo& candidate);
     ServerInfo applySettings(const ServerInfo& expected, const Tuning& desired);
     ServerInfo importModel(const ServerInfo& expected, int slot, const std::filesystem::path& model,
@@ -243,7 +260,7 @@ public:
     // A stale preview must never become the rollback target.
     ServerInfo reservePrevious(const ServerInfo& expected);
     void pauseAudio();
-    ServerInfo restoreAudio(const ServerInfo& verified);
+    ServerInfo restoreAudio(const ServerInfo& verified, int attemptedSlot=-1, const std::string& attemptedProfile={});
     void begin();
     bool binaryAudio() const;
     std::vector<float> convert(const float* mono, std::size_t frames,

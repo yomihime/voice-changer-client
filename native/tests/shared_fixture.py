@@ -29,7 +29,7 @@ class Shared(Handler):
     def reply(self, payload, status=200):
         host = self.server
         state = host.leases.get(self.token)
-        slot = state["slot"] if state else 7
+        slot = state["slot"] if state else host.active_slot if host.mode=="plan-runtime-exclusive" else 7
         device = ("cpu" if host.mode == "cpu" else "cuda:0") if host.legacy else "CPU"
         if host.mode.startswith("plan"):
             profile = state["profile"] if state else host.base
@@ -108,8 +108,22 @@ class Shared(Handler):
                     warmProfiles=["cuda-vec"], defaultProfile="cuda-vec"))
             payload["modelSlotIndex"] = slot
             active = payload["modelSlots"][2]
-            if not host.mode.startswith("live"):
+            if host.mode.startswith("plan-runtime"):
+                active["runtimes"] = ["torch", "ort", "ov"]
+                pref = state["runtime"] if state else host.preference
+                effective = ("ov" if profile == "cpu" else "ort" if slot == 12 else "torch") if pref == "auto" else pref
+                if host.mode == "plan-runtime-ignored":
+                    effective = "ort"
+                pipeline["inference"].update(runtimes=active["runtimes"], sharedRuntimes=["ort", "ov"],
+                    cudaRuntimes=["torch", "ort"], runtimePreference=pref, runtime=effective,
+                    autoQuality=host.auto_quality)
+                if slot == -1:
+                    pipeline.update(ready=False, profile="")
+                    pipeline["inference"].update(defaultProfile=profile, runtime="", profiles=["cuda-all","cpu"])
+            if not host.mode.startswith(("live", "plan-runtime")):
                 active["slotIndex"] = slot
+            if host.mode.startswith("plan-runtime"):
+                payload["modelSlots"][3]["runtimes"] = ["ort","ov"]
             if host.legacy:
                 if host.mode.startswith("official"):
                     pipeline["backend"] = "official"
@@ -151,11 +165,19 @@ class Shared(Handler):
             assert json.loads(self.rfile.read(int(self.headers["Content-Length"]))) == {}
             assert self.token is None
             profile = self.headers.get("X-VCC-Profile")
-            if host.mode == "plan-exclusive":
+            runtime = self.headers.get("X-VCC-Runtime")
+            if host.mode in ("plan-exclusive", "plan-runtime-exclusive"):
                 assert not self.headers.get("X-VCC-Mode") and profile is None
                 profile = host.base
+                if host.mode == "plan-runtime-exclusive":
+                    assert runtime is None
+                    runtime = host.preference
             else:
                 assert self.headers.get("X-VCC-Mode") == "shared-v1"
+                if host.mode.startswith("plan-runtime"):
+                    assert runtime == host.expected_runtime
+                else:
+                    assert runtime is None
             if host.mode == "plan-ignored":
                 assert profile == "cuda-all"
                 profile = host.base
@@ -178,20 +200,22 @@ class Shared(Handler):
                 assert requested is None
                 time.sleep(3.5)
             slot = 7 if requested is None or host.mode == "wrong_slot" else int(requested)
+            if host.mode == "plan-runtime-exclusive":
+                slot = host.active_slot
             with host.lock:
                 host.slots.append(requested)
                 host.acquired += 1
                 token = f"{host.acquired:064x}"
-                host.leases[token] = dict(settings={}, resets=0, slot=slot, profile=profile)
+                host.leases[token] = dict(settings={}, resets=0, slot=slot, profile=profile, runtime=runtime)
             result = {"token": token}
-            if host.mode not in ("ignored", "plan-exclusive"):
+            if host.mode not in ("ignored", "plan-exclusive", "plan-runtime-exclusive"):
                 result["mode"] = "shared-v1"
             return self.reply(result)
         if request in (STATUS, INFO):
             assert self.token in host.leases or (not self.token and
-                (request == STATUS or host.mode in ("probe", "plan-exclusive")))
+                (request == STATUS or host.mode in ("probe", "plan-exclusive", "plan-runtime-exclusive")))
             return self.edit(request, "edit_session" if host.legacy else "hybrid_session")
-        if host.mode == "plan-exclusive" and self.path == "/api/v1/audio":
+        if host.mode in ("plan-exclusive", "plan-runtime-exclusive") and self.path == "/api/v1/audio":
             assert not self.token and len(host.leases) == 1
             self.token = next(iter(host.leases))
         state = host.leases[self.token]
@@ -213,6 +237,33 @@ class Shared(Handler):
         if request == UPDATE:
             form = parse_qs(body.decode())
             key = form["key"][0]
+            if host.mode == "plan-runtime-exclusive":
+                assert not state["resets"]
+                expected = host.expected_form
+                assert body.decode() == (expected.pop(0) if isinstance(expected, list) else expected)
+                if key == "hybridProfile":
+                    pref, profile = form["val"][0].split(":")
+                    host.base = state["profile"] = profile
+                    host.auto_quality = False
+                elif key == "modelSlotIndex":
+                    pref, *pin, new_slot = form["val"][0].split(":")
+                    host.active_slot = state["slot"] = int(new_slot)
+                    if pin == ["recommended"]:
+                        host.base = state["profile"] = host.restored_tier
+                        host.auto_quality = host.restored_auto
+                    elif pin:
+                        host.base = state["profile"] = pin[0]
+                        host.auto_quality = False
+                    if host.return_profile is not None:
+                        host.base = state["profile"] = host.return_profile
+                else:
+                    assert key == "hybridRuntime"
+                    pref = form["val"][0]
+                host.preference = state["runtime"] = pref
+                if isinstance(expected, list) and expected:
+                    # Slot was replaced before the caller received the failure.
+                    return self.reply({"error": {"code": "model_update_failed"}}, 409)
+                return self.edit(INFO, "hybrid_session")
             if key == "hybridProfile":
                 assert host.mode == "plan-exclusive" and not state["resets"]
                 host.base = state["profile"] = form["val"][0]
@@ -323,6 +374,8 @@ def main(cli, realtime):
             for invalid in ("mix-g16a-c-c", "mix-g01a-c-c", "mix-g1g-c-c", "mix-g0a-g0d-c",
                             "mix-o-o-g0e", "mix-c-c-c-extra", "mix-c-c-", "mix-c-c"):
                 assert "Invalid Hybrid profile" in run("convert", *files, "--shared", "--profile", invalid)["error"]
+            for invalid in ("cuda", "ort:cpu", "auto&val=ov", "torch\r\nX-Other: value"):
+                assert "Invalid Hybrid runtime" in run("convert", *files, "--shared", "--runtime", invalid)["error"]
             assert not host.requests
             for host.mode in ("old", "malformed"):
                 assert "unavailable" in run("convert", *files, "--shared")["error"]
@@ -438,6 +491,93 @@ def main(cli, realtime):
                     assert converted["server"]["stageSelection"] == dict(vec="g1e", f0="c", rvc="g0d")
                 writes = [req for req, _ in host.requests if req in (UPDATE, RESET)]
                 assert writes == ([RESET, RESET] if number == 1 else [UPDATE, RESET, RESET]), writes
+            host.mode, host.preference, host.active_slot = "plan-runtime-exclusive", "auto", 7
+            host.auto_quality, host.return_profile = False, None
+            for number, (runtime, profile, expected) in enumerate((
+                    ("torch", "cuda-all-e", "key=hybridProfile&val=torch:cuda-all-e"),
+                    ("ort", "", "key=hybridRuntime&val=ort"),
+                    ("auto", "", "key=hybridRuntime&val=auto"),
+                    ("ov", "cpu", "key=hybridProfile&val=ov:cpu"))):
+                host.expected_form = expected
+                args = ["--profile", profile] if profile else []
+                host.requests.clear()
+                result = run("convert", "--in", src, "--out", src.with_name(f"rt-{number}.wav"),
+                             "--exclusive", "--runtime", runtime, *args, code=0)["server"]
+                assert result["inference"]["runtimePreference"] == runtime
+                assert result["inference"]["runtime"] == ("torch" if runtime == "auto" else runtime)
+                assert result["runtimes"] == ["torch", "ort", "ov"]
+                assert [req for req, _ in host.requests if req in (UPDATE, RESET)] == [UPDATE, RESET, RESET]
+            host.requests.clear()
+            assert "shared_profile" in run("convert", *files, "--exclusive", "--runtime", "torch")["error"]
+            assert not host.leases and not any(req in (UPDATE, RESET) for req, _ in host.requests)
+            host.base, host.preference = "cuda-all-e", "torch"
+            assert "shared_profile" in run("select", "--slot", "12", "--exclusive", "--runtime", "torch")["error"]
+            assert not host.leases and not any(req in (UPDATE, RESET) for req, _ in host.requests)
+            host.expected_form = "key=modelSlotIndex&val=ort:12"
+            actual = run("select", "--slot", "12", "--exclusive", "--runtime", "ort", code=0)
+            assert actual["slot"] == 12 and actual["inference"]["runtime"] == "ort"
+            host.expected_form = "key=modelSlotIndex&val=auto:7"
+            actual = run("select", "--slot", "7", "--exclusive", code=0)
+            assert actual["slot"] == 7 and actual["inference"]["runtime"] == "torch"
+            # The empty server has not inspected any decoder. It can promote
+            # A to E on first load and return to A for an incompatible model.
+            host.active_slot, host.auto_quality, host.base = -1, True, "cuda-all"
+            for slot, quality in ((7, "cuda-all-e"), (12, "cuda-all"), (7, "cuda-all-e")):
+                host.return_profile = quality
+                host.expected_form = f"key=modelSlotIndex&val=auto:{slot}"
+                actual = run("select", "--slot", str(slot), "--exclusive", code=0)
+                assert actual["profile"] == quality and actual["inference"]["autoQuality"]
+            host.expected_form = "key=hybridProfile&val=auto:cuda-all-e"
+            actual = run("convert", "--in", src, "--out", src.with_name("pin-e.wav"),
+                         "--exclusive", "--profile", "cuda-all-e", code=0)["server"]
+            assert not actual["inference"]["autoQuality"]
+            host.expected_form = "key=modelSlotIndex&val=auto:12"
+            host.return_profile = "cuda-all"
+            assert "readback" in run("select", "--slot", "12", "--exclusive")["error"]
+            host.active_slot, host.return_profile = -1, None
+            host.auto_quality, host.base = True, "cuda-all"
+            host.expected_form = "key=modelSlotIndex&val=ov:cpu:12"
+            actual = run("select", "--slot", "12", "--runtime", "ov", "--profile", "cpu", "--exclusive", code=0)
+            assert actual["slot"] == 12 and actual["profile"] == "cpu" and actual["inference"]["runtime"] == "ov"
+            for pref, initial, returned, automatic in (
+                    ("torch", "cuda-all-e", "cuda-all-e", True),
+                    ("auto", "cuda-all", "cuda-all", True),
+                    ("auto", "cuda-all-e", "cuda-all", True),
+                    ("torch", "cuda-all-e", "cuda-all-e", False)):
+                host.active_slot, host.auto_quality, host.base, host.preference = 7, True, initial, pref
+                host.restored_tier, host.restored_auto = returned, automatic
+                host.expected_form = ["key=modelSlotIndex&val=auto:cpu:12", f"key=modelSlotIndex&val={pref}:recommended:7"]
+                host.requests.clear()
+                result = subprocess.run([realtime, str(host.server_port), src, "4", "--exclusive", "--live-slot",
+                                         "12", "--idle-switch", "--profile", "cpu"], capture_output=True, timeout=12)
+                assert not host.expected_form and not host.leases, (result.stdout, result.stderr, host.expected_form)
+                if initial == returned and automatic:
+                    report = json.loads(result.stdout)
+                    assert result.returncode == 0 and report["slot"] == 7 and "model_update_failed" in report["commandError"]
+                    assert host.auto_quality and host.preference == pref and host.base == initial
+                else:
+                    assert result.returncode == 2 and b"could not be restored" in result.stderr, result.stderr
+                    assert not any(request == RESET for request, _ in host.requests)
+            host.active_slot = 7
+            host.base, host.preference = "cpu", "ov"
+            host.mode, host.expected_runtime = "plan-runtime-shared", "ort"
+            result = run("convert", "--in", src, "--out", src.with_name("ort-shared.wav"),
+                         "--shared", "--profile", "cuda-all-e", "--runtime", "ort", code=0)["server"]
+            assert result["inference"]["runtime"] == "ort" and host.preference == "ov"
+            host.expected_runtime = "auto"
+            result = run("convert", "--in", src, "--out", src.with_name("auto-shared.wav"),
+                         "--shared", "--profile", "cpu", "--runtime", "auto", code=0)["server"]
+            assert result["inference"]["runtime"] == "ov"
+            host.requests.clear()
+            assert "readback" in run("convert", *files, "--shared", "--profile", "cuda-all",
+                                     "--runtime", "auto")["error"]
+            assert not host.leases and not any(req in (UPDATE, RESET) for req, _ in host.requests)
+            for host.mode in ("plan-runtime-shared", "plan-runtime-ignored"):
+                host.requests.clear()
+                host.expected_runtime = "torch"
+                assert "readback" in run("convert", *files, "--shared", "--profile", "cuda-all",
+                                         "--runtime", "torch")["error"]
+                assert not host.leases and not any(req in (UPDATE, RESET) for req, _ in host.requests)
             host.mode = "shared"
 
             host.legacy, host.capacity = True, 2

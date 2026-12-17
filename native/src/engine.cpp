@@ -22,6 +22,7 @@ constexpr size_t sampleRate = 48000;
 constexpr size_t jitter = sampleRate / 50; // 20 ms, independent of network block size
 constexpr size_t maxJitter = 5 * jitter;
 constexpr size_t quietWindow = sampleRate / 20; // 50 ms, not a zero crossing
+constexpr size_t inputPause = sampleRate * 3 / 10; // 300 ms past the last spoken sample
 constexpr float quietPeak = .001f; // -60 dBFS
 
 void validateLayout(size_t frames, size_t limit) {
@@ -55,7 +56,7 @@ public:
     explicit Fifo(size_t limit)
         : capacity_(limit), data_(storageSize(limit)), mask_(data_.size() - 1) {}
 
-    void push(const float* samples, size_t frames, float gain) noexcept {
+    void push(const float* samples, size_t frames, float gain, bool capture = false) noexcept {
         const auto start = write_.load(std::memory_order_relaxed);
         const auto used = start - read_.load(std::memory_order_acquire);
         const auto count = std::min(frames, capacity_ - static_cast<size_t>(used));
@@ -63,7 +64,16 @@ public:
         for (size_t i = 0; i < count; ++i) {
             const float sample = scale(samples[i], gain);
             data_[(start + i) & mask_] = sample;
-            if (std::abs(sample) > quietPeak / maxGain) audible = start + i + 1;
+            if (std::abs(sample) > (capture ? quietPeak : quietPeak / maxGain)) audible = start + i + 1;
+        }
+        // Even when full, do not interpret rejected speech as a pause.
+        if (capture) {
+            for (size_t i = count; i < frames; ++i) {
+                if (std::abs(scale(samples[i], gain)) > quietPeak) {
+                    audible = start + count;
+                    break;
+                }
+            }
         }
         if (audible) lastSound_.store(audible);
         write_.store(start + count, std::memory_order_release);
@@ -90,7 +100,9 @@ public:
         read_.store(view.start + frames, std::memory_order_release);
     }
 
-    bool silentTail() const noexcept { return read_.load() >= lastSound_.load(); }
+    bool silentTail(size_t processedPause = 0) const noexcept {
+        return read_.load() >= lastSound_.load() + processedPause;
+    }
 
     void reset(bool clearCounters) noexcept {
         lastSound_.store(0);
@@ -183,6 +195,7 @@ class Output {
     size_t startup_;
     DriftResampler drift_;
     std::atomic<size_t> quiet_{0};
+    std::atomic<uint64_t> trimThrough_{0};
 
 public:
     Fifo queue;
@@ -204,12 +217,19 @@ public:
     }
 
     void reset(bool clearCounters) noexcept {
+        trimThrough_.store(0);
         queue.reset(clearCounters);
         if (clearCounters) underruns.store(0);
         restart();
     }
 
     bool quiet() const noexcept { return queue.silentTail() && quiet_.load() >= quietWindow; }
+
+    // Only the render callback can move its read cursor. A new phrase
+    // published after this snapshot must survive a delayed device callback.
+    void trimSilence(const Fifo::View& snapshot) noexcept {
+        if (snapshot.count) trimThrough_.store(snapshot.start + snapshot.count);
+    }
 
     void render(float* out, size_t frames) noexcept {
         read(out, frames);
@@ -221,7 +241,15 @@ public:
 
 private:
     void read(float* out, size_t frames) noexcept {
+        const auto through = trimThrough_.exchange(0);
         auto view = queue.view();
+        if (through > view.start) {
+            const auto skip = std::min(view.count, size_t(through - view.start));
+            queue.consume(view, skip);
+            view.start += skip;
+            view.count -= skip;
+            restart();
+        }
         const size_t batch = batch_ ? batch_ : frames;
         // Each sink can catch up independently. Keep the newest packet and its cushion.
         if (view.count > (limit_ ? std::max(limit_, batch + margin_) : 2 * batch + 2 * margin_)) {
@@ -314,7 +342,7 @@ void AudioEngine::capture(const float* input, size_t frames) noexcept {
         auto& s = *state_;
         const float gain = s.inputGain.load(std::memory_order_relaxed);
         const bool direct = !captureOnly_.load();
-        s.input.push(input, frames, gain);
+        s.input.push(input, frames, gain, true);
         if (direct && s.passthrough) s.main.queue.push(input, frames, gain);
         if (direct && s.dry) {
             if (monitorWriters_.enter()) s.monitor.queue.push(input, frames, gain);
@@ -351,12 +379,21 @@ void AudioEngine::publish(const float* converted, size_t frames) noexcept {
     }
 }
 
-bool AudioEngine::requestQuietReset() noexcept {
-    const auto& s = *state_;
-    if (!control_ || !s.main.quiet() ||
-        (s.monitorEnabled && !monitorWriters_.pending() && !s.monitor.quiet())) return false;
-    uint64_t idle = 0;
-    return control_->state_.compare_exchange_strong(idle, StreamControl::muted);
+bool AudioEngine::trimQuietBacklog() noexcept {
+    auto& s = *state_;
+    if (!control_ || control_->pending() || captureOnly_.load()) return false;
+    const auto input = s.input.view();
+    const auto main = s.main.queue.view();
+    const auto monitor = s.monitor.queue.view();
+    const bool attached = s.monitorEnabled && !monitorWriters_.pending();
+    // Take all bounds before checking the last audible sample. Capture may
+    // continue while the Worker resets its history, even over a slow LAN.
+    if (!s.input.silentTail(inputPause) || !s.main.quiet() ||
+        (attached && !s.monitor.quiet()) || control_->state_.load() != 0) return false;
+    s.input.consume(input, input.count);
+    s.main.trimSilence(main);
+    if (attached) s.monitor.trimSilence(monitor);
+    return true;
 }
 
 void AudioEngine::detachMonitor() noexcept {

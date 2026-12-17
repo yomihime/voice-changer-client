@@ -2,18 +2,28 @@
 
 [日本語](README.md) · 简体中文 · [English](README.en.md)
 
-Windows 客户端负责麦克风输入、监听、录音和 WAV 变声。请先启动本机的 [Voice Changer Server](https://github.com/yomihime/voice-changer)，或连接局域网服务。
+今天这声「喂，听得见吗？」说不定会有点不一样。
+
+在 Windows 上用麦克风实时变声，可以边说边监听、录音，也可以拿一小段 WAV 试听。先在本机启动 [Voice Changer Server](https://github.com/yomihime/voice-changer)，或连接局域网里的服务器。
 
 ![Client 实时变声界面，显示输入输出设备、推理耗时和缓冲曲线](docs/images/live-zh-CN.png)
 
+## 先戴上耳机，试一句吧
+
 1. 打开 `VoiceChangerNative.exe`，按 F5 检查连接。
-2. 在模型管理中导入可信模型，选择兼容的声音，按 F6 应用。
-3. 选择麦克风和主输出，开始变声。建议使用耳机监听。
+2. 在「模型设置」选好音色，按 F6 应用。第一次使用时，先在「模型管理」导入可信的模型。
+3. 在「实时变声」选择麦克风和主输出，监听选耳机。把监听音量调小一点，开始变声，听听自己的新声音。
 
-局域网客户端可以选择已登记的音色。导入、编辑和删除模型需要在运行 Server 的电脑上打开 Client，通过本机连接操作。
+局域网连接可以选用已有音色。要添加、编辑或删除模型，请在 Server 所在电脑上打开 Client，通过本机连接操作。
 
-界面默认跟随系统语言，未匹配时显示日文。手动选择语言后会自动保存。
+## 想再换一种听听？
 
-[Hybrid 引擎](https://github.com/yomihime/voice-changer-hybrid/blob/main/README.zh-CN.md) · [原生客户端指南（日文）](native/README.md) · [构建](BUILD.md) · [来源和许可](NOTICE.md)
+搭配 **Hybrid 1.16 和对应的开发版 Server**，可以在「推理设置」里选运行时。兼容的 NVIDIA 显卡搭配标准 RVC v2 PTH 时，「自动」会优先使用 PyTorch。切换后看看窗口上方，就知道实际用的是哪一种了。
+
+- 日常从「质量」开始，有断音再试「均衡」。Beatrice 的设置会单独记住。
+- 和朋友一起用时，先停止变声，从「独占」切到「共享」。支持共享的 RVC 配置下，每个人都可以自己选音色、调音高。
+- 默认跟随系统语言，无法匹配时使用日文。手选的语言和配色会自动保存。
+
+[怎么选运行时](https://github.com/yomihime/voice-changer/blob/master/docs/hybrid.zh-CN.md#runtime) · [Hybrid 引擎](https://github.com/yomihime/voice-changer-hybrid/blob/main/README.zh-CN.md) · [原生客户端指南（日文）](native/README.md) · [构建](BUILD.md) · [来源和许可](NOTICE.md)
 
 [常见问题](https://github.com/yomihime/voice-changer/blob/master/docs/faq.zh-CN.md) · [安装包选择](https://github.com/yomihime/voice-changer/blob/master/docs/desktop-updates.zh-CN.md)

@@ -28,6 +28,8 @@ class Delayed(Handler):
             # A cancelled HTTP request can still be executing on the Worker.
             # Its reset and conversion share the same audio lock.
             with host.audio_lock:
+                if host.requests.count(RESET) >= 2:
+                    time.sleep(.25)  # capture must remain live during automatic recovery
                 return super().do_GET()
         if f"POST {self.path}" != TEST:
             return super().do_GET()
@@ -46,7 +48,7 @@ class Delayed(Handler):
             # One counter value per device callback. No duplicate blocks,
             # including across cancellation. Only resets may skip input.
             first = struct.unpack_from("<h", samples)[0]
-            if host.previous is not None:
+            if host.previous is not None and first and host.previous[1]:
                 previous_epoch, value = host.previous
                 delta = (first - value) % 6000
                 callbacks = host.frames // 480
@@ -64,6 +66,8 @@ class Delayed(Handler):
         # The warm-up and pre-reset streams are loud. After a reset, any
         # audible pre-reset response or queued audio violates the peak bound.
         value = 30000 if epoch == 1 else 16384 if epoch == 2 else 4096
+        if epoch == 2 and not any(samples):
+            value = 0
         pcm = struct.pack("<h", value) * host.frames
         self.reply(dict(packet, changedVoiceBase64=base64.b64encode(pcm).decode()))
 
@@ -139,23 +143,25 @@ def inspect(name, log, seconds, limit, block_ms):
     assert fast >= 2, (name, "did not resume normal speed", fast)
     assert summary["mainPeak"] < 0.51 and summary["monitorPeak"] < 0.13, name
     automatic = summary["autoResets"]
-    if name in ("spike", "catchup", "disabled"):
+    if name in ("spike", "catchup", "disabled", "speech", "slow"):
         assert summary["resetCount"] == automatic == 0, name
         assert summary["limitMs"] == (3000 if name == "disabled" else limit), name
         assert summary["inputDropped"] == 0, name
-        assert summary["dropped"] == 0, name  # queued speech survives catch-up
-        assert peak_rtf >= 2 and peak_queue >= 350, name
+        assert summary["dropped"] == summary["resetDiscarded"] == 0, name
+        if name == "slow":
+            assert overloaded and peak_queue > limit, name
+        else:
+            assert peak_rtf >= 2 and peak_queue >= 350, name
+        if name == "speech":
+            assert peak_queue > limit and peak_rtf > 4, name
     elif name in ("manual", "open-manual"):
         assert summary["resetVerified"] and not automatic, name
     else:
         assert summary["limitMs"] == limit, name
         assert 1 <= automatic == summary["resetCount"] <= seconds // 2 + 1, name
-        if name == "slow":
-            assert overloaded, name
-        if name in ("clear", "soak", "open-clear"):
-            assert summary["whileMutedFrames"] > 0 and summary["resetDiscarded"] >= 1, name
+        assert summary["whileMutedFrames"] == summary["resetDiscarded"] == 0, name
     if summary["resetCount"]:
-        assert summary["resetCleared"] and summary["whileMutedPeak"] == 0, name
+        assert (automatic or summary["resetCleared"]) and summary["whileMutedPeak"] == 0, name
         assert summary["afterResetBlocks"] >= 2, name
         assert 0.12 <= summary["afterResetMainPeak"] <= 0.13, name
         assert 0.03 <= summary["afterResetMonitorPeak"] <= 0.033, name
@@ -176,7 +182,15 @@ def main():
             wav.writeframes(b"".join(struct.pack("<h", 1024 + i) * 480 for i in range(6000)))
 
         def run(*params):
-            exercise(str(Path(args.executable).resolve()), src, *params)
+            source = src
+            if params[0] in ("clear", "open-clear", "soak", "worker-restart"):
+                # Initial speech followed by a real pause around the stall.
+                source = Path(directory) / "pause.wav"
+                with wave.open(str(source), "wb") as wav:
+                    wav.setparams((1, 2, 48000, 0, "NONE", ""))
+                    wav.writeframes(b"".join(struct.pack("<h", 1024 + i if i < 16 else 0) * 480
+                                             for i in range(6000)))
+            exercise(str(Path(args.executable).resolve()), source, *params)
 
         if args.soak:
             # Leave a recovery window even when the test ends mid-cycle.
@@ -185,6 +199,7 @@ def main():
             return
         run("spike", 3, 900, lambda n: 0.424 if n == 3 else 0.025)
         run("catchup", 3, 600, lambda n: 0.424 if n == 3 else 0.025)
+        run("speech", 4, 450, lambda n: 1.05 if n == 3 else 0.025)
         run("clear", 4, 450, lambda n: 1.05 if n == 3 else 0.025)
         run("disabled", 4, 450, lambda n: 1.05 if n == 3 else 0.025, "--no-auto")
         run("manual", 3, 1200, lambda n: 0.45 if n == 3 else 0.025, "--reset")
