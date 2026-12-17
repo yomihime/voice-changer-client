@@ -137,7 +137,7 @@ void manageModels(Layout& l,float w,const View& v) {
     l.text("list.slot",32,68,side-80,43,name,16,palette.ink,550);
     l.icon("list.arrow",side-50,80,18,"M6 9l6 6 6-6",palette.muted);
     l.tile("thumb",20,132,70,palette.tint,12);
-    if(v.image) l.ui.image("thumbnail").stream(v.image).position(l.left+20*l.s,l.row(132,70))
+    if(auto art=libraryArt.bind(v.artwork(v.selected))) l.ui.image("thumbnail").stream(art).position(l.left+20*l.s,l.row(132,70))
         .size(70*l.s,70*l.s).cover().radius(12*l.s).build();
     else l.icon("thumb.placeholder",35,147,40,"M3 10v4 M8 6v12 M12 3v18 M16 6v12 M21 10v4",palette.accent);
     l.text("shelf.format",104,128,side-124,26,m?modelFormat(*m):"—",15,palette.ink,550);

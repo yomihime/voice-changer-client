@@ -1,2 +1,28 @@
+#include <winver.h>
+
 GLFW_ICON ICON "@CMAKE_CURRENT_SOURCE_DIR@/../public/favicon.ico"
 101 RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/assets/voice-changer.png"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION @client_version_numbers@
+PRODUCTVERSION @client_version_numbers@
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Voice Changer Client"
+            VALUE "FileVersion", "@client_version@"
+            VALUE "InternalName", "VoiceChangerNative"
+            VALUE "OriginalFilename", "VoiceChangerNative.exe"
+            VALUE "ProductName", "Voice Changer"
+            VALUE "ProductVersion", "@client_version@"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

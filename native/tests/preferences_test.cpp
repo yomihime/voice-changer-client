@@ -1,5 +1,6 @@
 #include "preferences.hpp"
 #include "desktop.hpp"
+#include "product.hpp"
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -57,10 +58,53 @@ void sharedPresets(Preferences& p,bool onnx) {
     CHECK(p.recall(port,host(other,22,"voice",file)).tran==0);
 }
 
+void diagnosticPrivacy() {
+    vc::ServerInfo h;
+    h.instance="192.168.1.2 private-code";
+    h.remoteHost=true;
+    h.modelName="private-model";
+    h.backend="private-backend";
+    h.device="CUDA device private-name";
+    h.serverVersion="1.2.3+private-build";
+    h.engineVersion="1.2.3-private-engine";
+    h.engineId="private-id";
+    h.inference.runtime="C:\\private\\path";
+    h.serverDevice.inputs={{1,"private-mic"}};
+    h.serverDevice.error="private error";
+    const auto text=product::diagnostics("1.0.0-rc.1",h,true,true,false,true);
+    CHECK(text=="Voice Changer Client 1.0.0-rc.1\nWindows x64 / WASAPI\nConnection: LAN"
+                "\nSession: shared\nError: yes\nHost API v1 / Server unknown"
+                "\nEngine: unknown unknown\nRuntime: unknown\nCompute: CUDA"
+                "\nModel ready: no\nOverload: no\nMonitor offline: yes");
+    CHECK(product::publicVersion("1.0.0-beta")=="1.0.0-beta");
+    CHECK(product::publicVersion("1.0.0-beta.private")=="unknown");
+    CHECK(product::publicVersion("10.0.0.1")=="unknown");
+    h.device="cuda:12";
+    CHECK(product::diagnostics("",h,false,false,false,false).find("Compute: CUDA\n")!=std::string::npos);
+    h.instance.clear();
+    const auto offline=product::diagnostics("1.2.3+private",h,false,false,false,false);
+    CHECK(offline.find("offline")!=std::string::npos && offline.find("private")==std::string::npos &&
+          offline.find("Engine:")==std::string::npos);
+}
+
 int main() {
     const auto root=fs::temp_directory_path()/("vc-test-"+std::to_string(GetCurrentProcessId())+"-"+std::to_string(GetTickCount64()));
     try {
         CHECK(fs::create_directory(root));
+        diagnosticPrivacy();
+        const std::vector<AfxDevice> cards={
+            {"NVIDIA GeForce RTX 5090 D v2",12,0},{"NVIDIA GeForce RTX 4060",8,9},
+            {"NVIDIA RTX A4000",8,6},{"Quadro RTX 6000",7,5}};
+        CHECK(afxInstaller({},-1).empty() && afxInstaller(cards,-1).empty());
+        CHECK(afxInstaller(cards,4).empty() && afxInstaller({{"GTX 1660",7,5}},0).empty());
+        CHECK(afxInstaller({{"RTX Unknown",13,0}},0).empty());
+        CHECK(afxInstaller({cards.front()},-1)==afxInstaller(cards,0));
+        int slot=0;
+        for(const auto* name:{L"Blackwell",L"Ada",L"Ampere",L"Turing"}) {
+            const auto url=afxInstaller(cards,slot++);
+            CHECK(url.find(L"https://international.download.nvidia.com/Windows/broadcast/sdk/AFX/")==0);
+            CHECK(url.find(std::wstring(name)+L".exe")!=std::wstring::npos);
+        }
         const auto dir=root/"config";
         Options o;
         Inference plan;
@@ -165,6 +209,7 @@ int main() {
         {
             Preferences p(root);
             auto d=p.load(o);
+            CHECK(d.firstRun);
             CHECK(d.port==18888 && d.closeAction==CloseAction::Ask && d.theme==ThemeMode::System);
             CHECK(d.language==desktop::systemLanguage);
             CHECK(desktop::displayLanguage(d.language,0x0804)==0 && desktop::displayLanguage(3,0x0404)==0);
@@ -200,6 +245,7 @@ int main() {
         {
             Preferences p(root);
             auto d=p.load(fresh);
+            CHECK(!d.firstRun);
             CHECK(d.closeAction==CloseAction::Tray && d.theme==ThemeMode::Dark && d.accent==4);
             CHECK(d.hybridProfile=="cuda-f0" && d.beatriceProfile=="ort");
             CHECK(d.port==19489 && d.bounds.x==-100 && d.page==1 && d.bounds.height==650);
@@ -209,6 +255,21 @@ int main() {
             CHECK(d.language==2 && fresh.processing.denoise && fresh.processing.gate==.05f &&
                   fresh.processing.highPassHz==100 && fresh.processing.lowPassHz==10000);
             auto legacy=routeProfile(fresh);
+            CHECK(!fresh.afx.enabled && fresh.afx.rate==16000 && fresh.afx.strength==75);
+            auto configured=fresh;
+            configured.afx={true,true,48000,86,1,AfxSettings::Route::Both};
+            const auto fx=readRoutes(routeProfile(configured),{}).afx;
+            CHECK(fx.enabled && fx.dereverb && fx.rate==48000 && fx.strength==86 &&
+                  fx.gpu==1 && fx.route==AfxSettings::Route::Both);
+            legacy.erase("afx");
+            CHECK(!readRoutes(legacy,configured).afx.enabled);
+            for(auto key:{"rate","strength","gpu","route"}) {
+                auto invalid=routeProfile(configured);
+                invalid["afx"][key]=999;
+                bool rejected=false;
+                try { readRoutes(invalid,{}); } catch (const std::exception&) {rejected=true;}
+                CHECK(rejected);
+            }
             auto invalidFilters=legacy;
             invalidFilters["processing"]["highPassHz"]=1700;
             invalidFilters["processing"]["lowPassHz"]=1200;
@@ -365,6 +426,7 @@ int main() {
             Options second;
             Preferences another(root);
             auto other=another.load(second);
+            CHECK(!other.firstRun);
             CHECK(another.status()==Preferences::Status::ReadOnly && second.inGain==.5f);
             second.inGain=8;
             another.capture(other,second);

@@ -35,7 +35,10 @@ Tray::Tray(HWND hwnd,CloseAction& action,std::function<void()> save,
     data_.uFlags=NIF_ICON|NIF_TIP|NIF_MESSAGE;
     icon_=static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr),L"GLFW_ICON",IMAGE_ICON,
                                        GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON),0));
-    data_.hIcon=icon_?icon_:LoadIconW(nullptr,IDI_APPLICATION);
+    // GLFW supplies the class icon. Set the small window icon explicitly, too.
+    if(icon_) previousSmall_=reinterpret_cast<HICON>(
+        SendMessageW(hwnd,WM_SETICON,ICON_SMALL,reinterpret_cast<LPARAM>(icon_)));
+    data_.hIcon=icon_?icon_:LoadIconW(GetModuleHandleW(nullptr),L"GLFW_ICON");
     updateIcon(true);
     timer_=SetTimer(hwnd,reinterpret_cast<UINT_PTR>(this),1000,nullptr);
 }
@@ -44,7 +47,11 @@ Tray::~Tray() {
     RemoveWindowSubclass(window_,message,subclass);
     if(timer_) KillTimer(window_,timer_);
     if(installed_) notify_(NIM_DELETE,&data_);
-    if(icon_) DestroyIcon(icon_);
+    if(icon_) {
+        if(IsWindow(window_) && SendMessageW(window_,WM_GETICON,ICON_SMALL,0)==reinterpret_cast<LRESULT>(icon_))
+            SendMessageW(window_,WM_SETICON,ICON_SMALL,reinterpret_cast<LPARAM>(previousSmall_));
+        DestroyIcon(icon_);
+    }
 }
 
 bool Tray::updateIcon(bool verify) {

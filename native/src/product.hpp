@@ -1,4 +1,5 @@
 #pragma once
+#include "backend.hpp"
 #include <windows.h>
 #include <wincrypt.h>
 #include <ctime>
@@ -76,6 +77,47 @@ inline std::string device(const std::string& id) {
     if (id.find("OpenVINO")!=std::string::npos) return "OpenVINO";
     if (id.find("ROCm")!=std::string::npos) return "ROCm";
     return "—";
+}
+// Display labels may include private build metadata. Only export numeric
+// versions and the project's public prerelease forms, e.g. 1.0.0-rc.1.
+inline std::string publicVersion(const std::string& label) {
+    const auto v=version(label);
+    if (v.empty() || v.find('+')!=std::string::npos) return "unknown";
+    const auto dash=v.find('-');
+    if (dash==std::string::npos) return v;
+    const auto dot=v.find('.',dash);
+    const auto stage=v.substr(dash+1,dot-dash-1);
+    if (stage!="alpha" && stage!="beta" && stage!="rc") return "unknown";
+    if (dot!=std::string::npos && (dot+1==v.size() ||
+        v.find_first_not_of("0123456789",dot+1)!=std::string::npos)) return "unknown";
+    return v;
+}
+
+inline std::string engineLabel(const vc::ServerInfo& h) {
+    auto name=engineName(h.engineId);
+    if (!name.empty()) return name;
+    return h.backend=="hybrid"?"Hybrid":h.backend=="official"?"RVC Official":
+        h.backend=="legacy"?"VCC Legacy":vc::isBeatriceBackend(h.backend)?"Beatrice":"unknown";
+}
+
+inline std::string diagnostics(const std::string& release,const vc::ServerInfo& h,
+                               bool shared,bool failed,bool overloaded,bool monitorOffline) {
+    const bool connected=!h.instance.empty();
+    std::string report="Voice Changer Client "+(release.empty()?"dev":publicVersion(release))+
+        "\nWindows x64 / WASAPI\nConnection: "+(!connected?"offline":h.remoteHost?"LAN":"local")+
+        "\nSession: "+(shared?"shared":"exclusive")+"\nError: "+(failed?"yes":"no");
+    if (connected) {
+        const auto& runtime=h.inference.runtime;
+        const auto compute=device(h.device);
+        report+="\nHost API v1 / Server "+publicVersion(h.serverVersion)+
+            "\nEngine: "+engineLabel(h)+" "+publicVersion(h.engineVersion)+
+            "\nRuntime: "+(vc::validRuntime(runtime)?runtime:"unknown")+
+            "\nCompute: "+(compute.rfind("CUDA ",0)==0?"CUDA":compute)+
+            "\nModel ready: "+(h.ready?"yes":"no");
+    }
+    report+=std::string("\nOverload: ")+(overloaded?"yes":"no")+
+            "\nMonitor offline: "+(monitorOffline?"yes":"no");
+    return report;
 }
 inline const wchar_t* url(int target,int language) {
     switch(target) {

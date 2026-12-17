@@ -48,7 +48,7 @@ if(VC_GUI)
 endif()
 
 add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
-add_library(vc_audio STATIC src/engine.cpp src/processing.cpp)
+add_library(vc_audio STATIC src/engine.cpp src/processing.cpp src/afx.cpp)
 target_include_directories(vc_audio PUBLIC src)
 add_library(vc_backend STATIC src/backend.cpp)
 set_property(SOURCE src/backend.cpp src/wav.cpp APPEND PROPERTY OBJECT_DEPENDS
@@ -62,8 +62,6 @@ add_library(vc_session STATIC src/session.cpp src/wav.cpp)
 target_link_libraries(vc_session PUBLIC vc_devices vc_backend)
 add_library(vc_preferences STATIC src/preferences.cpp)
 target_link_libraries(vc_preferences PUBLIC vc_session)
-set_property(SOURCE src/preferences.cpp src/gui.cpp tests/preferences_test.cpp tests/render_test.cpp APPEND PROPERTY OBJECT_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/preferences.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/session.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/backend.hpp")
 add_executable(vc-native src/main.cpp)
 target_link_libraries(vc-native PRIVATE vc_session)
 # Keep local API revisions visible to Ninja even where the localized MSVC
@@ -72,12 +70,24 @@ set_source_files_properties(src/main.cpp src/gui.cpp src/session.cpp src/backend
     src/devices.cpp src/engine.cpp src/wav.cpp tests/backend_test.cpp
     tests/devices_test.cpp tests/engine_test.cpp tests/realtime_test.cpp PROPERTIES OBJECT_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/backend.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/engine.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/devices.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/session.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/wav.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/ma_config.hpp")
+set_property(SOURCE src/preferences.cpp src/gui.cpp tests/preferences_test.cpp tests/render_test.cpp APPEND PROPERTY OBJECT_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/preferences.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/session.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/backend.hpp")
+set_property(SOURCE tests/preferences_test.cpp APPEND PROPERTY OBJECT_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/product.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/desktop.hpp")
 set_property(SOURCE src/main.cpp src/gui.cpp src/session.cpp src/devices.cpp src/engine.cpp
     src/processing.cpp src/preferences.cpp tests/preferences_test.cpp tests/render_test.cpp
     tests/devices_test.cpp tests/engine_test.cpp tests/realtime_test.cpp APPEND PROPERTY OBJECT_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/processing.hpp")
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/processing.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/afx.hpp")
 if(VC_GUI)
     enable_language(RC)
+    set(client_version "$ENV{VC_DESKTOP_VERSION}")
+    if(NOT client_version)
+        set(client_version "0.0.0-local")
+    endif()
+    if(NOT client_version MATCHES "^([0-9]+)\\.([0-9]+)\\.([0-9]+)([-+][a-zA-Z0-9.+-]+)?$")
+        message(FATAL_ERROR "Invalid VC_DESKTOP_VERSION")
+    endif()
+    set(client_version_numbers "${CMAKE_MATCH_1},${CMAKE_MATCH_2},${CMAKE_MATCH_3},0")
     # GLFW registers the window class using the named GLFW_ICON resource.
     set(brand_rc "${CMAKE_CURRENT_BINARY_DIR}/brand.rc")
     configure_file(src/brand.rc.in "${brand_rc}" @ONLY)
@@ -103,10 +113,10 @@ if(VC_GUI)
     set_property(SOURCE src/gui.cpp tests/render_test.cpp APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/server_ui.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/overlay_ui.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/live_ui.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/hotkeys.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/recorder.hpp")
     set_property(SOURCE src/gui.cpp tests/render_test.cpp APPEND PROPERTY OBJECT_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/locale.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/library_ui.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/audio_ui.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/inference_ui.inc")
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/locale.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/library_ui.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/audio_ui.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/afx_ui.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/inference_ui.inc")
     add_library(vc_cover STATIC src/cover.cpp)
     target_link_libraries(vc_cover PUBLIC vc_backend PRIVATE eui::neo windowscodecs ole32 winhttp)
-    set_property(SOURCE src/gui.cpp tests/render_test.cpp src/cover.cpp APPEND PROPERTY OBJECT_DEPENDS
+    set_property(SOURCE src/gui.cpp tests/render_test.cpp src/cover.cpp tests/cover_test.cpp APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/cover.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/backend.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/engine.hpp")
     get_property(eui_main GLOBAL PROPERTY EUI_NEO_APP_MAIN_SOURCE)
     # Keep license texts available when the EXE is moved out of the checkout.
@@ -139,12 +149,14 @@ if(VC_GUI)
         "nlohmann/json\nMIT License\nCopyright (c) 2013 - 2025 Niels Lohmann <https://nlohmann.me>\n\n${mit_terms}\n")
     set_property(SOURCE src/gui.cpp tests/render_test.cpp APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_BINARY_DIR}/notices.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/about_ui.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/product.hpp")
+    add_library(vc_afx_download STATIC src/afx_download.cpp)
+    target_link_libraries(vc_afx_download PUBLIC vc_audio PRIVATE winhttp wintrust crypt32 shell32 ole32 uuid)
     add_executable(VoiceChangerNative WIN32 "${brand_rc}" src/gui.cpp "${eui_main}")
     target_compile_definitions(VoiceChangerNative PRIVATE EUI_APP_RUNNER_LIBRARY)
     set_property(SOURCE src/gui.cpp src/tray.cpp tests/render_test.cpp APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/desktop.hpp")
     target_include_directories(VoiceChangerNative PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-    target_link_libraries(VoiceChangerNative PRIVATE vc_preferences vc_cover vc_recorder vc_hotkeys vc_tray eui::neo comdlg32 advapi32)
+    target_link_libraries(VoiceChangerNative PRIVATE vc_afx_download vc_preferences vc_cover vc_recorder vc_hotkeys vc_tray eui::neo comdlg32 advapi32)
     target_link_options(VoiceChangerNative PRIVATE /ENTRY:mainCRTStartup)
     option(VC_RENDER_TEST "Build opt-in EUI framebuffer test, excluded from the product" OFF)
     if(VC_RENDER_TEST)
@@ -160,7 +172,7 @@ if(VC_GUI)
         add_executable(render_test "${brand_rc}" tests/render_test.cpp "${CMAKE_CURRENT_BINARY_DIR}/offscreen_main.cpp")
         target_compile_definitions(render_test PRIVATE VC_RENDER_FIXTURE)
         target_include_directories(render_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-        target_link_libraries(render_test PRIVATE vc_preferences vc_cover vc_recorder vc_hotkeys vc_tray eui::neo comdlg32 advapi32)
+        target_link_libraries(render_test PRIVATE vc_afx_download vc_preferences vc_cover vc_recorder vc_hotkeys vc_tray eui::neo comdlg32 advapi32)
         set_property(SOURCE tests/render_test.cpp APPEND PROPERTY OBJECT_DEPENDS
             "${CMAKE_CURRENT_SOURCE_DIR}/src/gui.cpp;${CMAKE_CURRENT_SOURCE_DIR}/src/session.hpp")
     endif()
@@ -169,7 +181,17 @@ endif()
 include(CTest)
 if(BUILD_TESTING)
     if(VC_GUI)
+        add_executable(afx_download_test tests/afx_download_test.cpp)
+        target_link_libraries(afx_download_test PRIVATE vc_afx_download ole32)
+        add_test(NAME afx_download COMMAND afx_download_test)
         add_test(NAME client_self_check COMMAND VoiceChangerNative --self-test)
+        add_test(NAME client_identity COMMAND powershell.exe -NoProfile -NonInteractive -Command
+            "$ErrorActionPreference='Stop'; $v=(Get-Item -LiteralPath './VoiceChangerNative.exe').VersionInfo; if ($v.FileDescription -ne 'Voice Changer Client' -or $v.FileVersion -ne '${client_version}') { throw 'Invalid Client executable metadata' }"
+            WORKING_DIRECTORY "$<TARGET_FILE_DIR:VoiceChangerNative>")
+        add_executable(cover_test "${brand_rc}" tests/cover_test.cpp)
+        target_link_libraries(cover_test PRIVATE vc_cover eui::neo)
+        target_compile_options(cover_test PRIVATE /UNDEBUG)
+        add_test(NAME cover COMMAND cover_test)
         add_executable(shared_window_test tests/shared_window_test.cpp)
         target_link_libraries(shared_window_test PRIVATE vc_preferences vc_recorder)
         set_property(SOURCE tests/shared_window_test.cpp APPEND PROPERTY OBJECT_DEPENDS
@@ -184,6 +206,8 @@ if(BUILD_TESTING)
         endforeach()
         target_sources(tray_test PRIVATE "${brand_rc}")
     endif()
+    add_executable(afx_test EXCLUDE_FROM_ALL tests/afx_test.cpp)
+    target_link_libraries(afx_test PRIVATE vc_audio)
     add_executable(preferences_test tests/preferences_test.cpp)
     target_link_libraries(preferences_test PRIVATE vc_preferences)
     add_test(NAME preferences COMMAND preferences_test)

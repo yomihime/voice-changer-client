@@ -35,7 +35,7 @@ private:
     std::function<void()> save_, quit_;
     std::function<std::string()> status_;
     NOTIFYICONDATAW data_{};
-    HICON icon_=nullptr;
+    HICON icon_=nullptr, previousSmall_=nullptr;
     UINT taskbarCreated_=0;
     UINT_PTR timer_=0;
     bool installed_=false, hidden_=false, modal_=false, exiting_=false;

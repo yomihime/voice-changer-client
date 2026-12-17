@@ -10,6 +10,8 @@ nlohmann::json routeProfile(const vc::Options& o) {
     return {{"format","vc-routes-1"},{"input",o.input},{"output",o.output},
             {"monitor",o.monitor},{"dry",o.dry},{"gains",{o.inGain,o.outGain,o.monitorGain}},
             {"autoClear",o.autoClear},{"bufferLimitMs",o.bufferLimitMs},
+            {"afx",{{"enabled",o.afx.enabled},{"rate",o.afx.rate},{"strength",o.afx.strength},
+                    {"dereverb",o.afx.dereverb},{"gpu",o.afx.gpu},{"route",int(o.afx.route)}}},
             {"processing",{{"denoise",o.processing.denoise},{"gate",o.processing.gate},
                 {"highPassHz",o.processing.highPassHz},{"lowPassHz",o.processing.lowPassHz}}}};
 }
@@ -27,6 +29,19 @@ vc::Options readRoutes(const nlohmann::json& j,vc::Options next) {
         if (!limit.is_number_integer() || limit<300 || limit>3000)
             throw std::runtime_error("缓冲上限应为 300 到 3000 ms");
         next.bufferLimitMs=limit.get<int>();
+    }
+    next.afx = {};
+    if (j.contains("afx")) {
+        const auto& a=j.at("afx");
+        for (auto key : {"rate","strength","gpu"})
+            if (!a.at(key).is_number_integer() || a.at(key)<-1 || a.at(key)>48000)
+                throw std::runtime_error("Invalid AFX setting");
+        next.afx={a.at("enabled").get<bool>(),a.at("dereverb").get<bool>(),
+                  a.at("rate").get<int>(),a.at("strength").get<int>(),a.at("gpu").get<int>()};
+        const auto& route=a.at("route");
+        if (!route.is_number_integer() || route<0 || route>2) throw std::runtime_error("Invalid AFX route");
+        next.afx.route=static_cast<AfxSettings::Route>(route.get<int>());
+        validateAfx(next.afx);
     }
     if (j.contains("processing")) {
         auto& settings=next.processing;
@@ -240,6 +255,9 @@ DesktopSettings Preferences::load(Options& options) {
             if (directoryLock_) logEvent(root_,i,"invalid, preserved original");
         } else if (!loaded) dirty_|=bit;
     }
+    // Only show the guide for a new, writable profile. A backup, partial
+    // profile or an existing writer all indicate an existing installation.
+    d.firstRun=directoryLock_ && dirty_==7 && !recovered_ && !invalid_;
     options.port=d.port;
     if (directoryLock_) writer_=std::thread([this]{writeLoop();});
     else if (!anotherWriter_) failures_=7;

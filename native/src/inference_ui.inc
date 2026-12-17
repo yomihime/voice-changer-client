@@ -498,8 +498,8 @@ void inferenceStrip(Layout& l,float w,const View& v) {
     };
     l.box("voice.strip",0,0,w,69,palette.paper,14,true);
     l.tile("voice.cover.tile",12,9,51,palette.tint,10);
-    if (v.liveImage && v.activeKey()==v.liveKey)
-        l.ui.image("voice.cover").stream(v.liveImage).position(l.left+12*l.s,l.top+9*l.s)
+    if (auto art=liveArt.bind(v.artwork(h.slot)))
+        l.ui.image("voice.cover").stream(art).position(l.left+12*l.s,l.top+9*l.s)
             .size(51*l.s,51*l.s).cover().radius(10*l.s).build();
     else l.icon("voice.wave",23,20,29,"M3 10v4 M7.5 6v12 M12 3v18 M16.5 8v8 M21 10v4",palette.accent);
     const bool hybrid=h.backend=="hybrid";

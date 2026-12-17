@@ -63,7 +63,7 @@ Pixels fetch(unsigned short port,const std::wstring& path,const LanTarget& targe
     return {};
 }
 
-std::shared_ptr<core::render::ImageStream> decode(BYTE* bytes,DWORD length,UINT limit) {
+Artwork decode(BYTE* bytes,DWORD length,UINT limit) {
     if (!bytes || !length) return {};
     const auto init=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
     if (FAILED(init) && init!=RPC_E_CHANGED_MODE) return {};
@@ -94,15 +94,19 @@ std::shared_ptr<core::render::ImageStream> decode(BYTE* bytes,DWORD length,UINT 
         || FAILED(rgba->Initialize(scaler.Get(),GUID_WICPixelFormat32bppRGBA,WICBitmapDitherTypeNone,
                                    nullptr,0,WICBitmapPaletteTypeCustom))
         || FAILED(rgba->CopyPixels(nullptr,4*w,4*w*h,pixels->data()))) return {};
-    auto stream=std::make_shared<core::render::ImageStream>(1);
     core::render::ImageFrame result{pixels,w,h,4*w};
     result.sequence=1;
-    return stream->submit(result)?stream:nullptr;
+    return std::make_shared<const core::render::ImageFrame>(std::move(result));
 }
 }
 
-std::shared_ptr<core::render::ImageStream> cover(unsigned short port,const ModelSlot& model,
-                                                const LanTarget& target,bool hybrid) {
+std::shared_ptr<core::render::ImageStream> stream(const Artwork& image) {
+    if (!image) return {};
+    auto binding=std::make_shared<core::render::ImageStream>(1);
+    return binding->submit(*image)?binding:nullptr;
+}
+
+Artwork cover(unsigned short port,const ModelSlot& model,const LanTarget& target,bool hybrid) {
     if (model.slot<0 || model.slot>=500 || (target.remote() && !hybrid)) return {};
     auto path=hybrid?L"/api/v1/cover/"+std::to_wstring(model.slot):resource(model);
     if (path.empty()) return {};
@@ -110,13 +114,17 @@ std::shared_ptr<core::render::ImageStream> cover(unsigned short port,const Model
     return decode(bytes.data(),static_cast<DWORD>(bytes.size()),192);
 }
 
-std::shared_ptr<core::render::ImageStream> brand() {
+Artwork brandArtwork() {
     const auto exe=GetModuleHandleW(nullptr);
     const auto resource=FindResourceW(exe,MAKEINTRESOURCEW(101),RT_RCDATA);
     if (!resource) return {};
     const auto raw=LoadResource(exe,resource);
     if (!raw) return {};
-    // WIC reads the embedded PNG synchronously. Each view owns a single-frame stream.
+    // WIC reads the embedded PNG synchronously.
     return decode(static_cast<BYTE*>(LockResource(raw)),SizeofResource(exe,resource),128);
+}
+
+std::shared_ptr<core::render::ImageStream> brand() {
+    return stream(brandArtwork());
 }
 }

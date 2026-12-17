@@ -442,10 +442,10 @@ void overload() {
     CHECK(engine.stats().mainUnderruns > 20);
 }
 
-void drift() {
+void drift(vc::PlaybackPolicy::Profile profile, int jitterFrames) {
     // Ten simulated minutes, +220/-160 ppm source-to-device mismatch.
-    // Inference replies arrive every 200 ms with deterministic 0..8 ms jitter.
-    AudioEngine engine(9600, true);
+    vc::StreamControl control;
+    AudioEngine engine(9600, true, false, control, 48000, {}, {profile});
     Buffer packet(9600, 0.25f), out(480);
     double mainTime = 0, monTime = 0, arrival = 0;
     double mainPpm = 0, monPpm = 0;
@@ -456,7 +456,7 @@ void drift() {
         if (arrival <= std::min(mainTime, monTime)) {
             engine.publish(packet.data(), packet.size());
             ++seq;
-            arrival = seq * 9600.0 + (seq * 173 % 385);
+            arrival = seq * 9600.0 + (seq * 173 % (jitterFrames + 1));
             continue;
         }
         const bool monitor = monTime < mainTime;
@@ -484,12 +484,13 @@ void drift() {
     CHECK(std::abs(mainMean - 220) < 10 && std::abs(monMean + 160) < 10);
     CHECK(!stats.mainUnderruns && !stats.monitorUnderruns);
     CHECK(!stats.mainDropped && !stats.monitorDropped);
+    CHECK(!stats.mainTrimmed && !stats.monitorTrimmed);
 }
 
 void cpuJitterReserve() {
     for (const int batch : {5760, 9600}) {
         vc::StreamControl control;
-        AudioEngine engine(batch, true, false, control, 28800, {}, true);
+        AudioEngine engine(batch, true, false, control, 28800, {}, {vc::PlaybackPolicy::cpu});
         Buffer packet(batch, .5f), out(480);
         engine.publish(packet.data(), batch);
         for (int tick = 0; tick < batch / 480 + 9; ++tick) {
@@ -505,13 +506,106 @@ void cpuJitterReserve() {
         }
         CHECK(!engine.stats().mainUnderruns && !engine.stats().monitorUnderruns);
         control.requestReset();
-        engine.reconfigure(batch, 28800, true, true);
+        engine.reconfigure(batch, 28800, true, {vc::PlaybackPolicy::cpu});
         engine.resume();
         for (int tick = 0; tick < 3; ++tick) {
             engine.capture(packet.data(), out.size());
             engine.render(false, out.data(), out.size());
             CHECK(uniform(out, tick < 2 ? 0.f : .5f));
         }
+    }
+}
+
+void wetLatency() {
+    // 200 ms blocks, 20 ms replies except for one additional 300 ms stall.
+    // The worker catches up in order. Neither sink exceeds the 1 s limit.
+    constexpr int batch = 9600, period = 480;
+    for (bool automatic : {false, true}) {
+        vc::StreamControl control;
+        AudioEngine engine(batch, true, false, control, 48000, {},
+                           {vc::PlaybackPolicy::localCuda, automatic});
+        Buffer packet(batch), out(period);
+        int next = 0, due = 22;
+        int first[2] = {-1,-1}, resumed[2] = {-1,-1};
+        for (int tick = 0; tick < 2000; ++tick) {
+            if (tick == due) {
+                std::fill(packet.begin(), packet.end(),
+                          next < 18 ? .25f : next >= 40 && next < 50 ? -.25f : 0.f);
+                engine.publish(packet.data(), packet.size());
+                ++next;
+                due = std::max(due + 2, 22 + next * 20 + (next == 8 ? 30 : 0));
+            }
+            for (int sink : {0, 1}) {
+                engine.render(sink != 0, out.data(), out.size());
+                if (first[sink] < 0 && out.back() > .1f) first[sink] = tick;
+                if (resumed[sink] < 0 && out.back() < -.1f) resumed[sink] = tick - 40 * 20;
+            }
+            const auto s = engine.stats();
+            CHECK(s.mainQueued < 48000 && s.monitorQueued < 48000);
+            if (tick < 18 * 20 + 50 || !automatic) CHECK(!s.mainTrimmed && !s.monitorTrimmed);
+        }
+        const auto s = engine.stats();
+        std::cout << "auto " << automatic << ", first ms " << first[0] * 10 << "/" << first[1] * 10
+                  << ", after pause ms " << resumed[0] * 10 << "/" << resumed[1] * 10
+                  << ", trimmed ms " << s.mainTrimmed / 48. << "/" << s.monitorTrimmed / 48. << '\n';
+        for (int sink : {0, 1}) {
+            CHECK(first[sink] == 25);
+            CHECK(automatic ? resumed[sink] >= 25 && resumed[sink] <= 27 : resumed[sink] >= 54);
+        }
+        CHECK(s.mainUnderruns == 1 && s.monitorUnderruns == 1);
+        CHECK(!s.mainDropped && !s.monitorDropped);
+        const auto target = automatic ? 1440u : 1920u;
+        CHECK(s.mainMargin == target && s.monitorMargin == target);
+        control.requestReset();
+        engine.reconfigure(batch, 48000, false);
+        CHECK(engine.stats().mainMargin == 2880 && engine.stats().mainTrimmed == s.mainTrimmed);
+    }
+}
+
+void fastSilentReplies() {
+    // Simulate a backend that bypasses inference during silence. An early
+    // reply for a pause must not cause an underrun when speech returns.
+    vc::StreamControl control;
+    AudioEngine engine(9600, true, false, control, 48000);
+    Buffer packet(9600), out(480);
+    for (int tick = 0; tick < 1800; ++tick) {
+        const bool voiced = tick % 600 < 300;
+        if (tick % 20 == (voiced ? 9 : 0)) {
+            std::fill(packet.begin(), packet.end(), voiced ? .2f : 0.f);
+            engine.publish(packet.data(), packet.size());
+        }
+        for (bool monitor : {false, true}) engine.render(monitor, out.data(), out.size());
+    }
+    const auto s = engine.stats();
+    CHECK(!s.mainTrimmed && !s.monitorTrimmed);
+    CHECK(!s.mainUnderruns && !s.monitorUnderruns);
+}
+
+void stallBeforePause() {
+    // The final voiced request is 120 ms late. Silence takes 10 ms to
+    // process, but the first consonant after the pause takes 90 ms again.
+    for (const int silentBlocks : {1, 15}) {
+        vc::StreamControl control;
+        AudioEngine engine(9600, true, false, control, 48000);
+        Buffer packet(9600), out(480);
+        int next = 0, due = 9;
+        const auto silent = [&](int n) { return n >= 15 && n < 15 + silentBlocks; };
+        for (int tick = 0; tick < 900; ++tick) {
+            if (tick == due) {
+                std::fill(packet.begin(), packet.end(), silent(next) ? 0.f : .25f);
+                engine.publish(packet.data(), packet.size());
+                ++next;
+                due = std::max(due, next * 20) + (silent(next) ? 1 : 9) + (next == 14 ? 12 : 0);
+            }
+            for (bool monitor : {false, true}) engine.render(monitor, out.data(), out.size());
+        }
+        const auto s = engine.stats();
+        std::cout << "pause " << silentBlocks * 200 << " ms, interruptions "
+                  << s.mainUnderruns << "/" << s.monitorUnderruns << ", trimmed ms "
+                  << s.mainTrimmed / 48. << "/" << s.monitorTrimmed / 48. << '\n';
+        CHECK(s.mainUnderruns == 1 && s.monitorUnderruns == 1);
+        for (auto trimmed : {s.mainTrimmed, s.monitorTrimmed})
+            CHECK(silentBlocks == 1 ? trimmed == 0 : trimmed >= 110 * 48 && trimmed <= 120 * 48);
     }
 }
 
@@ -657,9 +751,13 @@ int main() {
         liveBacklog();
         speechSafeReset();
         overload();
-        drift();
+        drift(vc::PlaybackPolicy::standard, 8 * 48);
+        drift(vc::PlaybackPolicy::localCuda, 18 * 48);
         jitterAndLongBlocks();
         cpuJitterReserve();
+        wetLatency();
+        fastSilentReplies();
+        stallBeforePause();
         threadedInput();
         std::cout << "AudioEngine tests passed\n";
     } catch (const std::exception& e) {

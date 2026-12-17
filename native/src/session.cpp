@@ -139,8 +139,15 @@ std::optional<ServerInfo> changeLive(BackendClient& client, const Stop& stop, co
     return {};
 }
 
-bool cpuJitter(const ServerInfo& host) {
-    return host.backend == "hybrid" && host.device == "CPU";
+PlaybackPolicy playbackPolicy(const Options& o, const ServerInfo& host) {
+    PlaybackPolicy policy;
+    policy.autoClear = o.autoClear;
+    if (host.backend == "hybrid") {
+        if (host.device == "CPU") policy.profile = PlaybackPolicy::cpu;
+        else if (host.device == "CUDA" && !o.shared && !o.target.remote())
+            policy.profile = PlaybackPolicy::localCuda;
+    }
+    return policy;
 }
 
 int bufferLimit(const Options& o, const ServerInfo& host) {
@@ -268,7 +275,28 @@ void convertFile(const Options& o, const Stop& stop, const Notify& report) {
 }
 
 void stream(const Options& o, const Stop& stop, const Notify& report, StreamControl* control) {
-    InputProcessor dsp(o.processing);
+    auto processing = o.processing;
+    std::unique_ptr<AfxProcessor> afx, post;
+    if (o.afx.enabled) {
+        ensureRunning(stop);
+        Progress loading;
+        loading.phase = "afx";
+        report(loading);
+        validateAfx(o.afx);
+        if (o.afx.route != AfxSettings::Route::Output) {
+            afx = std::make_unique<AfxProcessor>(o.afx);
+            processing.denoise = false;
+        }
+        ensureRunning(stop);
+        if (o.afx.route != AfxSettings::Route::Input) {
+            auto settings = o.afx;
+            settings.rate = 48000;
+            settings.dereverb = false;
+            post = std::make_unique<AfxProcessor>(settings);
+        }
+        ensureRunning(stop);
+    }
+    InputProcessor dsp(processing);
     if (o.bufferLimitMs < 300 || o.bufferLimitMs > 3000)
         throw std::invalid_argument("Invalid buffer limit (300..3000 ms)");
     std::optional<Writer> writer;
@@ -291,7 +319,7 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
     p.bufferLimitMs = bufferLimit(o, p.host);
     backlog.limit = p.bufferLimitMs * 48;
     auto& engine = audio.emplace(p.host.blockFrames, !o.monitor.empty(), o.dry, gate, backlog.limit,
-                                o.recordOutput, cpuJitter(p.host));
+                                o.recordOutput, playbackPolicy(o, p.host));
     backlog.engine = &engine;
     engine.setGains(o.inGain, o.outGain, o.monitorGain);
     ensureRunning(stop);
@@ -350,6 +378,8 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
                 if (!automatic && !command && o.nextCommand) command=o.nextCommand();
                 gate.takeCalibration();
                 dsp.reset();
+                if (afx) afx->flush();
+                if (post) post->flush();
                 p.dsp = dsp.stats();
                 backlog.clearedDrops = engine.stats().inputDropped;
                 p.phase = "resetting";
@@ -374,7 +404,7 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
                     candidate = changeLive(client, cancelled, o, *command, p);
                     p.bufferLimitMs = bufferLimit(o, p.host);
                     backlog.limit = p.bufferLimitMs * 48;
-                    engine.reconfigure(p.host.blockFrames, backlog.limit, p.passthrough, cpuJitter(p.host));
+                    engine.reconfigure(p.host.blockFrames, backlog.limit, p.passthrough, playbackPolicy(o, p.host));
                     samples.resize(p.host.blockFrames);
                 } else {
                     try { client.begin(); }
@@ -405,6 +435,12 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
                 continue;
             }
             p.inputFrames += samples.size();
+            if (afx) {
+                const auto startFx = Clock::now();
+                afx->process(samples.data(), samples.size(), o.liveAfxStrength ? o.liveAfxStrength() : o.afx.strength);
+                p.afxBlockMs = std::chrono::duration<double, std::milli>(Clock::now()-startFx).count();
+                p.afxDelayMs = afx->delayMs();
+            }
             dsp.process(samples.data(), samples.size());
             p.dsp = dsp.stats();
             std::vector<float> changed;
@@ -450,6 +486,13 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
             if (gate.pending()) {
                 ++p.resetDiscarded;
                 continue;
+            }
+            if (post) {
+                const auto startFx = Clock::now();
+                post->process(changed.data(), changed.size(), o.liveAfxStrength ? o.liveAfxStrength() : o.afx.strength);
+                p.afxBlockMs = (afx ? p.afxBlockMs : 0) +
+                    std::chrono::duration<double, std::milli>(Clock::now()-startFx).count();
+                p.afxDelayMs = (afx ? afx->delayMs() : 0) + post->delayMs();
             }
             engine.publish(changed.data(), changed.size());
             notify(true);

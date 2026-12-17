@@ -251,7 +251,7 @@ void modal(eui::Ui& ui,const eui::Screen& screen,float scale) {
     const bool inference=overlay.panel==Panel::Inference;
     const bool embedding=overlay.panel==Panel::Embedder;
     const float w=inference?700.f:server?664.f:embedding?570.f:about?674.f:close?508.f:keys?646.f:550.f,h=inference?inferenceHeight():server?576.f:embedding?405.f:about?562.f:close?380.f:keys?548.f:preferences?482.f:430.f;
-    const auto title=tr(inference?"推理设置":server?"服务器与音频设备":preferences?"客户端设置":embedding?"嵌入器覆盖":about?"关于与许可证":close?"关闭 Voice Changer":keys?"全局快捷键":"编辑模型资料");
+    const auto title=tr(overlay.guiding()?"第一次变声":inference?"推理设置":server?"服务器与音频设备":preferences?"客户端设置":embedding?"嵌入器覆盖":about?"关于与许可证":close?"关闭 Voice Changer":keys?"全局快捷键":"编辑模型资料");
     ui.stack("modal").stackingContext().focusScope().zIndex(50).size(screen.width,screen.height)
         .accessible(eui::AccessibleRole::Dialog,title).onDismiss([]{overlay.dismiss();}).content([&]{
         const Color shade{.03f,.06f,.12f,palette.dark?.65f:.39f};
@@ -363,6 +363,17 @@ void dropdown(eui::Ui& ui,const eui::Screen& screen,float s) {
 
 void drawOverlays(eui::Ui& ui,const eui::Screen& screen,float scale) {
     if(scale<=0) return;
-    if(overlay.panel!=Panel::None) modal(ui,screen,scale);
-    if(overlay.menu.open()) dropdown(ui,screen,scale);
+    const int dialog=static_cast<int>(overlay.panel);
+    if(overlay.panel!=Panel::None) {
+        const auto first=ui.roots().size();
+        modal(ui,screen,scale);
+        motion.enter(ui,first,motion.dialog!=dialog,motion.dialogPending,6*scale,.16f);
+    }
+    motion.dialog=dialog;
+    if(overlay.menu.open()) {
+        const auto first=ui.roots().size();
+        dropdown(ui,screen,scale);
+        motion.enter(ui,first,!motion.menu,motion.menuPending,-4*scale,.11f);
+    }
+    motion.menu=overlay.menu.open();
 }

@@ -29,6 +29,7 @@ struct DesktopSettings {
     int accent=0;
     std::string beatriceProfile;
     std::string hybridRuntime="auto";
+    bool firstRun=false; // Derived at load time. Never written to client.json.
 };
 
 nlohmann::json routeProfile(const Options&);

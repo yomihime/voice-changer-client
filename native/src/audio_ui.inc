@@ -1,3 +1,5 @@
+#include "afx_ui.inc"
+
 std::string gateLabel(float threshold) {
     if (threshold<=0) return tr("关闭");
     char value[64];
@@ -71,16 +73,16 @@ void contextLength(bool extra) {
 void processingPanel(Layout& l,float w,const View& v) {
     const auto& h=v.connection;
     const auto& t=v.draft;
-    const float side=(w-18)/2, x=side+18, value=side-166;
+    const float side=(w-18)/2, x=side+18, field=146, value=side-field-20;
     const bool free=!v.running;
     const bool ready=(free||v.adjustable())&&v.model()&&!v.switching()&&h.ready&&h.tuningAvailable&&!h.busy&&!h.passthrough;
     auto& dsp=client.options.processing;
     l.box("input.fx",0,0,side,420,palette.paper,17,true);
     l.text("input.fx.title",20,13,side-151,38,tr("输入处理"),20,palette.ink,650);
-    l.button("input.fx.clear",side-126,15,106,34,tr("全部关闭"),[]{client.options.processing={};},free,Style::Soft);
+    l.button("input.fx.clear",side-126,15,106,34,tr("全部关闭"),[]{client.options.processing={};client.options.afx.enabled=false;},free,Style::Soft);
     auto row=[&](const std::string& id,float xx,float y,const std::string& label,const std::string& text,Action fn,bool enabled,Style style=Style::Outline){
         l.text(id+".title",xx+20,y,124,40,label,16,palette.ink,500);
-        l.button(id,xx+146,y,value,40,text,fn,enabled,style,label+" "+text);
+        l.button(id,xx+field,y,value,40,text,fn,enabled,style,label+" "+text);
     };
     row("gate",0,66,tr("噪声门"),gateLabel(dsp.gate),selectGate,free);
     l.text("minus.gate",20,115,side-154,32,tr("低于阈值时逐渐静音"),14,palette.muted);
@@ -90,10 +92,17 @@ void processingPanel(Layout& l,float w,const View& v) {
             free&&(delta<0?dsp.gate>0:dsp.gate<.5f),Style::Outline,delta<0?tr("降低门限"):tr("提高门限"));
     }
     l.box("input.rule",20,164,side-40,1,palette.line);
-    row("denoise",0,182,tr("噪声抑制"),dsp.denoise?tr("开启"):tr("关闭"),[]{auto& on=client.options.processing.denoise;on=!on;},free,dsp.denoise?Style::Soft:Style::Outline);
+    const auto& fx=client.options.afx;
+    const bool replaces=fx.enabled && fx.route!=vc::AfxSettings::Route::Output;
+    const float afxWidth=std::min(110.f,value*.55f);
+    l.text("denoise.title",20,182,124,40,tr("噪声抑制"),16,palette.ink,500);
+    l.button("denoise",field,182,value-8-afxWidth,40,replaces?"—":dsp.denoise?tr("开启"):tr("关闭"),
+        []{auto& on=client.options.processing.denoise;on=!on;},free&&!replaces,dsp.denoise?Style::Soft:Style::Outline);
+    l.button("afx.open",side-20-afxWidth,182,afxWidth,40,fx.enabled?"AFX "+std::to_string(fx.strength)+"%":afxWidth<108?"AFX":"NVIDIA AFX",
+        []{client.afxPanel=true;},true,fx.enabled?Style::Primary:Style::Soft);
     row("hpf",0,238,tr("高通滤波"),dsp.highPassHz?std::to_string(dsp.highPassHz)+" Hz":tr("关闭"),[]{chooseFrequency(true);},free);
     row("lpf",0,294,tr("低通滤波"),dsp.lowPassHz?std::to_string(dsp.lowPassHz)+" Hz":tr("关闭"),[]{chooseFrequency(false);},free);
-    l.text("fx.hint",20,348,side-40,27,tr("自动保存，适用于文件和实时变声"),14,palette.green);
+    l.text("fx.hint",20,348,side-40,27,fx.enabled?tr("AFX 仅用于实时变声"):tr("自动保存，适用于文件和实时变声"),14,palette.green);
     l.text("fx.hint2",20,375,side-40,28,tr("开始变声后，可在麦克风旁校准底噪。"),14,palette.muted);
     l.box("context",x,0,side,420,palette.paper,17,true);
     l.text("context.title",x+20,13,side-152,38,tr("推理与衔接"),20,palette.ink,650);
