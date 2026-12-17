@@ -18,11 +18,13 @@
 
 ## 想再换一种听听？
 
-搭配 **Hybrid 1.16 和对应的开发版 Server**，可以在「推理设置」里选运行时。兼容的 NVIDIA 显卡搭配标准 RVC v2 PTH 时，「自动」会优先使用 PyTorch。切换后看看窗口上方，就知道实际用的是哪一种了。
+搭配 **Hybrid 1.16 和对应的Server**，可以在「推理设置」里选运行时。兼容的 NVIDIA 显卡搭配标准 RVC v2 PTH 时，「自动」会优先使用 PyTorch。切换后看看窗口上方，就知道实际用的是哪一种了。
 
 - 日常从「质量」开始，有断音再试「均衡」。Beatrice 的设置会单独记住。
 - 和朋友一起用时，先停止变声，从「独占」切到「共享」。支持共享的 RVC 配置下，每个人都可以自己选音色、调音高。
 - 默认跟随系统语言，无法匹配时使用日文。手选的语言和配色会自动保存。
+
+麦克风有杂音时，可以试试「音频处理 → NVIDIA AFX」。点击「下载并打开安装程序」，客户端会将匹配的安装包保存到「下载」文件夹，验证 NVIDIA 签名后打开。请在官方安装程序内自行确认条款和安装选项。无法识别时可到 [NVIDIA 官网选包](https://www.nvidia.com/en-us/geforce/broadcasting/broadcast-sdk/resources/)。安装后重启客户端，建议从「仅输入」、16 kHz、75% 开始。非常不推荐「输入＋输出」，两次降噪会叠加延迟，也容易压掉轻声。
 
 [怎么选运行时](https://github.com/yomihime/voice-changer/blob/master/docs/hybrid.zh-CN.md#runtime) · [Hybrid 引擎](https://github.com/yomihime/voice-changer-hybrid/blob/main/README.zh-CN.md) · [原生客户端指南（日文）](native/README.md) · [构建](BUILD.md) · [来源和许可](NOTICE.md)
 

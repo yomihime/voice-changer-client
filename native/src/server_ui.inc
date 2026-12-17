@@ -23,10 +23,15 @@ void useLocalPort() {
     client.connectTo({},static_cast<unsigned short>(std::stoi(s)));
 }
 
+desktop::CenterLaunch centerLaunch;
+std::wstring opening;
 void showCenter(const wchar_t* action) {
+    if(centerLaunch.active())return;
     overlay.error.clear();
-    if(!desktop::App(true).launch(action,language.load()))
+    if(centerLaunch.begin(true,action,language.load()))opening=action;
+    else
         overlay.error=tr("无法打开 update.exe，请重新解压完整的客户端包。");
+    requestUpdate();
 }
 
 void serverPanel(Layout& l,float w) {
@@ -36,18 +41,17 @@ void serverPanel(Layout& l,float w) {
     const bool lan=client.options.target.remote();
     if(!lan) {
 #ifndef VC_RENDER_FIXTURE
-        if(GetTickCount64()>=overlay.nextProbe) {
+        if(!centerLaunch.active() && GetTickCount64()>=overlay.nextProbe) {
             overlay.server=desktop::App(true).peer();
             overlay.nextProbe=GetTickCount64()+1500;
         }
 #endif
         const char* label=overlay.server==desktop::Peer::Ready?"打开服务端":
             overlay.server==desktop::Peer::Missing?"下载服务端":"修复服务端";
-        l.button("server.desktop",w-243,19,170,38,tr(label),[]{
+        l.button("server.desktop",w-243,19,170,38,tr(opening==L"open" || opening==L"download"?"正在打开…":label),[]{
             if(client.options.target.remote()) return;
             showCenter(overlay.server==desktop::Peer::Ready?L"open":L"download");
-            overlay.nextProbe=0;
-        },true,Style::Soft);
+        },!centerLaunch.active(),Style::Soft);
     }
     const bool linked=!h.instance.empty();
     const bool busy=v.running || client.probing;

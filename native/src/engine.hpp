@@ -21,6 +21,13 @@ struct EngineStats {
     std::uint64_t mainUnderruns, monitorUnderruns;
     std::size_t inputQueued, mainQueued, monitorQueued;
     double mainPpm, monitorPpm;
+    std::size_t mainMargin, monitorMargin; // Current target reserves in frames.
+    std::uint64_t mainTrimmed, monitorTrimmed; // Silence recovered below the hard limit.
+};
+
+struct PlaybackPolicy {
+    enum Profile { standard, localCuda, cpu } profile = standard;
+    bool autoClear = true;
 };
 
 // One per live stream. Requests coalesce while muted. The owner must keep
@@ -52,7 +59,7 @@ public:
     AudioEngine(std::size_t blockFrames, bool monitor, bool dryMonitor, StreamControl&,
                 std::size_t limitFrames = 0,
                 std::function<void(const float*,std::size_t)> recordOutput = {},
-                bool cpuJitter = false);
+                PlaybackPolicy policy = {});
     ~AudioEngine();
     AudioEngine(const AudioEngine&) = delete;
     AudioEngine& operator=(const AudioEngine&) = delete;
@@ -77,7 +84,7 @@ public:
     void flush();
     // Worker only, while muted. Endpoints stay open. Preserve session counters and gains.
     void reconfigure(std::size_t blockFrames, std::size_t limitFrames, bool passthrough,
-                     bool cpuJitter = false);
+                     PlaybackPolicy policy = {});
     // After a provisional model switch, allow capture for inference but
     // suppress direct routes until the first validated publish.
     void resume(bool captureOnly=false) noexcept;

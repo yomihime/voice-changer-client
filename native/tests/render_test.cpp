@@ -9,6 +9,12 @@
 #include <map>
 
 namespace vc {
+struct AfxDownloadTest {
+    static void simulate(AfxDownload& d, AfxStage stage) {
+        d.percent_=62;
+        d.stage_=stage;
+    }
+};
 struct HotkeysTest {
     static BOOL WINAPI add(HWND,int,UINT,UINT) {return TRUE;}
     static BOOL WINAPI remove(HWND,int) {return TRUE;}
@@ -65,6 +71,56 @@ void snapshot(const std::string& name) {
 }
 void compose(eui::Ui& ui,const eui::Screen& screen) try {
     static unsigned frame=GetEnvironmentVariableW(L"VC_RENDER_SHARED_ONLY",nullptr,0)?382:0;
+    if(GetEnvironmentVariableW(L"VC_RENDER_AFX_ONLY",nullptr,0)) {
+        ++frame;
+        if(frame==1) {
+            setLanguage(0);
+            client.studio=client.processing=true;
+            motionEnabled=false;
+        }
+        if(frame==6) snapshot("afx-entry");
+        if(frame==12) snapshot("afx-input");
+        if(frame==18) snapshot("afx-both");
+        if(frame==24) {
+            snapshot("afx-output-ja");
+            setLanguage(2);
+            vc::AfxDownloadTest::simulate(client.afxDownload,vc::AfxStage::Downloading);
+        }
+        if(frame==30) snapshot("afx-download-en");
+        if(frame==33) {
+            if(client.afxDownload.stage()!=vc::AfxStage::Cancelling)
+                throw std::runtime_error("AFX download did not cancel");
+            vc::AfxDownloadTest::simulate(client.afxDownload,vc::AfxStage::Cancelled);
+            glfwSetWindowShouldClose(glfwGetCurrentContext(),1);
+        }
+        composeClient(ui,screen);
+        const auto press=[&](const char* id) {
+            auto* node=ui.find(id);
+            if(!node || !node->onClick) throw std::runtime_error(id);
+            node->onClick();
+        };
+        if(frame==6) {
+            auto* denoise=ui.find("denoise");
+            auto* button=ui.find("afx.open");
+            for(auto key:{"gate","hpf","lpf"}) {
+                auto* row=ui.find(key);
+                if(!row || !button || !denoise || std::abs(row->x-denoise->x)>.5f ||
+                   std::abs(row->x+row->width.value-button->x-button->width.value)>.5f)
+                    throw std::runtime_error("Misaligned AFX controls");
+            }
+            press("afx.open");
+        }
+        if(frame==30) press("afx.cancel");
+        if(frame==12) { press("afx.preset.2"); press("afx.route.2"); }
+        if(frame==18) {
+            if(client.options.afx.route!=vc::AfxSettings::Route::Both || client.options.afx.strength!=100)
+                throw std::runtime_error("AFX route or strength not applied");
+            setLanguage(1);
+            press("afx.route.1");
+        }
+        requestUpdate();
+        return;
+    }
     if (++frame==5) {
         if(!logo || !GetClassLongPtrW(glfwGetWin32Window(glfwGetCurrentContext()),GCLP_HICON))
             throw std::runtime_error("Missing embedded application branding");
@@ -840,8 +896,7 @@ void compose(eui::Ui& ui,const eui::Screen& screen) try {
             v.connection.device="CUDA+CPU";
             v.connection.inference.profile="cuda-vec";
             v.connection.stageDevices={{"vec","CUDA"},{"f0","CPU"},{"rvc","CUDA"}};
-            v.liveKey=v.activeKey();
-            v.liveImage.reset();
+            client.missedArt="failed";
             for (int attempt=0;attempt<2;++attempt) {
                 client.completed=Controller::Probe{client.options.port};
                 client.completed->error="WinHTTP error 12002";
@@ -854,14 +909,14 @@ void compose(eui::Ui& ui,const eui::Screen& screen) try {
             if (restore!=bool(art) || (art && art->slot!=12)) throw std::runtime_error("Wrong artwork source");
             client.completed=Controller::Probe{client.options.port};
             client.completed->info=info;
-            if (art) client.completed->cover=vc::brand();
+
             client.publishProbe();
             if (v.connection.shared!=restore || v.connection.slot!=(restore?12:7) ||
                 v.draft.tran!=(restore?-5:3)) throw std::runtime_error("Stale or lost private settings");
             if (v.connection.inference.profile!=(restore?"cuda-vec":"cpu") ||
                 v.connection.device!=(restore?"CUDA+CPU":"CPU") ||
                 v.connection.stageDevices.at("vec")!=(restore?"CUDA":"CPU") ||
-                !v.liveKey.empty() || (restore && !v.image)) throw std::runtime_error("Mixed private and public state");
+                !client.missedArt.empty() || (restore && v.selected!=12)) throw std::runtime_error("Mixed private and public state");
         };
         disconnect();
         reconnect(base,true);
@@ -915,8 +970,24 @@ void compose(eui::Ui& ui,const eui::Screen& screen) try {
         client.options.monitor=v.endpoints[2].id;
         client.options.inGain=client.options.outGain=1.f;
         client.options.monitorGain=.25f;
-        v.liveImage=vc::brand();
-        v.liveKey=v.activeKey();
+        auto models=std::make_shared<vc::Catalog>(*h.catalog);
+        for (auto& m:models->models) m.iconFile="image.png";
+        h.catalog=models;
+        const auto key=v.artKey(h.slot);
+        const auto pixels=vc::brandArtwork();
+        if(!v.rememberArt(h.slot,key,pixels)) throw std::runtime_error("Missing model artwork");
+        CoverControl control;
+        auto first=control.bind(v.artwork(h.slot));
+        if (!first || !first->consumeLatest()) throw std::runtime_error("Empty first binding");
+        control.endFrame();
+        if (first!=control.bind(v.artwork(h.slot))) throw std::runtime_error("Re-decoded during redraw");
+        control.endFrame();
+        control.endFrame();
+        auto second=control.bind(v.artwork(h.slot));
+        if (!second || first==second || !second->consumeLatest()) throw std::runtime_error("Lost cover on return");
+        for(auto& m:models->models) m.iconFile="new.png";
+        if (v.artwork(h.slot) || v.rememberArt(h.slot,key,pixels)) throw std::runtime_error("Stale cover after edit");
+        for(auto& m:models->models) m.iconFile="image.png";
         client.desktop.hybridProfile="cpu";
         client.desktop.theme=vc::ThemeMode::Light;
         client.control.reset();
@@ -961,8 +1032,78 @@ void compose(eui::Ui& ui,const eui::Screen& screen) try {
         setLanguage(client.desktop.language=0);
         overlay.begin(Panel::Inference);
     }
-    if(frame==592) glfwSetWindowShouldClose(glfwGetCurrentContext(),1);
+    if (frame==592) {
+        client.view={};
+        client.options.shared=false;
+        client.live=client.studio=client.processing=false;
+        overlay.begin(Panel::About);
+        onKey({K::Left});
+        if (!overlay.guiding()) throw std::runtime_error("Missing quick start");
+    }
+    if (frame>=592 && frame<604) {
+        const int lang=(frame-592)/4;
+        setLanguage(client.desktop.language=lang);
+        if (frame%4==3) snapshot("guide-"+std::to_string(lang));
+    }
+    if (frame==596) {
+        client.desktop.theme=vc::ThemeMode::Light;
+        client.probing=true;
+        auto& result=client.completed.emplace();
+        result.port=client.options.port;
+        result.info.instance="fixture";
+    }
+    if (frame==600) client.view.connection.ready=true;
+    // Existing reference screenshots need settled controls at deterministic frame numbers.
+    motionEnabled=frame>=611 && frame<643;
+    if(frame==611) {
+        overlay.dismiss();
+        client.live=true;
+        client.studio=client.processing=false;
+    }
+    if(frame==620) client.live=false;
+    if(frame==623) snapshot("motion-file");
+    if(frame==637) snapshot("settled-file");
+    if(frame==643) client.live=true;
+    // Return to each surface after its EUI image instance has been removed.
+    if(frame==645) {
+        auto& v=client.view;
+        v.connection.instance="art-test";
+        v.connection.backend="hybrid";
+        v.connection.slot=v.selected=0;
+        auto models=std::make_shared<vc::Catalog>();
+        vc::ModelSlot m{};
+        m.slot=0; m.iconFile="test.png"; m.modelFile="test.pth"; m.name="Test";
+        models->models.push_back(m);
+        v.connection.catalog=models;
+        v.rememberArt(0,v.artKey(0),vc::brandArtwork());
+    }
+    if(frame>=645) {
+        client.live=true;
+        client.studio=((frame-645)/3)%3!=0;
+        client.managing=((frame-645)/3)%3==2;
+    }
+    if(frame==681) glfwSetWindowShouldClose(glfwGetCurrentContext(),1);
     composeClient(ui,screen);
+    if(frame>=645) {
+        const char* id=client.managing?"thumbnail":client.studio?"art":"voice.cover";
+        auto* image=ui.find(id);
+        if(!image || !image->imageStream) throw std::runtime_error("No visible cover");
+        const auto tick=(frame-645)%3;
+        if(tick==0 && !image->imageStream->hasPendingFrame())
+            throw std::runtime_error("Reused drained cover on remount");
+        if(tick==2 && image->imageStream->hasPendingFrame())
+            throw std::runtime_error("Renderer missed cover");
+        if(frame>=672 && tick==2) snapshot(std::string("remounted-")+id);
+    }
+    if(frame==620 || frame==621) {
+        auto* source=ui.find("source");
+        if(!source || (frame==620 && (source->transform.translate.y<=0 || source->opacity>=1)) ||
+            (frame==621 && (!source->transition.enabled || source->transform.translate.y!=0)) ||
+            !ui.find("tab.marker")->explicitFrameAnimation)
+            throw std::runtime_error("Page motion did not enter and settle");
+    }
+    if(frame==643 && (ui.find("routes")->transform.translate.y!=0 || ui.find("tab.marker")->transition.enabled))
+        throw std::runtime_error("Reduced motion ignored");
     // Switching modes or starting a stream must not move window controls,
     // change the navigation scale, or push the footer below the client area.
     static std::map<std::pair<float,float>,std::vector<float>> chrome;
@@ -992,6 +1133,39 @@ void compose(eui::Ui& ui,const eui::Screen& screen) try {
             throw std::runtime_error("Inactive control "+id);
         button->onClick();
     };
+    if (frame==597 && (client.probing || client.view.connection.instance!="fixture"))
+        throw std::runtime_error("Guide blocked connection results");
+    if (frame==603) {
+        click("guide.1");
+        if (overlay.panel!=Panel::Server) throw std::runtime_error("Connection shortcut failed");
+    }
+    if (frame==604) {
+        overlay.begin(Panel::About);
+        onKey({K::Left});
+    }
+    if (frame==605) {
+        click("guide.3");
+        if (overlay.active() || !client.live || client.view.running)
+            throw std::runtime_error("Live shortcut started a session or failed");
+    }
+    if (frame==606) click("about");
+    if (frame==607) {
+        click("info.tab.3");
+        onKey({K::Right});
+        if (overlay.infoTab!=0) throw std::runtime_error("Tab wrap failed");
+        onKey({K::Left});
+    }
+    if (frame==608) {
+        client.reader=std::thread([]{}); // Hold requests in memory, never contact a server.
+        onKey({K::F5});
+        if (!client.requested) throw std::runtime_error("Guide did not request a refresh");
+        client.invalidateProbe();
+        click("guide.2");
+        if (overlay.active() || !client.studio || !client.requested || client.view.running)
+            throw std::runtime_error("Guide did not navigate safely to Models");
+        client.invalidateProbe();
+        client.reader.join();
+    }
     if (frame==386) click("session.mode");
     if (frame==388) click("option.1");
     if (frame==391) {
@@ -1066,6 +1240,7 @@ void compose(eui::Ui& ui,const eui::Screen& screen) try {
             e.inputQueued=48*(20+i%5*19);
             e.mainQueued=48*(100+i%8*10);
             e.monitorQueued=48*(108+i%7*13);
+            e.mainMargin=1440; e.monitorMargin=1920;
             v.history.sample(e,i);
         }
     }

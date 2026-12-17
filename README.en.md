@@ -18,11 +18,13 @@ Over LAN, choose a voice already on the server. To add, edit or remove a model, 
 
 ## Try another sound
 
-With **Hybrid 1.16 and a matching development build of Server**, you can choose a runtime in **Compute**. Auto prefers PyTorch for standard RVC v2 PTH voices on compatible NVIDIA GPUs. The top of the panel shows what’s in use.
+With **Hybrid 1.16 and a matching Server**, you can choose a runtime in **Compute**. Auto prefers PyTorch for standard RVC v2 PTH voices on compatible NVIDIA GPUs. The top of the panel shows what’s in use.
 
 - Start with Quality and try Balanced if you hear gaps. Beatrice keeps its own settings.
 - Sharing with friends? Stop conversion and switch from Exclusive to Shared. Compatible RVC setups let everyone pick a voice and adjust pitch independently.
 - Client follows your system language and falls back to Japanese. It remembers the language and colors you pick.
+
+For microphone noise, open **Audio → NVIDIA AFX**. Click **Download & open** to save the matching installer in Downloads. Client verifies the NVIDIA signature before opening it. Review the terms in the installer. If detection fails, choose your GPU on the [NVIDIA website](https://www.nvidia.com/en-us/geforce/broadcasting/broadcast-sdk/resources/). Restart Client after installation. Try Input, 16 kHz and 75% first. Using both input and output is strongly discouraged because it adds latency and can suppress quiet speech.
 
 [Choose a runtime](https://github.com/yomihime/voice-changer/blob/master/docs/hybrid.en.md#runtime) · [Hybrid engine](https://github.com/yomihime/voice-changer-hybrid/blob/main/README.en.md) · [Native guide in Japanese](native/README.md) · [Build](BUILD.md) · [Credits and licenses](NOTICE.md)
 

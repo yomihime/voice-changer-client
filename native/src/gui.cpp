@@ -1,6 +1,9 @@
 #include "eui_neo.h"
 #include "components/input.h"
+#include "components/slider.h"
+#include <future>
 #include "session.hpp"
+#include "afx_download.hpp"
 #include "preferences.hpp"
 #include "cover.hpp"
 #include "hotkeys.hpp"
@@ -46,7 +49,8 @@ int main(int argc,char** argv) {
         auto logo=FindResourceW(module,MAKEINTRESOURCEW(101),RT_RCDATA);
         return logo && SizeofResource(module,logo)>0 && LoadResource(module,logo) &&
                FindResourceW(module,L"GLFW_ICON",RT_GROUP_ICON) &&
-               app::messages().count("检查更新") && std::strlen(notices::project)>0 ? 0 : 1;
+               app::messages().count("检查更新与选择通道") && app::messages().count("快速入门") &&
+               std::strlen(notices::project)>0 ? 0 : 1;
     }
     desktop::App app(true);
     bool sharedWindow=false;
@@ -61,7 +65,7 @@ namespace app {
 namespace {
 using Color = eui::Color;
 namespace fs = std::filesystem;
-enum class Job { Scan, File, Live, Preview, Apply, Library, Embedder, ServerStart, ServerStop };
+enum class Job { Scan, File, Live, Apply, Library, Embedder, ServerStart, ServerStop };
 enum class LibraryAction { Import, Edit, Move, Delete, Download, Export, Convert };
 struct LibraryForm {
     LibraryAction action=LibraryAction::Edit;
@@ -109,15 +113,28 @@ struct View {
     std::optional<vc::Tuning> preset;
     int selected=-1;
     std::string requestedEngine; // Applied with the selected Beatrice slot, never on preview.
-    std::shared_ptr<core::render::ImageStream> image;
-    // The Studio preview can refer to a different slot from the active voice.
-    std::shared_ptr<core::render::ImageStream> liveImage;
-    std::string liveKey;
-    std::string activeKey() const {
+    // Immutable decoded artwork survives a page disappearing from EUI's tree.
+    // The live voice and the editor may point at different slots.
+    struct Picture { std::string key; vc::Artwork pixels; };
+    std::vector<Picture> pictures;
+    std::string artKey(int slot) const {
         const auto& h=connection;
-        std::string revision;
-        if (h.catalog) for (const auto& m:h.catalog->models) if (m.slot==h.slot) revision=m.revision;
-        return h.instance+"/"+std::to_string(h.generation)+"/"+std::to_string(h.slot)+"/"+revision;
+        if (h.catalog) for (const auto& m:h.catalog->models) if (m.slot==slot && !m.iconFile.empty())
+            return h.instance+"/"+std::to_string(h.generation)+"/"+std::to_string(slot)+"/"+
+                m.revision+"/"+m.modelFile+"/"+m.iconFile;
+        return {};
+    }
+    vc::Artwork artwork(int slot) const {
+        const auto key=artKey(slot);
+        for (const auto& item:pictures) if (item.key==key) return item.pixels;
+        return {};
+    }
+    bool rememberArt(int slot,const std::string& key,vc::Artwork pixels) {
+        if (!pixels || key.empty() || key!=artKey(slot)) return false;
+        for(auto& item:pictures) if(item.key==key) { item.pixels=std::move(pixels); return true; }
+        if (pictures.size()>=6) pictures.erase(pictures.begin());
+        pictures.push_back({key,std::move(pixels)});
+        return true;
     }
     const vc::ModelSlot* model() const {
         if (connection.catalog) for(const auto& entry:connection.catalog->models)
@@ -204,6 +221,9 @@ vc::ServerInfo executeLibrary(vc::BackendClient& api,const View& v,int& selected
 struct Controller {
     vc::Options options;
     std::string port = "18888";
+    bool afxPanel=false;
+    vc::AfxDownload afxDownload;
+    std::atomic<int> afxStrength{75};
     bool live=false, studio=false, processing=false, managing=false;
     std::unique_ptr<vc::Preferences> prefs;
     vc::DesktopSettings desktop;
@@ -216,6 +236,7 @@ struct Controller {
     bool changingModelOrTuning=false;
     std::atomic<float> inputGain{1}, outputGain{1}, monitorGain{.25f};
     void captureGains() {
+        afxStrength=options.afx.strength;
         inputGain=options.inGain;
         outputGain=options.outGain;
         monitorGain=options.monitorGain;
@@ -224,6 +245,7 @@ struct Controller {
     // atomic gain values and push into the recorder's bounded ring.
     void configureLive() {
         captureGains();
+        options.liveAfxStrength=[this]{return afxStrength.load();};
         options.liveGains=[this](float& input,float& output,float& monitor){
             input=inputGain.load(); output=outputGain.load(); monitor=monitorGain.load();
         };
@@ -249,7 +271,6 @@ struct Controller {
         if (!first && !changingModelOrTuning && p.commandError.empty()) return;
         const auto& h=p.host;
         v.connection=h;
-        if (v.selected!=h.slot) v.image.reset();
         v.selected=h.slot;
         v.requestedEngine.clear();
         v.draft=h.tuning;
@@ -261,12 +282,11 @@ struct Controller {
     // Read-only probes never enter the file/audio operation state machine.
     struct Probe {
         unsigned short port=0;
-        bool scan=false, artwork=false, monitor=false;
-        int cachedSlot=-1;
-        std::string cachedRevision, cachedInstance;
+        bool scan=false, monitor=false;
+        int artSlot=-1;
+        std::string artKey;
         vc::ServerInfo info;
         std::vector<vc::Endpoint> devices;
-        std::shared_ptr<core::render::ImageStream> cover;
         std::string error;
         vc::LanTarget target;
     };
@@ -292,53 +312,82 @@ struct Controller {
         return nullptr;
     }
 
-    void sampleLive() {
+    std::string missedArt, pendingArt;
+    std::chrono::steady_clock::time_point retryArt{};
+    void sampleDisplay() {
 #ifndef VC_RENDER_FIXTURE
         std::lock_guard lock(mutex);
-        if (shutdown || probing || sampling || !live || studio || view.connection.instance.empty()) return;
+        if (shutdown || probing || view.connection.instance.empty()) return;
+        const bool monitor=live && !studio;
+        if (!monitor && (!studio || processing)) return;
+        const int slot=monitor?view.connection.slot:view.selected;
+        const auto key=view.artKey(slot);
+        const bool load=!key.empty() && !view.artwork(slot) &&
+            (missedArt!=key || std::chrono::steady_clock::now()>=retryArt);
+        if (!monitor && !load) return;
+        if (sampling) {
+            if (!load || pendingArt==key) return;
+            ++epoch; // Interrupt the 1.5 s telemetry wait on a new selection.
+        }
+        pendingArt=load?key:std::string{};
         if (!reader.joinable()) reader=std::thread([this]{readProbes();});
         requested=Probe{options.port};
         requested->target=options.target;
-        requested->monitor=true;
-        requested->cachedInstance=view.activeKey();
+        requested->monitor=monitor;
         requested->info=view.connection;
-        requested->artwork=view.liveKey!=requested->cachedInstance;
+        if (load) {
+            requested->artSlot=slot;
+            requested->artKey=key;
+        }
         sampling=true;
         wake.notify_one();
 #endif
     }
-
     void readProbes() {
         std::unique_lock lock(mutex);
         while(!shutdown) {
-            wake.wait(lock,[&]{return shutdown || requested.has_value();});
+            const auto ready=[&]{return shutdown || requested.has_value();};
+            if (retryArt!=std::chrono::steady_clock::time_point{} && !wake.wait_until(lock,retryArt,ready)) {
+                retryArt={};
+                lock.unlock();
+                requestUpdate(); // Studio may be idle with no live meter ticking.
+                lock.lock();
+                continue;
+            }
+            wake.wait(lock,ready);
             if(shutdown) break;
             const auto id=epoch.load();
             auto job=std::move(*requested);
             requested.reset();
-            if (job.monitor) {
-                // Never poll /info, use the audio lease, or block the audio thread here.
+            if (job.monitor || job.artSlot>=0) {
                 const auto stale=[&]{return epoch.load()!=id;};
-                if (!job.artwork && wake.wait_until(lock,nextLoad,stale)) continue;
+                if (job.artSlot<0 && wake.wait_until(lock,nextLoad,stale)) continue;
+                // Publish artwork before scheduling telemetry. A slow status
+                // request must not hold up a decoded thumbnail for seconds.
+                const bool poll=job.artSlot<0;
                 lock.unlock();
+                vc::Artwork image;
                 vc::ServerLoad load;
-                try {
+                if (job.artSlot>=0 && job.info.catalog) try {
+                    for (const auto& m:job.info.catalog->models) if (m.slot==job.artSlot) {
+                        image=vc::cover(job.port,m,job.target,!job.info.inference.policy.empty());
+                        break;
+                    }
+                } catch (...) {}
+                if (poll && !stale()) try {
                     load=vc::BackendClient(job.port,stale,job.target).serverLoad(job.info.instance,job.info.generation);
-                    if (!stale() && job.artwork && job.info.catalog)
-                        for (const auto& model:job.info.catalog->models) if (model.slot==job.info.slot)
-                            job.cover=vc::cover(job.port,model,job.target,!job.info.inference.policy.empty());
-                } catch (...) {} // Optional telemetry must not interrupt audio.
+                } catch (...) {}
                 lock.lock();
                 if (!stale()) {
                     sampling=false;
-                    nextLoad=std::chrono::steady_clock::now()+std::chrono::milliseconds(1500);
-                    if (view.activeKey()==job.cachedInstance) {
-                        view.connection.load=load;
-                        if (job.artwork) {
-                            // Remember a miss only until the next explicit refresh.
-                            view.liveKey=job.cachedInstance;
-                            view.liveImage=std::move(job.cover);
-                        }
+                    if (poll) {
+                        nextLoad=std::chrono::steady_clock::now()+std::chrono::milliseconds(1500);
+                        if (view.connection.instance==job.info.instance && view.connection.generation==job.info.generation)
+                            view.connection.load=load;
+                    }
+                    if (job.artSlot>=0 && !view.rememberArt(job.artSlot,job.artKey,std::move(image))) {
+                        missedArt=job.artKey;
+                        retryArt=std::chrono::steady_clock::now()+std::chrono::seconds(5);
                     }
                     lock.unlock();
                     requestUpdate();
@@ -359,21 +408,6 @@ struct Controller {
                         job.scan=false;
                     }
                     result.info=vc::BackendClient(job.port,stale,job.target).probe();
-                    if(!stale() && job.artwork && result.info.catalog) {
-                        const auto& items=result.info.catalog->models;
-                        const auto* saved=retained(job.info,result.info);
-                        const int slot=saved?saved->slot:result.info.slot;
-                        auto it=std::find_if(items.begin(),items.end(),[&](auto& m){return m.slot==slot;});
-                        if(it==items.end()) it=std::find_if(items.begin(),items.end(),[&](const auto& m){
-                            return !m.descriptor.playbackOnly && m.supportsBackend(result.info.backendFor(m));
-                        });
-                        if(it!=items.end()) {
-                            if(job.cover && job.cachedSlot==it->slot && job.cachedInstance==result.info.instance &&
-                               !job.cachedRevision.empty() && job.cachedRevision==it->revision)
-                                result.cover=job.cover;
-                            else result.cover=vc::cover(job.port,*it,job.target,!result.info.inference.policy.empty());
-                        }
-                    }
                 } catch(const std::exception& e) {
                     result.error=e.what();
                     retry=result.error.find("WinHTTP")!=std::string::npos ||
@@ -419,15 +453,8 @@ struct Controller {
             ++epoch;
             completed.reset();
             sampling=false;
-            requested=Probe{options.port,live&&!studio&&view.endpoints.empty(),studio};
+            requested=Probe{options.port,live&&!studio&&view.endpoints.empty()};
             requested->target=options.target;
-            if (options.shared) requested->info=disconnectedSelection.shared?disconnectedSelection:view.connection;
-            if(studio && view.image && view.model()) {
-                requested->cachedInstance=view.connection.instance;
-                requested->cachedRevision=view.model()->revision;
-                requested->cachedSlot=view.selected;
-                requested->cover=view.image;
-            }
             probing=true;
         }
         wake.notify_one();
@@ -439,7 +466,7 @@ struct Controller {
         resetTask();
         managing=false;
         options.target=std::move(target);
-        update([](View& v){v.liveImage.reset();v.liveKey.clear();});
+        update([](View& v){v.pictures.clear();});
         disconnectedSelection={};
         options.sharedPreview.reset();
         options.sharedSlot.reset();
@@ -493,7 +520,8 @@ struct Controller {
             return;
         }
         auto& info=result.info;
-        if (!v.liveImage) v.liveKey.clear(); // F5 retries a previously failed cover.
+        missedArt.clear(); // An explicit refresh retries failed artwork immediately.
+        retryArt={};
         // F5 reports the global slot. Retain this window's verified selection
         // only while the same Worker and catalog entry are still available.
         const auto& prior=disconnectedSelection.shared?disconnectedSelection:v.connection;
@@ -533,7 +561,6 @@ struct Controller {
             if (studio) v.selectFirstCompatible();
             resetForm(v);
         }
-        if(!keep || v.selected==info.slot) v.image=std::move(result.cover);
     }
     void captureSettings() {
         if (!prefs) return;
@@ -567,7 +594,7 @@ struct Controller {
     ~Controller() { closeReader(); stop(); if(exportThread.joinable()) exportThread.join(); }
 
     void resetTask() {
-        update([](View& v){v.progress={};v.error.clear();v.result.clear();v.history={};v.image.reset();v.form={};});
+        update([](View& v){v.progress={};v.error.clear();v.result.clear();v.history={};v.form={};});
     }
     void setMode(bool realtime) {
         if (!studio && live==realtime) return;
@@ -609,7 +636,7 @@ struct Controller {
     }
     void run(Job mode, std::string embedder={}, vc::ServerDeviceInfo desired={}) {
         const auto initial=read();
-        if (options.shared && mode!=Job::Scan && mode!=Job::Preview) {
+        if (options.shared && mode!=Job::Scan) {
             if (mode!=Job::Apply && mode!=Job::Live && mode!=Job::File) return;
             const auto& h=initial.connection;
             if (!supportsShared(h) || !h.ready || !h.sharedCapacity || !*h.sharedCapacity) {
@@ -679,7 +706,7 @@ struct Controller {
             v.history={};
             v.progress={};
             v.progress.phase=mode==Job::Library?"library":mode==Job::Scan?"scanning":(mode==Job::Apply || mode==Job::Embedder)?"applying":
-                             mode==Job::Preview?"preview":"connecting";
+                             "connecting";
         });
         thread=std::thread([this,mode,config=options,inStudio=studio,embedder=std::move(embedder),desired=std::move(desired)] {
             auto report=[this,mode,sessionPort=config.port](const vc::Progress& p){
@@ -712,79 +739,69 @@ struct Controller {
                 } else if (mode==Job::File) vc::convertFile(config,stopped,report);
                 else if (mode==Job::Live) vc::stream(config,stopped,report,control.get());
                 else {
-                    if (mode!=Job::Preview) {
-                        vc::BackendClient backend(config.port,stopped,config.target);
-                        vc::ServerInfo info;
-                        int selected=-1;
-                        std::string result,recovered;
-                        if (mode==Job::ServerStart || mode==Job::ServerStop) {
-                            const auto before=read().connection;
-                            vc::withWriter(config.port,[&]{
-                                info=mode==Job::ServerStart?backend.startServerDevice(before,desired)
-                                                         :backend.stopServerDevice(before);
-                            });
-                        } else if (mode==Job::Library) {
-                            auto before=read();
-                            const auto op=before.form.action;
-                            vc::withWriter(config.port,[&]{
-                                info=executeLibrary(backend,before,selected);
-                            });
-                            if (prefs && before.model() && (op==LibraryAction::Edit ||
-                                op==LibraryAction::Move || op==LibraryAction::Delete)) {
-                                const vc::ModelSlot* next=nullptr;
-                                if (op!=LibraryAction::Delete && info.catalog)
-                                    for (const auto& m:info.catalog->models) if (m.slot==selected) next=&m;
-                                if (next || op==LibraryAction::Delete)
-                                    prefs->transferPreset(config.port,before.connection,*before.model(),next);
-                            }
-                            result=op==LibraryAction::Convert?"converted":op==LibraryAction::Delete?"removed":op==LibraryAction::Import?"imported":
-                                op==LibraryAction::Move?"moved":op==LibraryAction::Edit?"edited":"downloaded";
-                        } else if (mode==Job::Apply && config.shared) {
-                            // Verify in a short-lived lease. Starting conversion
-                            // reacquires this slot and applies this private draft.
-                            auto before=read();
-                            info=backend.acquireShared(before.selected,&before.connection,config.profile,config.runtime);
-                            if (!before.switching()) info=backend.applySettings(info,before.draft);
-                        } else if (mode==Job::Apply) {
-                            auto before=read();
-                            vc::withWriter(config.port,[&]{
-                                if (before.switching() && before.connection.ready && before.connection.slot>=0) {
-                                    auto switched=vc::switchIdle(backend,stopped,config,before.connection,
-                                                                 before.selected,before.requestedEngine);
-                                    info=std::move(switched.host);
-                                    recovered=std::move(switched.commandError);
-                                } else if (before.switching() || before.reload()) {
-                                    info=backend.selectModel(before.connection,before.selected,before.requestedEngine,
-                                        config.runtime,config.runtime.empty()?std::string{}:config.profile);
-                                    if (prefs && !config.target.remote()) info=prefs->restore(config.port,backend,info);
-                                } else info=backend.applySettings(before.connection,before.draft);
-                                if (prefs && !config.target.remote() && recovered.empty()) prefs->remember(config.port,info);
-                            });
-                        } else if (mode==Job::Embedder) {
-                            auto before=read();
-                            vc::withWriter(config.port,[&]{info=backend.changeEmbedder(before.connection,embedder);});
-                        }
-                        update([&](View& v){
-                            v.connection=v.progress.host=info;
-                            if(mode==Job::Embedder) return;
-                            v.draft=prefs && !config.shared && !config.target.remote() && recovered.empty()?prefs->recall(config.port,info):info.tuning;
-                            v.progress.commandError=recovered;
-                            v.preset=v.draft;
-                            v.result=result;
-                            v.selected=selected<0?info.slot:selected;
-                            v.requestedEngine.clear();
-                            v.image.reset();
-                            if (inStudio) v.selectFirstCompatible();
-                            resetForm(v);
+                    vc::BackendClient backend(config.port,stopped,config.target);
+                    vc::ServerInfo info;
+                    int selected=-1;
+                    std::string result,recovered;
+                    if (mode==Job::ServerStart || mode==Job::ServerStop) {
+                        const auto before=read().connection;
+                        vc::withWriter(config.port,[&]{
+                            info=mode==Job::ServerStart?backend.startServerDevice(before,desired)
+                                                     :backend.stopServerDevice(before);
                         });
-                    }
-                    if (inStudio && mode!=Job::Embedder && !stopped()) {
-                        auto current=read();
-                        if (auto model=current.model()) {
-                            auto image=vc::cover(config.port,*model,config.target,!current.connection.inference.policy.empty());
-                            update([&](View& v){v.image=std::move(image);});
+                    } else if (mode==Job::Library) {
+                        auto before=read();
+                        const auto op=before.form.action;
+                        vc::withWriter(config.port,[&]{
+                            info=executeLibrary(backend,before,selected);
+                        });
+                        if (prefs && before.model() && (op==LibraryAction::Edit ||
+                            op==LibraryAction::Move || op==LibraryAction::Delete)) {
+                            const vc::ModelSlot* next=nullptr;
+                            if (op!=LibraryAction::Delete && info.catalog)
+                                for (const auto& m:info.catalog->models) if (m.slot==selected) next=&m;
+                            if (next || op==LibraryAction::Delete)
+                                prefs->transferPreset(config.port,before.connection,*before.model(),next);
                         }
+                        result=op==LibraryAction::Convert?"converted":op==LibraryAction::Delete?"removed":op==LibraryAction::Import?"imported":
+                            op==LibraryAction::Move?"moved":op==LibraryAction::Edit?"edited":"downloaded";
+                    } else if (mode==Job::Apply && config.shared) {
+                        // Verify in a short-lived lease. Starting conversion
+                        // reacquires this slot and applies this private draft.
+                        auto before=read();
+                        info=backend.acquireShared(before.selected,&before.connection,config.profile,config.runtime);
+                        if (!before.switching()) info=backend.applySettings(info,before.draft);
+                    } else if (mode==Job::Apply) {
+                        auto before=read();
+                        vc::withWriter(config.port,[&]{
+                            if (before.switching() && before.connection.ready && before.connection.slot>=0) {
+                                auto switched=vc::switchIdle(backend,stopped,config,before.connection,
+                                                             before.selected,before.requestedEngine);
+                                info=std::move(switched.host);
+                                recovered=std::move(switched.commandError);
+                            } else if (before.switching() || before.reload()) {
+                                info=backend.selectModel(before.connection,before.selected,before.requestedEngine,
+                                    config.runtime,config.runtime.empty()?std::string{}:config.profile);
+                                if (prefs && !config.target.remote()) info=prefs->restore(config.port,backend,info);
+                            } else info=backend.applySettings(before.connection,before.draft);
+                            if (prefs && !config.target.remote() && recovered.empty()) prefs->remember(config.port,info);
+                        });
+                    } else if (mode==Job::Embedder) {
+                        auto before=read();
+                        vc::withWriter(config.port,[&]{info=backend.changeEmbedder(before.connection,embedder);});
                     }
+                    update([&](View& v){
+                        v.connection=v.progress.host=info;
+                        if(mode==Job::Embedder) return;
+                        v.draft=prefs && !config.shared && !config.target.remote() && recovered.empty()?prefs->recall(config.port,info):info.tuning;
+                        v.progress.commandError=recovered;
+                        v.preset=v.draft;
+                        v.result=result;
+                        v.selected=selected<0?info.slot:selected;
+                        v.requestedEngine.clear();
+                        if (inStudio) v.selectFirstCompatible();
+                        resetForm(v);
+                    });
                     update([&](View& v){v.progress.phase=(mode==Job::Apply || mode==Job::Embedder)?"applied":"probed";});
                 }
             } catch (const std::exception& ex) {
@@ -811,11 +828,11 @@ struct Controller {
                     } else if (config.shared || refusedProfile) {
                         if (!cancel.load()) v.error=message;
                     } else if (mode==Job::Apply || mode==Job::Embedder) {
-                        v.connection={};v.image.reset();
+                        v.connection={};
                         v.error=std::string(tr("设置可能部分生效，请按 F5 重新读取。"))+ex.what();
                     } else if (!cancel.load()) {
                         v.error=ex.what();
-                        if (mode!=Job::Scan && mode!=Job::Preview) v.connection={};
+                        if (mode!=Job::Scan) v.connection={};
                     }
                 });
             }
@@ -833,8 +850,7 @@ struct Controller {
         const auto state=read();
         if (state.running && !state.adjustable()) return;
         if (options.shared && !state.connection.sharedSwitch && slot!=state.connection.slot) return;
-        update([&](View& v){v.selected=slot;v.requestedEngine.clear();v.image.reset();v.draft=v.preset.value_or(v.connection.tuning);resetForm(v);});
-        if (!state.running) run(Job::Preview);
+        update([&](View& v){v.selected=slot;v.requestedEngine.clear();v.draft=v.preset.value_or(v.connection.tuning);resetForm(v);});
     }
 };
 Controller client;
@@ -857,7 +873,16 @@ struct ChoiceList {
     bool open() const { return !items.empty(); }
 };
 struct Overlay {
+    static constexpr int guideTab=3, tabCount=4;
     int notice=0, page=0, infoTab=0;
+    bool guiding() const { return panel==Panel::About && infoTab==guideTab; }
+    void selectTab(int tab) {
+        infoTab=tab;
+        notice=tab==2?1:0;
+        page=0;
+        infoFeedback.clear();
+        error.clear();
+    }
     std::string infoFeedback;
     std::shared_ptr<core::render::ImageStream> aboutLogo;
     std::string embedder;
@@ -910,11 +935,9 @@ struct Overlay {
             confirmStart=false;
         }
         if(next==Panel::About) aboutLogo=vc::brand();
-        notice=page=infoTab=0;
-        infoFeedback.clear();
+        selectTab(0);
         remember=false;
         close=vc::CloseAction::Tray;
-        error.clear();
         if(next==Panel::Keys && client.hotkeys) {
             keys=client.hotkeys->bindings();
             client.hotkeys->editing(true);
@@ -934,13 +957,12 @@ struct Overlay {
         if(!active()) return false;
         if(key.key==K::Escape && key.action==eui::KeyAction::Press) dismiss();
         else if(panel==Panel::About && !menu.open()) {
-            if(key.key==K::Right || key.key==K::Left) {
-                infoTab=(infoTab+(key.key==K::Right?1:2))%3;
-                notice=infoTab==2?1:0;
-                page=0;
-            }
-            if(infoTab && key.key==K::PageDown) ++page;
-            if(key.key==K::PageUp || key.key==K::Left) page=std::max(0,page-1);
+            if(key.key==K::Right || key.key==K::Left)
+                selectTab((infoTab+(key.key==K::Right?1:tabCount-1))%tabCount);
+            if(guiding() && key.key==K::F5 && key.action==eui::KeyAction::Press && !client.probing)
+                client.probe();
+            if((infoTab==1 || infoTab==2) && key.key==K::PageDown) ++page;
+            if(key.key==K::PageUp) page=std::max(0,page-1);
         }
         else if(menu.open()) {
             switch(key.key) {
@@ -1050,8 +1072,16 @@ void captureWindow(GLFWwindow* window) {
 }
 
 vc::WindowFrame frame;
-bool systemDark=false;
+bool systemDark=false, motionEnabled=false;
 void refreshSystemTheme() {
+    BOOL animations=FALSE;
+    HIGHCONTRASTW contrast{sizeof(HIGHCONTRASTW)};
+    const bool enabled=SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&animations,0) && animations &&
+        !(SystemParametersInfoW(SPI_GETHIGHCONTRAST,sizeof(contrast),&contrast,0) && (contrast.dwFlags&HCF_HIGHCONTRASTON));
+    if (motionEnabled!=enabled) {
+        motionEnabled=enabled;
+        requestUpdate();
+    }
     const bool dark=vc::systemUsesDarkTheme();
     if(systemDark!=dark) {
         systemDark=dark;
@@ -1174,7 +1204,13 @@ void startWindow() {
         }
     } catch (const std::exception& e) { client.view.error=e.what(); }
     LocalFree(argv);
-    if (client.view.error.empty()) client.probe();
+    if (client.view.error.empty()) {
+        client.probe();
+        if (client.desktop.firstRun && !client.options.shared && client.options.source.empty()) {
+            overlay.begin(Panel::About);
+            overlay.selectTab(Overlay::guideTab);
+        }
+    }
 }
 
 void chooseFile(bool save) {
@@ -1285,6 +1321,8 @@ constexpr auto white=rgb(0xffffff);
 
 std::string userError(const std::string& error) {
     auto has=[&](const char* term){return error.find(term)!=std::string::npos;};
+    if (has("AFX missing")) return tr("请安装匹配显卡的 NVIDIA Audio Effects SDK，重启客户端后再开启。");
+    if (has("AFX")) return tr("AFX 不可用，请检查驱动和运行包，或关闭降噪。");
     if (has("Previous model could not be restored")) return tr("回退失败，已停止输出。按 F5 重新检查模型");
     if (has("shared_capacity")) return tr("共享通道已满，请稍后重试");
     if (has("shared_overload")) return tr("服务端负载过高，请稍后重试");
@@ -1390,9 +1428,9 @@ std::string stateText(const View& v) {
     if (phase=="resetting") return tr("正在清理缓冲");
     if (phase=="applying") return tr("正在应用设置");
     if (phase=="library") return tr("正在处理模型");
-    if (phase=="preview") return tr("正在读取封面");
     if (phase=="connecting") return tr("正在连接");
     if (phase=="scanning") return tr("正在查找设备");
+    if (phase=="afx") return tr("正在加载 NVIDIA 降噪，首次可能需要数十秒");
     if (phase=="warming") return tr("正在预热模型");
     if (phase=="running") return client.live?tr("麦克风已开启"):tr("正在转换");
     if (phase=="complete") return tr("已保存");
@@ -1409,6 +1447,56 @@ std::string stateText(const View& v) {
 using Action=std::function<void()>;
 auto navy=rgb(palette.tone.nav), mint=rgb(palette.tone.light), navActive=rgb(palette.tone.active);
 enum class Style { Plain, Outline, Primary, Soft, Danger, Selected, Nav, Current };
+// Each control consumes its own one-shot stream. Rebind on remount, even
+// when the decoded frame is still in the cache and the model has not changed.
+struct CoverControl {
+    vc::Artwork pixels;
+    std::shared_ptr<core::render::ImageStream> stream;
+    bool visible=false;
+    auto bind(const vc::Artwork& image) {
+        visible=true;
+        if (pixels!=image || !stream) {
+            pixels=image;
+            stream=image?vc::stream(image):nullptr;
+        }
+        return stream;
+    }
+    void endFrame() {
+        if (!visible) {pixels.reset();stream.reset();}
+        visible=false;
+    }
+};
+CoverControl studioArt,libraryArt,liveArt;
+
+// Stage only the newly visible controls. EUI interpolates on the render clock
+// without recomposing on every tick or keeping a second set of clickable controls.
+struct PageMotion {
+    int page=-1, dialog=0;
+    bool menu=false;
+    bool bodyPending=false, dialogPending=false, menuPending=false;
+
+    void enter(eui::Ui& ui,std::size_t first,bool changed,bool& pending,float y,float duration) {
+        if (!motionEnabled) {pending=false;return;}
+        if (!changed && !pending) return;
+        pending=changed;
+        const auto& roots=ui.roots();
+        for (auto i=first;i<roots.size();++i) {
+            auto& item=*roots[i];
+            if (changed) {
+                item.transform.translate.y+=y;
+                item.opacity*=.48f;
+            } else {
+                auto& t=item.transition;
+                const auto props=t.enabled?t.properties:eui::AnimProperty::None;
+                t=eui::Transition::make(duration,eui::Ease::OutCubic);
+                t.animate(props | eui::AnimProperty::Transform | eui::AnimProperty::Opacity);
+            }
+        }
+        if (changed) requestUpdate();
+    }
+};
+PageMotion motion;
+
 struct Layout {
     eui::Ui& ui;
     float s, left, top;
@@ -1454,6 +1542,7 @@ struct Layout {
          .states(bg,!enabled?bg:nav?navActive:style==Style::Danger?palette.dangerHover:solid?palette.primaryHover:palette.hover,
                     !enabled?bg:nav?navActive:style==Style::Danger?palette.dangerPressed:solid?palette.primaryPressed:palette.pressed)
          .accessible(eui::AccessibleRole::Button,name.empty()?title:name).accessibleSelected(selected || marked);
+        if (motionEnabled) b.transition(.085f,eui::Ease::OutCubic).animate(eui::AnimProperty::Color);
         if (style==Style::Outline || (selected && !nav)) b.border(s,palette.line);
         const Anchor anchor{left+x*s,row(y,h),w*s,h*s};
         if(enabled) b.cursor(eui::CursorShape::Hand).onClick([fn,anchor]{
@@ -1462,7 +1551,12 @@ struct Layout {
             requestUpdate();
         });
         b.build();
-        if(style==Style::Current) box(id+".marker",x+w/2-10,y+h-3,20,3,mint,1.5f);
+        if(style==Style::Current) {
+            auto marker=ui.rect("tab.marker");
+            marker.position(left+(x+w/2-10)*s,top+(y+h-3)*s).size(20*s,3*s).color(mint).radius(1.5f*s);
+            if(motionEnabled) marker.transition(.20f,eui::Ease::OutCubic).animate(eui::AnimProperty::Frame);
+            marker.build();
+        }
         text(id+".label",x+4,y,w-8,h,title,nav?14:solid?18:16,fg,solid||selected?650:500,1);
     }
 };
@@ -1791,7 +1885,7 @@ void studio(Layout& l,float w,const View& v) {
     std::string name=m?"#"+std::to_string(m->slot)+"   "+(m->name.empty()?m->modelFile:m->name):tr("暂无可选模型");
     pick(0,20,60,side-40,name,idle&&count>0&&(!client.options.shared||h.sharedSwitch));
     l.tile("cover",20,124,88,palette.tint,14);
-    if (v.image) l.ui.image("art").stream(v.image).position(l.left+20*l.s,l.row(124,88))
+    if (auto art=studioArt.bind(v.artwork(v.selected))) l.ui.image("art").stream(art).position(l.left+20*l.s,l.row(124,88))
          .size(88*l.s,88*l.s).cover().radius(14*l.s).build();
     else l.icon("model.wave",39,143,50,"M3 10v4 M7.5 6v12 M12 3v18 M16.5 8v8 M21 10v4",palette.accent);
     const bool beatrice=m&&m->beatrice();
@@ -2031,7 +2125,11 @@ void bufferPanel(Layout& l,float w,const View& v) {
     const bool canClear=active&&!clearing&&!client.cancel.load();
     l.button("flush",18,348,w-36,36,clearing?tr("正在清理…"):tr("清理缓冲    F7"),[]{client.resetBuffer();},
              canClear,canClear?Style::Soft:Style::Outline);
-    const std::string note=o.autoClear&&limit>o.bufferLimitMs?tr("受分块限制，实际阈值 ")+std::to_string(limit)+" ms":
+    const bool showReserve=active && !clearing && o.autoClear && e.mainMargin && limit<=o.bufferLimitMs;
+    const std::string note=showReserve?
+        tr("预缓冲 · 主输出 ")+std::to_string(e.mainMargin/48)+" ms"+
+            (o.monitor.empty() || p.monitorOffline?"":tr(" · 监听 ")+std::to_string(e.monitorMargin/48)+" ms"):
+        o.autoClear&&limit>o.bufferLimitMs?tr("受分块限制，实际阈值 ")+std::to_string(limit)+" ms":
         o.autoClear?tr("超限后等停说 300 ms 且输出静音再清理"):tr("关闭后仍保留 3 秒保护上限");
     l.text("flush.note",12,386,w-24,27,note,13,palette.muted,400,1);
 }
@@ -2190,6 +2288,7 @@ void footer(Layout& l,float w,const View& v) {
         else if(v.reload()) next=tr("模型未就绪，重新加载后将恢复已保存的参数");
         else if(v.model()&&!v.switching()&&!v.validChunk()) next=tr("当前分块不适用，请先选择低延迟、均衡或稳定档");
         else if(v.switching()&&v.selected==h.slot) next=tr("按 F6 切换引擎，未应用的参数将丢失");
+        else if(c.processing && c.afxPanel) next=tr("仅实时变声生效。原声直通和原声监听不经过 AFX。");
         else if(c.processing && v.switching()) next=tr("切换后再调整新模型参数");
         else if(v.streaming) next=tr("按 F6 应用修改，Esc 停止变声");
         else if(c.processing && h.tuningAvailable) next=tr("左侧自动保存，右侧更改需点击应用设置");
@@ -2222,6 +2321,9 @@ void footer(Layout& l,float w,const View& v) {
     if (!idle && !liveEdit) l.button("stop",w-201,6,201,52,c.cancel.load()?tr("正在停止"):tr("停止    Esc"),
                          []{client.cancel.store(true);},!c.cancel.load(),Style::Danger);
     else if(c.managing) l.button("library.done",w-201,6,201,52,tr("返回模型设置"),[]{client.managing=false;cancelForm();},true,Style::Outline);
+    else if(c.studio && c.processing && c.afxPanel)
+        l.button("afx.done",w-(liveEdit?284:201),6,liveEdit?155:201,52,tr("返回音频处理"),
+            []{client.afxPanel=false;},true,Style::Soft);
     else if(c.studio) l.button("apply",w-(liveEdit?284:201),6,liveEdit?155:201,52,v.reload()?tr("重新加载模型  F6"):
                                v.switching()&&v.model()?(v.selected==h.slot?tr("切换引擎    F6"):tr("切换模型    F6")):tr("应用设置    F6"),
                                []{client.run(Job::Apply);},v.canApply(),Style::Primary);
@@ -2234,7 +2336,8 @@ void footer(Layout& l,float w,const View& v) {
 const DslAppConfig& dslAppConfig() {
     static const auto config = DslAppConfig{}.title("Voice Changer   /   Native")
         .pageId("vc.native").decorated(false).clearColor(lightPalette.canvas).logicalWindowSize(940,640)
-        .minWindowSize(740,590).fps(30.0).onKeyEvent(onKey).onStart(startWindow).onShutdown([]{
+        .minWindowSize(740,590).fps(120.0).onKeyEvent(onKey).onStart(startWindow).onShutdown([]{
+            client.afxDownload.shutdown();
             client.tray.reset();
             client.hotkeys.reset();
             client.closeReader();
@@ -2247,6 +2350,12 @@ const DslAppConfig& dslAppConfig() {
 }
 
 void compose(eui::Ui& ui,const eui::Screen& screen) {
+    if(auto ok=centerLaunch.poll()) {
+        opening.clear();
+        if(!*ok && (overlay.panel==Panel::About || overlay.panel==Panel::Server))
+            overlay.error=tr("无法打开 update.exe，请重新解压完整的客户端包。");
+    }
+    if(centerLaunch.active())requestUpdate();
     const auto mode=client.desktop.theme;
     const bool dark=mode==vc::ThemeMode::Dark || (mode==vc::ThemeMode::System && systemDark);
     if (vc::accentIndex!=client.desktop.accent) {
@@ -2260,7 +2369,7 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
     navActive=rgb(palette.tone.active);
     // EUI captures the clear color once at startup. Repaint the entire client area on a theme change.
     ui.rect("window.background").size(screen.width,screen.height).color(palette.canvas).build();
-    if (!overlay.active() || overlay.panel==Panel::Server) {
+    if (!overlay.active() || overlay.panel==Panel::Server || overlay.panel==Panel::About) {
         const bool refreshing=client.probing;
         client.publishProbe();
         if(refreshing && !client.probing && overlay.panel==Panel::Server) {
@@ -2346,7 +2455,11 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
     const float gap=18;
     l.top=top+74*s;
     if(!showBar) l.rows=(bodyHeight+toolbarHeight)/bodyHeight;
+    const int page=client.managing?2:client.studio?(client.processing?3:1):client.live?0:4;
+    const auto first=ui.roots().size();
+    client.sampleDisplay();
     if(client.managing) manageModels(l,w,v);
+    else if(client.studio && client.processing && client.afxPanel) drawAfx(l,w,v);
     else if(client.studio && client.processing) processingPanel(l,w,v);
     else if(client.studio) studio(l,w,v);
     else {
@@ -2355,7 +2468,6 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
         if(client.live) {
             auto inputs=l;
             if (!v.connection.backend.empty()) {
-                client.sampleLive();
                 inferenceStrip(l,w,v);
                 constexpr float density=.81f;
                 inputs.top=panel.top=l.top+80*s;
@@ -2373,10 +2485,13 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
         l.top=top+508*s;
         liveBar(l,w,v);
     }
+    motion.enter(ui,first,motion.page>=0 && motion.page!=page,motion.bodyPending,5*s,.18f);
+    motion.page=page;
     l.top=top+(518+toolbarHeight)*s;
     l.box("footer.rule",0,0,w,1,palette.line);
     l.top=top+(534+toolbarHeight)*s;
     footer(l,w,v);
     drawOverlays(ui,screen,s);
+    studioArt.endFrame(); libraryArt.endFrame(); liveArt.endFrame();
 }
 } // namespace app

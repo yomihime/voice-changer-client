@@ -123,6 +123,8 @@ Legacy and Official CUDA: current PyTorch slot only, RMVPE, 48 kHz I/O. Official
 Tuning applies to this conversion only. Speaker and RMS mix require Hybrid.
   vc-native devices
   vc-native live --input ID --output ID --exclusive [--monitor ID] [--dry]
+                 [--afx input|output|both] [--afx-rate 16000|48000] [--afx-strength 1..100]
+                 [--afx-gpu N] [--afx-dereverb] (both strongly discouraged)
                  [--seconds 60] [--port 18888] [--limit-ms 600] [--no-auto]
 For live, replace --exclusive with --shared [--slot N] and optional shared tuning.
 Hybrid live and convert: [--profile ID] from probe inference.profiles or sharedProfiles.
@@ -149,7 +151,7 @@ int wmain(int argc, wchar_t** argv) try {
     const auto mode = arg(1);
     vc::Options o;
     std::set<std::string> allowed;
-    if (mode == "live") allowed = {"--input","--output","--monitor","--seconds","--dry","--port","--exclusive","--shared","--slot","--no-auto","--limit-ms"};
+    if (mode == "live") allowed = {"--afx","--afx-rate","--afx-strength","--afx-gpu","--afx-dereverb","--input","--output","--monitor","--seconds","--dry","--port","--exclusive","--shared","--slot","--no-auto","--limit-ms"};
     else if (mode == "convert") allowed = {"--in","--out","--exclusive","--shared","--slot","--port"};
     else if (mode == "probe") allowed = {"--port"};
     else if (mode == "import") allowed = {"--model","--target","--port","--exclusive"};
@@ -164,7 +166,7 @@ int wmain(int argc, wchar_t** argv) try {
     for (int i=2; i<argc; ++i) {
         auto key = arg(i);
         if (!allowed.erase(key)) throw std::invalid_argument("Unexpected or repeated option " + key);
-        if (key == "--exclusive" || key == "--shared" || key == "--dry" || key=="--no-auto" || key=="--denoise") args[key] = "yes";
+        if (key=="--afx-dereverb" || key == "--exclusive" || key == "--shared" || key == "--dry" || key=="--no-auto" || key=="--denoise") args[key] = "yes";
         else {
             if (++i == argc || arg(i).empty() || arg(i).rfind("--",0)==0)
                 throw std::invalid_argument("Missing value for " + key);
@@ -312,11 +314,13 @@ int wmain(int argc, wchar_t** argv) try {
         emit({{"phase",p.phase},{"server",describe(p.host)},{"devices",p.devices},
             {"monitorOffline",p.monitorOffline},
             {"blocks",p.blocks},{"inputFrames",p.inputFrames},{"outputFrames",p.outputFrames},
-            {"inputRms",p.dsp.inputRms},{"gateOpen",p.dsp.gateOpen},{"threshold",p.dsp.threshold},
+            {"afxDelayMs",p.afxDelayMs},{"afxBlockMs",p.afxBlockMs},{"inputRms",p.dsp.inputRms},{"gateOpen",p.dsp.gateOpen},{"threshold",p.dsp.threshold},
             {"peak",p.peak},{"lastMs",p.lastMs},{"inputDropped",e.inputDropped},
             {"mainDropped",e.mainDropped},{"monitorDropped",e.monitorDropped},
             {"mainUnderruns",e.mainUnderruns},{"monitorUnderruns",e.monitorUnderruns},
             {"mainPpm",e.mainPpm},{"monitorPpm",e.monitorPpm},
+            {"playbackReserveFrames",{e.mainMargin,e.monitorMargin}},
+            {"silenceTrimmedFrames",{e.mainTrimmed,e.monitorTrimmed}},
             {"rtf",p.rtf},{"overloaded",p.overloaded},{"limitMs",p.bufferLimitMs},
             {"transport",p.transport.empty() ? Json(nullptr) : Json(p.transport)},
             {"linkRtf",value(p.linkRtf)},{"serverRtf",value(p.server.rtf)},
@@ -331,6 +335,23 @@ int wmain(int argc, wchar_t** argv) try {
         o.destination = fs::u8path(args["--out"]);
         vc::convertFile(o,stop,notify);
     } else {
+        if (args.count("--afx")) {
+            o.afx.enabled=true;
+            using Route=vc::AfxSettings::Route;
+            const auto route=args.at("--afx");
+            if (route=="output") o.afx.route=Route::Output;
+            else if (route=="both") o.afx.route=Route::Both;
+            else if (route!="input") throw std::invalid_argument("Invalid AFX route");
+            if (args.count("--afx-strength")) o.afx.strength=number(args.at("--afx-strength"),100);
+            if (args.count("--afx-gpu")) o.afx.gpu=number(args.at("--afx-gpu"),63,true);
+            if (args.count("--afx-rate")) o.afx.rate=number(args.at("--afx-rate"),48000);
+            o.afx.dereverb=args.count("--afx-dereverb")!=0;
+            if (o.afx.route==Route::Output && (o.afx.dereverb || args.count("--afx-rate")))
+                throw std::invalid_argument("AFX output uses full-band denoising only");
+            vc::validateAfx(o.afx);
+        } else if (args.count("--afx-strength") || args.count("--afx-rate") ||
+                   args.count("--afx-gpu") || args.count("--afx-dereverb"))
+            throw std::invalid_argument("Specify --afx input, output or both");
         o.input = args["--input"];
         o.output = args["--output"];
         o.monitor = args["--monitor"];

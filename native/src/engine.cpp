@@ -188,11 +188,10 @@ class Output {
     // period, approximated by the playback period for the target depth.
     const size_t batch_;
     const size_t limit_;
-    // CPU inference occasionally arrives 90 ms later than the preceding
-    // block. Reserve the existing 100 ms ceiling only on that wet route.
+    const bool recover_;
     const size_t initial_;
-    size_t margin_;
     size_t startup_;
+    size_t stable_ = 0, measured_ = 0, minimum_ = 0, late_ = 0;
     DriftResampler drift_;
     std::atomic<size_t> quiet_{0};
     std::atomic<uint64_t> trimThrough_{0};
@@ -200,26 +199,37 @@ class Output {
 public:
     Fifo queue;
     std::atomic<uint64_t> underruns{0};
+    std::atomic<uint64_t> trimmed{0};
+    std::atomic<size_t> margin;
     std::atomic<float> gain{1};
 
-    explicit Output(size_t batch, size_t limit = 0, bool cpuJitter = false)
-        : batch_(batch), limit_(limit),
-          initial_(batch && cpuJitter ? maxJitter : std::clamp(batch / 2, jitter, 3 * jitter)),
-          margin_(initial_), startup_(initial_),
-          queue(limit_ ? 3 * sampleRate + batch : 3 * batch + 4 * jitter) {}
+    explicit Output(size_t batch, size_t limit, PlaybackPolicy policy)
+        : batch_(batch), limit_(limit), recover_(batch && limit && policy.autoClear),
+          // CPU replies can vary by 90 ms. Only a dedicated local CUDA
+          // stream gets the shorter startup reserve. Dry stays at 20 ms.
+          initial_(batch && policy.profile == PlaybackPolicy::cpu ? maxJitter :
+                   std::clamp(batch / 2, jitter,
+                              policy.profile == PlaybackPolicy::localCuda ? jitter * 3 / 2 : jitter * 3)),
+          startup_(initial_),
+          queue(limit_ ? 3 * sampleRate + batch : 3 * batch + 4 * jitter), margin(initial_) {}
 
     double ppm() const noexcept { return drift_.ppm(); }
 
     void restart() noexcept {
         quiet_.store(0);
-        startup_ = margin_ = initial_;
+        startup_ = initial_;
+        margin.store(initial_);
+        stable_ = measured_ = late_ = 0;
         drift_.reset();
     }
 
     void reset(bool clearCounters) noexcept {
         trimThrough_.store(0);
         queue.reset(clearCounters);
-        if (clearCounters) underruns.store(0);
+        if (clearCounters) {
+            underruns.store(0);
+            trimmed.store(0);
+        }
         restart();
     }
 
@@ -235,11 +245,43 @@ public:
         read(out, frames);
         size_t n = quiet_.load(std::memory_order_relaxed);
         for (size_t i = 0; i < frames; ++i)
-            n = std::abs(out[i]) > quietPeak ? 0 : std::min(quietWindow, n + 1);
+            n = std::abs(out[i]) > quietPeak ? 0 : std::min(inputPause, n + 1);
         quiet_.store(n);
     }
 
 private:
+    // Measure the trough, not the peak just after a batched write. A late
+    // packet followed by a burst can leave both sinks hundreds of ms behind
+    // even when neither queue ever reaches the user's reset threshold.
+    void recoverSilence(Fifo::View& view, size_t& reserve) noexcept {
+        if (measured_ < std::max(sampleRate, 2 * batch_)) return;
+        // Inference can return nearly immediately for silence, then take
+        // the full jitter budget again on the next consonant. Leave such
+        // variations alone. Hold a sustained excess until the next pause.
+        const auto depth = std::min(minimum_, view.count);
+        const bool excess = late_ && depth > reserve + maxJitter;
+        if (!excess) measured_ = 0;
+        // Snapshot first. Even if another packet arrives after silentTail(),
+        // the reader can only skip frames from this already silent view.
+        if (quiet_.load() < inputPause || !queue.silentTail()) return;
+        if (stable_ >= 10 * sampleRate && reserve > initial_) {
+            reserve = std::max(initial_, reserve - jitter / 2);
+            margin.store(reserve, std::memory_order_relaxed);
+            stable_ = 0;
+        }
+        if (!excess) return;
+        measured_ = 0;
+        // The trough also includes the head start of faster silent replies.
+        // Reclaim only time actually inserted by starvation and re-prefill.
+        // The next voiced packet still needs that extra inference time.
+        const auto skip = std::min(depth - reserve, late_);
+        late_ = 0;
+        view.start += skip;
+        view.count -= skip;
+        trimmed.fetch_add(skip, std::memory_order_relaxed);
+        drift_.reset();
+    }
+
     void read(float* out, size_t frames) noexcept {
         const auto through = trimThrough_.exchange(0);
         auto view = queue.view();
@@ -251,9 +293,10 @@ private:
             restart();
         }
         const size_t batch = batch_ ? batch_ : frames;
+        auto reserve = margin.load(std::memory_order_relaxed);
         // Each sink can catch up independently. Keep the newest packet and its cushion.
-        if (view.count > (limit_ ? std::max(limit_, batch + margin_) : 2 * batch + 2 * margin_)) {
-            size_t skip = view.count - batch - margin_;
+        if (view.count > (limit_ ? std::max(limit_, batch + reserve) : 2 * batch + 2 * reserve)) {
+            size_t skip = view.count - batch - reserve;
             // In live mode only shorten an established pause. Stop at the
             // first consonant, including any speech not yet rendered.
             if (limit_) {
@@ -267,6 +310,7 @@ private:
                 view.start += skip;
                 view.count -= skip;
                 drift_.reset();
+                measured_ = late_ = 0;
                 startup_ = 0;
             }
         }
@@ -274,6 +318,7 @@ private:
         // whole packet to cross a depth threshold adds a full block of latency.
         if (startup_) {
             if (view.count == 0) {
+                if (late_) late_ = std::min(limit_, late_ + frames);
                 std::fill_n(out, frames, 0.f);
                 return;
             }
@@ -284,18 +329,28 @@ private:
             frames -= silence;
             if (!frames) return;
         }
+        if (recover_) recoverSilence(view, reserve);
         size_t written;
         const auto consumed = drift_.read(view, out, frames, gain.load(std::memory_order_relaxed),
-                                          batch_ ? batch_ : frames, margin_, written);
+                                          batch_ ? batch_ : frames, reserve, written);
         queue.consume(view, consumed);
         if (written < frames) {
             std::fill(out + written, out + frames, 0.f);
             underruns.fetch_add(1, std::memory_order_relaxed);
             drift_.reset();
-            // Increase the network cushion by 10 ms per interruption, never
-            // the dry path. Reopening the stream restores minimum latency.
-            if (batch_) margin_ = std::min(std::min(maxJitter, batch_ + 3 * jitter), margin_ + jitter / 2);
-            startup_ = margin_;
+            // Include the old prefill but retain the new 10 ms protection.
+            if (recover_) late_ = std::min(limit_, late_ + (frames - written) + reserve);
+            // Increase the wet cushion by 10 ms per interruption.
+            if (batch_) reserve = std::min(std::min(maxJitter, batch_ + 3 * jitter), reserve + jitter / 2);
+            margin.store(reserve, std::memory_order_relaxed);
+            startup_ = reserve;
+            stable_ = measured_ = 0;
+        } else if (recover_) {
+            if (consumed > written) late_ -= std::min(late_, consumed - written);
+            const auto depth = view.count - consumed;
+            minimum_ = measured_ ? std::min(minimum_, depth) : depth;
+            measured_ = std::min(2 * sampleRate, measured_ + frames);
+            stable_ = std::min(10 * sampleRate, stable_ + frames);
         }
     }
 };
@@ -308,16 +363,16 @@ struct AudioEngine::State {
     const bool monitorEnabled;
     const bool dry;
     const bool passthrough;
-    const bool cpuJitter;
+    const PlaybackPolicy policy;
     Fifo input;
     Output main, monitor;
     std::atomic<float> inputGain{1};
     State(size_t frames, bool enabled, bool dryMonitor, size_t threshold = 0, bool pass = false,
-          bool extraJitter = false)
+          PlaybackPolicy playback = {})
         : block(frames), limit(threshold), monitorEnabled(enabled), dry(enabled && dryMonitor), passthrough(pass),
-          cpuJitter(extraJitter), input(limit ? 3 * sampleRate + maxJitter : std::max(3 * frames, 3 * jitter)),
-          main(pass ? 0 : frames, limit, cpuJitter),
-          monitor(dry || !enabled ? 0 : frames, limit, cpuJitter) {}
+          policy(playback), input(limit ? 3 * sampleRate + maxJitter : std::max(3 * frames, 3 * jitter)),
+          main(pass ? 0 : frames, limit, policy),
+          monitor(dry || !enabled ? 0 : frames, limit, policy) {}
 };
 
 AudioEngine::AudioEngine(size_t blockFrames, bool monitor, bool dryMonitor) {
@@ -329,10 +384,10 @@ AudioEngine::AudioEngine(size_t blockFrames, bool monitor, bool dryMonitor) {
 AudioEngine::~AudioEngine() = default;
 
 AudioEngine::AudioEngine(size_t frames, bool monitor, bool dry, StreamControl& control,
-                         size_t limitFrames, std::function<void(const float*,size_t)> recordOutput, bool cpuJitter)
+                         size_t limitFrames, std::function<void(const float*,size_t)> recordOutput, PlaybackPolicy policy)
     : control_(&control), recordOutput_(std::move(recordOutput)) {
     validateLayout(frames, limitFrames);
-    state_ = std::make_unique<State>(frames, monitor, dry, limitFrames, false, cpuJitter);
+    state_ = std::make_unique<State>(frames, monitor, dry, limitFrames, false, policy);
     control.takeCalibration(); // Never carry a pending request across sessions.
     resume(); // A previous session may have been stopped while muted.
 }
@@ -437,7 +492,8 @@ EngineStats AudioEngine::stats() const noexcept {
     return {s.input.dropped.load(), s.main.queue.dropped.load(), s.monitor.queue.dropped.load(),
             s.main.underruns.load(), s.monitor.underruns.load(),
             s.input.view().count, s.main.queue.view().count, s.monitor.queue.view().count,
-            s.main.ppm(), s.monitor.ppm()};
+            s.main.ppm(), s.monitor.ppm(), s.main.margin.load(), s.monitor.margin.load(),
+            s.main.trimmed.load(), s.monitor.trimmed.load()};
 }
 
 void AudioEngine::reset() noexcept {
@@ -462,13 +518,13 @@ void AudioEngine::flush() {
     s.monitor.reset(false);
 }
 
-void AudioEngine::reconfigure(size_t frames, size_t limit, bool passthrough, bool cpuJitter) {
+void AudioEngine::reconfigure(size_t frames, size_t limit, bool passthrough, PlaybackPolicy policy) {
     validateLayout(frames, limit);
     flush();
     const auto& old = *state_;
     if (old.block == frames && old.limit == limit && old.passthrough == passthrough &&
-        old.cpuJitter == cpuJitter) return;
-    auto next = std::make_unique<State>(frames, old.monitorEnabled, old.dry, limit, passthrough, cpuJitter);
+        old.policy.profile == policy.profile && old.policy.autoClear == policy.autoClear) return;
+    auto next = std::make_unique<State>(frames, old.monitorEnabled, old.dry, limit, passthrough, policy);
     std::lock_guard lock(layout_);
     next->inputGain.store(old.inputGain.load());
     next->input.dropped.store(old.input.dropped.load());
@@ -476,6 +532,7 @@ void AudioEngine::reconfigure(size_t frames, size_t limit, bool passthrough, boo
         to.gain.store(from.gain.load());
         to.queue.dropped.store(from.queue.dropped.load());
         to.underruns.store(from.underruns.load());
+        to.trimmed.store(from.trimmed.load());
     };
     carry(next->main, old.main);
     carry(next->monitor, old.monitor);

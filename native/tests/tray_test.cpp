@@ -104,6 +104,7 @@ struct TrayTest {
         HWND window=CreateWindowExW(0,L"STATIC",L"tray-test",WS_OVERLAPPEDWINDOW,
             0,0,100,100,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
         assert(window && !IsWindowVisible(window));
+        auto previousSmall=SendMessageW(window,WM_GETICON,ICON_SMALL,0);
         auto action=CloseAction::Ask;
         int saves=0,exits=0;
         Tray* current=nullptr;
@@ -116,6 +117,8 @@ struct TrayTest {
             Tray t(window,action,[&]{++saves;},[&]{++exits;},[]{return "Live";},notify,show,ask);
             current=&t;
             assert(t.icon_ && t.data_.hIcon==t.icon_);
+            assert(SendMessageW(window,WM_GETICON,ICON_SMALL,0)==reinterpret_cast<LRESULT>(t.icon_));
+            assert(SendMessageW(window,WM_GETICON,ICON_SMALL2,0));
             assert(t.installed_ && adds==1);
             checkDialog(t,false,"tray-zh");
             checkDialog(t,true,"startup-ja",L"バージョンを切り替え中です。後でもう一度お試しください。");
@@ -155,6 +158,7 @@ struct TrayTest {
             close();
             assert(prompts==4 && action==CloseAction::Exit && exits==1 && saves==3);
         }
+        assert(SendMessageW(window,WM_GETICON,ICON_SMALL,0)==previousSmall);
         {
             Tray t(window,action,[&]{++saves;},[&]{++exits;},[]{return "";},notify,show,ask);
             current=&t;

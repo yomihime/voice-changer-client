@@ -1,5 +1,6 @@
 #pragma once
 #include "backend.hpp"
+#include "afx.hpp"
 #include "devices.hpp"
 #include "engine.hpp"
 #include <atomic>
@@ -34,6 +35,8 @@ struct Options {
     // Optional desktop preset or per-file CLI tuning, applied before warm-up.
     std::function<ServerInfo(BackendClient&,const ServerInfo&)> restore;
     Processing processing;
+    AfxSettings afx;
+    std::function<int()> liveAfxStrength;
     // Called on the inference and device-management threads respectively.
     std::function<std::optional<LiveCommand>()> nextCommand;
     std::function<void(float&,float&,float&)> liveGains;
@@ -58,6 +61,7 @@ struct Progress {
     bool monitorOffline = false;
     int bufferLimitMs = 0;
     ProcessingStats dsp;
+    double afxDelayMs = 0, afxBlockMs = 0;
     bool passthrough = false; // Local main output only. Host passThrough is always forbidden.
     std::uint64_t commandCount = 0;
     std::string commandError;
