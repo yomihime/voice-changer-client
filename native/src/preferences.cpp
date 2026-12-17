@@ -74,7 +74,7 @@ Json desktop(const DesktopSettings& d) {
     const char* close=d.closeAction==CloseAction::Tray?"tray":d.closeAction==CloseAction::Exit?"exit":"ask";
     return {{"format","vc-client-1"},{"host","127.0.0.1"},{"port",d.port},{"page",d.page},
             {"language",d.language},{"theme",theme},{"accent",d.accent},{"closeAction",close},{"hybridProfile",d.hybridProfile},{"beatriceProfile",d.beatriceProfile},
-            {"window",{b.x,b.y,b.width,b.height}}};
+            {"hybridRuntime",d.hybridRuntime},{"window",{b.x,b.y,b.width,b.height}}};
 }
 
 DesktopSettings readDesktop(const Json& j) {
@@ -95,13 +95,15 @@ DesktopSettings readDesktop(const Json& j) {
         if (!profile.empty() && !hybridRoute(profile)) throw std::runtime_error("Invalid Hybrid profile");
     }
     auto beatrice=j.value("beatriceProfile",std::string{});
+    auto runtime=j.value("hybridRuntime",std::string{"auto"});
+    if (!validRuntime(runtime)) throw std::runtime_error("Invalid Hybrid runtime");
     if (!beatrice.empty() && !hybridRoute(beatrice)) beatrice.clear();
     auto& b=j.at("window");
     return {static_cast<unsigned short>(integer(j.at("port"),1,65535)),integer(j.at("page"),0,3),
             {integer(b.at(0),-100000,100000),integer(b.at(1),-100000,100000),
              integer(b.at(2),0,32768),integer(b.at(3),0,32768)},
             j.contains("language")?integer(j.at("language"),0,3):3,close,theme,profile,
-            j.contains("accent") && j["accent"].is_number_unsigned() && j["accent"]<accentCount?j["accent"].get<int>():0,beatrice};
+            j.contains("accent") && j["accent"].is_number_unsigned() && j["accent"]<accentCount?j["accent"].get<int>():0,beatrice,runtime};
 }
 
 const ModelSlot* slot(const ServerInfo& info) {

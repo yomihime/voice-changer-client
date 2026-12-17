@@ -69,9 +69,10 @@ Progress prepare(BackendClient& client, const Stop& stop, const Notify& report, 
     report(progress);
     ensureRunning(stop);
     progress.host = options.shared ? client.acquireShared(options.sharedSlot,
-        options.sharedPreview ? &*options.sharedPreview : nullptr, options.profile) : client.probe();
-    if (!options.shared && !options.profile.empty())
-        progress.host=client.selectProfile(progress.host,options.profile);
+        options.sharedPreview ? &*options.sharedPreview : nullptr, options.profile, options.runtime) : client.probe();
+    if (!options.shared && (!options.profile.empty() || !options.runtime.empty() ||
+        (progress.host.inference.runtimeControls && !progress.host.inference.beatrice)))
+        progress.host=client.selectProfile(progress.host,options.profile,options.runtime);
     ensureRunning(stop);
     if (options.restore && progress.host.tuningAvailable)
         progress.host = options.restore(client, progress.host);
@@ -89,14 +90,22 @@ Progress prepare(BackendClient& client, const Stop& stop, const Notify& report, 
 std::optional<ServerInfo> changeLive(BackendClient& client, const Stop& stop, const Options& o,
                                      const LiveCommand& command, Progress& p) {
     p.commandError.clear();
+    std::string profile;
     try {
         if (command.slot >= 0 && command.tuning)
             throw std::invalid_argument("Select the model before editing its settings");
         if (command.slot >= 0 || command.tuning) {
             p.passthrough = false;
             client.pauseAudio();
+            std::string runtime;
+            if (command.slot>=0 && !o.shared && p.host.inference.runtimeControls && p.host.catalog)
+                for (const auto& model:p.host.catalog->models)
+                    if (model.slot==command.slot && !model.beatrice()) {
+                        runtime=o.runtime;
+                        profile=o.profile;
+                    }
             auto next = command.slot >= 0
-                ? client.selectModel(p.host, command.slot, command.backend)
+                ? client.selectModel(p.host, command.slot, command.backend,runtime,profile)
                 : client.applySettings(p.host, *command.tuning);
             if (command.slot >= 0 && next.shared && next.slot != p.host.slot) {
                 if (next.switchState != "pending" || next.blockFrames != p.host.blockFrames)
@@ -117,7 +126,7 @@ std::optional<ServerInfo> changeLive(BackendClient& client, const Stop& stop, co
         p.passthrough = false;
         p.commandError = error.what();
         try {
-            auto previous = client.restoreAudio(p.host);
+            auto previous = client.restoreAudio(p.host,command.slot,profile);
             warm(client, stop, previous);
             p.host = std::move(previous);
         } catch (const std::exception& recovery) {
@@ -169,16 +178,15 @@ struct LiveBacklog {
     std::uint64_t clearedDrops = 0;
     bool automatic = false;
     unsigned slow = 0;
-    Clock::time_point started{}, lastReset{}, warningUntil{};
+    Clock::time_point lastReset{}, warningUntil{};
 
     bool expired() {
         if (gate.pending()) return true;
         const auto stats = engine->stats();
-        if (stats.inputQueued <= limit && stats.inputDropped == clearedDrops &&
-            (started == Clock::time_point{} || Clock::now()-started <= std::chrono::milliseconds(limit/48)))
+        if (stats.inputQueued <= limit && stats.inputDropped == clearedDrops)
             return false;
         if (lastReset != Clock::time_point{} && Clock::now()-lastReset < 1s) return false;
-        automatic = engine->requestQuietReset();
+        automatic = engine->trimQuietBacklog();
         return automatic || gate.pending();
     }
 
@@ -245,7 +253,7 @@ void convertFile(const Options& o, const Stop& stop, const Notify& report) {
         const std::string engine = p.host.backend=="hybrid"?"Hybrid":p.host.backend=="official"?"Official":"Legacy";
         if (end.instance != p.host.instance || end.generation != p.host.generation
             || end.backend != p.host.backend || end.slot != p.host.slot
-            || end.inference.profile != p.host.inference.profile
+            || !end.inference.sameExecution(p.host.inference)
             || end.modelInstance != p.host.modelInstance || !end.inferenceFailures
             || end.inferenceEpoch != p.host.inferenceEpoch)
             throw std::runtime_error(engine + " inference metrics changed or unavailable");
@@ -273,7 +281,7 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
     LiveBacklog backlog{gate};
     std::optional<ServerInfo> candidate;
     BackendClient client(o.port, [&]{ return done.load() || stop() ||
-        (converting.load() && !candidate && backlog.expired()); }, o.target);
+        (converting.load() && !candidate && gate.pending()); }, o.target);
     // A suspend even during warm-up cancels the original request to start
     // capture. Keep the engine alive until the last device callback exits.
     std::optional<AudioEngine> audio;
@@ -332,11 +340,14 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
             if (backlog.expired()) {
                 // A GUI command can have muted us between the poll and this
                 // check. Never reopen a previously dry route ahead of it.
-                if (!command && o.nextCommand) command = o.nextCommand();
-                engine.flush();
+                const bool automatic = backlog.automatic && !gate.pending();
+                if (!automatic) {
+                    if (!command && o.nextCommand) command = o.nextCommand();
+                    engine.flush();
+                }
                 // The UI can enqueue and mute between the periodic poll and
                 // expired(). Do not resume the old route in that interval.
-                if (!command && o.nextCommand) command=o.nextCommand();
+                if (!automatic && !command && o.nextCommand) command=o.nextCommand();
                 gate.takeCalibration();
                 dsp.reset();
                 p.dsp = dsp.stats();
@@ -346,7 +357,6 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
                 p.linkRtf = -1;
                 p.server = {};
                 p.transport.clear();
-                const bool automatic = !command && backlog.automatic;
                 if (automatic) {
                     const auto now = Clock::now();
                     if (backlog.lastReset != Clock::time_point{} && now-backlog.lastReset < 5s)
@@ -367,7 +377,8 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
                     engine.reconfigure(p.host.blockFrames, backlog.limit, p.passthrough, cpuJitter(p.host));
                     samples.resize(p.host.blockFrames);
                 } else {
-                    client.begin();
+                    try { client.begin(); }
+                    catch (...) { gate.requestReset(); throw; }
                     ++p.resets;
                 }
                 interrupted = false;
@@ -380,7 +391,7 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
                 backlog.slow=0;
                 p.transport = client.binaryAudio() ? "pcm-v1" : "http";
                 p.phase = "running";
-                engine.resume(candidate.has_value());
+                if (!automatic) engine.resume(candidate.has_value());
                 notify(true);
                 continue;
             }
@@ -400,7 +411,7 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
             {
                 std::lock_guard lock(progressMutex);
                 latest.dsp = p.dsp;
-                flightStart = backlog.started = Clock::now();
+                flightStart = Clock::now();
                 converting = true;
             }
             try {
@@ -422,7 +433,6 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
                 }
             } catch (const std::exception& error) {
                 converting = false;
-                backlog.started = {};
                 if (std::string(error.what()) != "Cancelled" || !gate.pending()) {
                     gate.requestReset();
                     throw;
@@ -435,11 +445,9 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
             converting = false;
             if (done.load() || stop()) break;
             backlog.measure(p);
-            // Publish a completed voiced block even if the sink is currently
-            // between packets. A manual mute always takes precedence.
-            const bool discard = gate.pending() || (p.peak <= .0001 && backlog.expired());
-            backlog.started = {};
-            if (discard) {
+            // Only an explicit mute can discard a completed response.
+            // Automatic cleanup checks both queues after publication.
+            if (gate.pending()) {
                 ++p.resetDiscarded;
                 continue;
             }

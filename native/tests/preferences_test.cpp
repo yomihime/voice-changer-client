@@ -63,7 +63,77 @@ int main() {
         CHECK(fs::create_directory(root));
         const auto dir=root/"config";
         Options o;
-        for (const char* id:{"cuda-all","cuda-all-e","cuda-all-d","cuda-all-f","cuda-all-g","mix-g1e-c-g0d","mix-o-g15f-g10d","mix-n-n-n","mix-n-c-c",""}) {
+        Inference plan;
+        plan.policy="111";
+        plan.stageControls=true;
+        for (auto& choices:plan.stageOptions) choices={"r","n","c","o"};
+        CHECK(plan.blocked("mix-r-r-r-qe",false)==Inference::Block::Missing);
+        plan.qualityTiers={"a","e","d","f","g"};
+        for (char t:std::string("aedfg")) {
+            auto id=profileId({"r","o","r"},t);
+            CHECK(profileTier(id)==t && hybridRoute(id)->at(1)=="o");
+            CHECK(plan.blocked(id,false)==Inference::Block::None);
+            CHECK(plan.blocked(id,true)==Inference::Block::Shared);
+        }
+        CHECK(!hybridRoute("mix-o-o-o-qx") && !hybridRoute("mix-r-r-r-qa-qe"));
+        using B=Inference::Block;
+        ModelSlot model;
+        plan.policy="333";
+        plan.cuda=true;
+        plan.profile="cuda-all-e";
+        plan.sharedProfiles=plan.profiles={"cuda-all","cuda-all-e","cuda-all-d","cuda-all-f","cuda-all-g","cpu","ort","cpu-compact"};
+        auto next=plan;
+        next.profile="cuda-all";
+        CHECK(!plan.acceptsQuality(next));
+        next.autoQuality=true;
+        CHECK(!plan.acceptsQuality(next));
+        plan.autoQuality=true;
+        CHECK(plan.acceptsQuality(next) && next.acceptsQuality(plan));
+        for (auto other:{"cuda-all-d","cpu","mix-g1a-g1a-g1a"}) {
+            next.profile=other;
+            CHECK(!plan.acceptsQuality(next));
+        }
+        plan.autoQuality=false;
+        CHECK(plan.selection("",false,"torch",&model)==B::Unknown);
+        plan.runtimeControls=true;
+        plan.runtimes={"torch","ort","ov"};
+        plan.sharedRuntimes={"ort","ov"};
+        plan.cudaRuntimes={"torch","ort"};
+        model.runtimes=plan.runtimes;
+        for (auto id:{"cuda-all","cuda-all-e","cuda-all-d","cuda-all-f","cuda-all-g",""}) {
+            CHECK(plan.selection(id,false,"torch",&model)==B::None);
+            CHECK(plan.selection(id,true,"torch",&model)==B::Runtime);
+            CHECK(plan.selection(id,true,"ort",&model)==B::None);
+            CHECK(plan.selection(id,false,"ov",&model)==B::Runtime);
+        }
+        CHECK(plan.selection("cpu",false,"ov",&model)==B::None);
+        CHECK(plan.selection("cpu",false,"ort",&model)==B::Runtime);
+        CHECK(plan.selection("cpu-compact",false,"auto",&model)==B::None);
+        CHECK(plan.selection("cpu-compact",false,"ov",&model)==B::Runtime);
+        CHECK(plan.selection("ort",false,"ort",&model)==B::None);
+        for (auto& choices:plan.stageOptions) choices={"g0a","g1a","c"};
+        CHECK(plan.selection("mix-g1a-g1a-g1a",false,"torch",&model)==B::None);
+        CHECK(plan.selection("mix-g1a-g0a-g1a",false,"torch",&model)==B::Runtime);
+        CHECK(plan.selection("mix-g1a-c-g1a",false,"auto",&model)==B::None);
+        plan.cudaRuntimes={"torch"};
+        CHECK(plan.selection("",false,"ort",&model)==B::Runtime);
+        CHECK(plan.selection("ort",false,"ort",&model)==B::None);
+        model.runtimes=plan.sharedRuntimes;
+        CHECK(plan.selection("",false,"auto",&model)==B::Runtime);
+        for (auto choice:{"torch","ov","ort","auto"}) {
+            const auto isolated=root/"runtime";
+            Preferences prefs(isolated);
+            auto d=prefs.load(o);
+            if (std::string(choice)=="torch") CHECK(d.hybridRuntime=="auto");
+            d.hybridRuntime=choice;
+            d.hybridProfile="cuda-all-f";
+            d.beatriceProfile="cpu";
+            prefs.capture(d,o);
+            prefs.close();
+            auto saved=Preferences(isolated).load(o);
+            CHECK(saved.hybridRuntime==choice && saved.hybridProfile=="cuda-all-f" && saved.beatriceProfile=="cpu");
+        }
+        for (const char* id:{"cuda-all","cuda-all-e","cuda-all-d","cuda-all-f","cuda-all-g","mix-g1e-c-g0d","mix-o-g15f-g10d","mix-n-n-n","mix-n-c-c","mix-r-o-r-qe","mix-v15h-v15a-v15h-qd","mix-c-c-c-qa",""}) {
             const auto isolated=root/"tiers";
             {
                 Preferences prefs(isolated);

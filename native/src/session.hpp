@@ -27,6 +27,7 @@ struct Options {
     std::optional<int> sharedSlot; // Omit to use the Host's current slot.
     std::optional<ServerInfo> sharedPreview;
     std::string profile; // Empty follows the current Worker. Chosen before the first reset.
+    std::string runtime;
     int seconds = 0;
     bool autoClear = true;
     int bufferLimitMs = 600;

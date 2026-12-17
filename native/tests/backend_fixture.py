@@ -418,6 +418,9 @@ class Handler(BaseHTTPRequestHandler):
                 if mode == "hybrid_bad_epoch":
                     pipeline["inferenceMetricsEpoch"] = "other"
                 data["clientCapabilities"]["modelFormats"] = {"RVC": []}
+                if mode in ("hybrid_pth_only", "hybrid_pth_disabled"):
+                    data["clientCapabilities"].update(hybridPthImport=mode == "hybrid_pth_only",
+                                                      modelFormats={"RVC": ["pth"]})
                 if mode in ("hybrid_long", "hybrid_wide"):
                     data["clientCapabilities"]["hybridWideWindows"] = mode == "hybrid_wide"
                     data["clientCapabilities"].update(hybridContext=True, hybridLongContext=True,
@@ -529,6 +532,8 @@ def cases():
     yield "hybrid_engine", "Hybrid engine mismatch", PROBE
     yield "hybrid_block", "block size", PROBE
     yield "hybrid_library", "", PROBE
+    yield "hybrid_pth_only", "", PROBE
+    yield "hybrid_pth_disabled", "", PROBE
     yield "hybrid_adjust", "", preflight + confirmed * 2
     yield "hybrid_long", "", preflight + confirmed * 2
     yield "hybrid_wide", "", preflight + confirmed * 3

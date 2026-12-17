@@ -228,10 +228,11 @@ void readCatalog(ServerInfo& result, const Json& info) {
     if (!legacyCatalog) catalog->rvcFormats = labels(field(field(capabilities, "modelFormats"), "RVC"));
     catalog->beatriceFormats = labels(field(field(capabilities, "modelFormats"), "BeatriceV2"));
     if (result.backend == "hybrid") {
-        const bool pth = field(capabilities, "hybridPthImport") == true && contains(catalog->rvcFormats, "pth");
+        const bool pth = !legacyCatalog && field(capabilities, "hybridPthImport") == true
+                         && contains(catalog->rvcFormats, "pth");
         catalog->rvcFormats = !legacyCatalog && contains(catalog->rvcFormats, "onnx")
             ? std::vector<std::string>{"onnx"} : std::vector<std::string>{};
-        if (pth && !catalog->rvcFormats.empty()) catalog->rvcFormats.push_back("pth");
+        if (pth) catalog->rvcFormats.push_back("pth");
         if (legacyCatalog || field(capabilities,"hybridBeatrice")!=true) catalog->beatriceFormats.clear();
         catalog->coverUpload = field(capabilities, "coverUpload") == true;
     }
@@ -256,6 +257,8 @@ void readCatalog(ServerInfo& result, const Json& info) {
             if (entry.isONNX) entry.beatriceBlockMs=integer(ms,1,200)?ms.get<int>():-1;
         }
         if (!entry.beatrice()) {
+            if (result.backend=="hybrid" && field(item,"runtimes").is_array())
+                entry.runtimes=labels(item.at("runtimes"));
             entry.embedder=label(field(item,"embedder"));
             entry.overrideEmbedder=label(field(item,"override_embedder"));
             if(integer(field(item,"embChannels"),1,4096)) entry.channels=item.at("embChannels").get<int>();
@@ -628,13 +631,30 @@ ServerInfo describe(const Json& host, const Json& info) {
             plan.sharedProfiles=labels(field(caps,"sharedProfiles"));
             plan.warmProfiles=labels(field(caps,"warmProfiles"));
             plan.defaultProfile=label(field(caps,"defaultProfile"));
+            if (field(caps,"runtimes").is_array() && field(caps,"family")!="BeatriceV2") {
+                plan.runtimeControls=true;
+                plan.autoQuality=field(caps,"autoQuality")==true;
+                plan.runtime=label(field(caps,"runtime"));
+                plan.runtimePreference=label(field(caps,"runtimePreference"));
+                plan.runtimes=labels(field(caps,"runtimes"));
+                plan.sharedRuntimes=labels(field(caps,"sharedRuntimes"));
+                plan.cudaRuntimes=field(caps,"cudaRuntimes").is_array()?labels(caps.at("cudaRuntimes")):plan.runtimes;
+                if (field(pipeline,"ready")==true)
+                    require(validRuntime(plan.runtimePreference) &&
+                        (plan.runtimePreference=="auto" || plan.runtimePreference==plan.runtime),
+                        "Hybrid runtime readback failed");
+            }
             // An empty library has no loaded pipeline to report yet. The
-            // first selection must match the advertised startup profile.
+            // first selection uses the advertised startup profile, subject
+            // to model-dependent automatic CUDA quality negotiation.
             if (slot == -1 && field(pipeline,"ready")==false && plan.profile.empty()
                     && hybridRoute(plan.defaultProfile))
                 plan.profile=plan.defaultProfile;
             const auto& options=field(caps,"stageOptions");
             plan.stageControls=options.is_object();
+            if (plan.stageControls) for (const auto& tier:labels(field(caps,"qualityTiers")))
+                if (tier.size()==1 && std::string_view("aedfg").find(tier[0])!=std::string_view::npos)
+                    plan.qualityTiers.push_back(tier);
             for (int i=0;i<3;++i)
                 for (auto& option:labels(field(options,stageNames[i])))
                     if (validOption(i,option)) plan.stageOptions[i].push_back(option);
@@ -747,7 +767,7 @@ void checkWriter(const ServerInfo& expected, const ServerInfo& actual) {
 void checkBaseline(const ServerInfo& expected, const ServerInfo& actual) {
     checkWriter(expected, actual);
     require(actual.modelInstance == expected.modelInstance && actual.slot == expected.slot && actual.backend == expected.backend && actual.device == expected.device
-            && actual.inference.profile == expected.inference.profile
+            && actual.inference.sameExecution(expected.inference)
             && actual.rvcBackend == expected.rvcBackend
             && actual.beatricePreference == expected.beatricePreference
             && actual.tuningAvailable == expected.tuningAvailable && sameTuning(actual.tuning, expected.tuning),
@@ -771,7 +791,7 @@ ServerInfo readback(BackendClient& client, const ServerInfo& expected, int slot,
             // Hybrid schedules its stages independently. Its gpu field is a placeholder.
             const auto device = expected.backend == "hybrid" ? expected.device :
                 planned->gpu < 0 ? "cpu" : "cuda:" + std::to_string(planned->gpu);
-            require(now.device == device && now.inference.profile==expected.inference.profile,
+            require(now.device == device && now.inference.sameExecution(expected.inference),
                 "Model device readback failed");
         }
         if (now.ready) return now;
@@ -1013,7 +1033,14 @@ bool validOption(int stage,const std::string& option) {
     return cudaIndex(option)>=0 && precision[stage].find(option.back())!=std::string_view::npos;
 }
 
-std::optional<HybridRoute> hybridRoute(const std::string& id) {
+char profileTier(const std::string& id) {
+    return id.size()>=12 && id.rfind("mix-",0)==0 && id.compare(id.size()-3,2,"-q")==0 &&
+        std::string_view("aedfg").find(id.back())!=std::string_view::npos ? id.back() : 0;
+}
+
+std::optional<HybridRoute> hybridRoute(const std::string& profile) {
+    if (profile.size()>21) return {};
+    const auto id=profileTier(profile)?profile.substr(0,profile.size()-3):profile;
     for (const auto& item:presets) if (id==item.first) return item.second;
     if (id.size()>18 || id.rfind("mix-",0)!=0) return {};
     HybridRoute route;
@@ -1028,7 +1055,8 @@ std::optional<HybridRoute> hybridRoute(const std::string& id) {
     return route;
 }
 
-std::string profileId(const HybridRoute& route) {
+std::string profileId(const HybridRoute& route,char tier) {
+    if (tier) return "mix-"+route[0]+"-"+route[1]+"-"+route[2]+"-q"+tier;
     for (const auto& item:presets) if (route==item.second) return item.first;
     return "mix-"+route[0]+"-"+route[1]+"-"+route[2];
 }
@@ -1038,6 +1066,8 @@ Inference::Block Inference::blocked(const std::string& id,bool shared) const {
     if (!route || policy.size()!=3 || policy.find_first_not_of("123")!=std::string::npos)
         return Block::Unknown;
     const bool mix=id.rfind("mix-",0)==0;
+    if (const char tier=profileTier(id); tier && (beatrice || !contains(qualityTiers,std::string(1,tier))))
+        return Block::Missing;
     if (beatrice) {
         if (shared) return Block::Shared;
         const auto& first=route->front();
@@ -1057,6 +1087,48 @@ Inference::Block Inference::blocked(const std::string& id,bool shared) const {
     }
     if (!mix && !contains(profiles,id)) return Block::Missing;
     if (shared && (mix?sharedProfiles.empty():!contains(sharedProfiles,id))) return Block::Shared;
+    return Block::None;
+}
+
+bool Inference::acceptsQuality(const Inference& next) const {
+    // Only the server's automatic policy may pick E or A after inspecting a
+    // model. A manually pinned tier, device, or card must never change.
+    if (autoQuality!=next.autoQuality) return false;
+    if (profile==next.profile) return true;
+    return autoQuality && ((profile=="cuda-all" && next.profile=="cuda-all-e") ||
+        (profile=="cuda-all-e" && next.profile=="cuda-all")) &&
+        next.blocked(next.profile,false)==Block::None;
+}
+
+Inference::Block Inference::selection(const std::string& id,bool shared,const std::string& preference,
+                                      const ModelSlot* model) const {
+    if (!runtimeControls || beatrice)
+        return preference.empty() ? (id.empty()?Block::None:blocked(id,shared)) : Block::Unknown;
+    const auto& target=id.empty()?followProfile():id;
+    if (auto reason=blocked(target,shared);reason!=Block::None) return reason;
+    const auto route=*hybridRoute(target);
+    const auto allowed=[&](const std::string& rt) {
+        return contains(runtimes,rt) && (!shared || contains(sharedRuntimes,rt))
+            && (!model || !model->runtimes || contains(*model->runtimes,rt));
+    };
+    const int card=cudaIndex(route.front());
+    const bool torch=card>=0 && allowed("torch") && contains(cudaRuntimes,"torch") &&
+        std::all_of(route.begin(),route.end(),[&](const auto& t){return cudaIndex(t)==card;});
+    if (preference=="torch") return torch?Block::None:Block::Runtime;
+    // The automatic policy may combine providers. A forced provider must
+    // cover every stage, even if its CPU and CUDA paths share one library.
+    const bool automatic=preference.empty() || preference=="auto";
+    if (automatic && torch) return Block::None;
+    for (const auto& t:route) {
+        if (t=="r") {
+            if (!automatic) return Block::Runtime;
+            continue; // Experimental ROCm is stage controlled.
+        }
+        const bool gpu=cudaIndex(t)>=0;
+        const std::string rt=gpu || t=="o"?"ort":"ov";
+        if ((!automatic && preference!=rt) || !allowed(rt) || (gpu && !contains(cudaRuntimes,rt)))
+            return Block::Runtime;
+    }
     return Block::None;
 }
 
@@ -1196,7 +1268,7 @@ struct BackendClient::Connection {
     Json status();
 
     void reserve(const Json& status, bool requestShared = false, std::optional<int> slot = {},
-                 const std::string& profile = {}) {
+                 const std::string& profile = {}, const std::string& runtime = {}) {
         require(field(field(status, "audio_session"), "version") == 1, "Host session support required");
         if (!lease.empty()) return;
         const auto instance = label(field(status, "instance_id"));
@@ -1207,6 +1279,10 @@ struct BackendClient::Connection {
             std::to_wstring(field(field(status, "worker"), "generation").get<int>()) + L"\r\n";
         if (requestShared) {
             headers += L"X-VCC-Mode: shared-v1\r\n";
+            if (!runtime.empty()) {
+                require(validRuntime(runtime),"Invalid Hybrid runtime");
+                headers+=L"X-VCC-Runtime: "+std::wstring(runtime.begin(),runtime.end())+L"\r\n";
+            }
             if (slot) headers += L"X-VCC-Slot: " + std::to_wstring(*slot) + L"\r\n";
             if (!profile.empty()) {
                 require(hybridRoute(profile).has_value(),"Invalid Hybrid profile");
@@ -1216,7 +1292,7 @@ struct BackendClient::Connection {
         // Even the current slot can queue behind another shared client's cold load.
         // Explicit profile loads use the Host's 300s model timeout. Allow for
         // IPC and the reply while retaining the normal 25ms cancellation poll.
-        const int timeoutMs=!profile.empty()?310000:requestShared?65000:3000;
+        const int timeoutMs=!profile.empty() || !runtime.empty()?310000:requestShared?65000:3000;
         const auto reply = request(L"/api/v1/session/acquire", 4096, timeoutMs, "{}", headers.c_str());
         const auto token = label(field(reply, "token"));
         require(token.size() == 64 && token.find_first_not_of("0123456789abcdef") == std::string::npos,
@@ -1352,19 +1428,33 @@ struct BackendClient::Connection {
 
     // Only fixed keys, bounded numbers and allowlisted ASCII detector and engine names
     // reach this form. The response omits the GET-only clientCapabilities.
-    void setting(const char* key, const Json& value) {
+    void setting(const char* key, const Json& value, const Inference* restoreQuality=nullptr) {
         const auto text = value.is_string() ? value.get<std::string>() : value.dump();
         const bool profile=std::string_view(key)=="hybridProfile";
-        const auto result = request(L"/api/v1/session/update_settings", 4 * 1024 * 1024, profile?310000:60000,
+        const bool runtime=std::string_view(key)=="hybridRuntime";
+        const auto split=text.find(':');
+        const auto last=text.rfind(':');
+        const bool modelRuntime=std::string_view(key)=="modelSlotIndex" && split!=std::string::npos;
+        const auto result = request(L"/api/v1/session/update_settings", 4 * 1024 * 1024, profile || runtime || modelRuntime?310000:60000,
             std::string("key=") + key + "&val=" + text,
             L"Content-Type: application/x-www-form-urlencoded\r\n");
         const bool selection = std::string_view(key) == "beatriceSelection";
         const auto& slot = field(result, "modelSlotIndex");
         const auto& pipeline = field(result, "pipelineInfo");
+        const auto& inference=field(pipeline,"inference");
+        const auto& preference=field(inference,"runtimePreference");
         // Atomic slot + engine selection has no independent setting to echo.
         const bool confirmed = selection
             ? integer(slot, 0, 499) && std::to_string(slot.get<int>()) + ":" + label(field(pipeline, "backend")) == text
-            : profile ? field(pipeline,"profile")==value
+            : runtime ? preference==text
+            : modelRuntime ? integer(slot,0,499) && preference==text.substr(0,split)
+                    && std::to_string(slot.get<int>())==text.substr(last+1)
+                    && (restoreQuality ? field(pipeline,"profile")==restoreQuality->profile &&
+                        field(inference,"autoQuality")==true && field(inference,"runtime")==restoreQuality->runtime
+                        : last==split || field(pipeline,"profile")==text.substr(split+1,last-split-1))
+            : profile && split!=std::string::npos ? preference==text.substr(0,split)
+                    && field(pipeline,"profile")==text.substr(split+1)
+            : profile ? field(pipeline,"profile")==text
             : field(result, key) == value;
         require(field(result, "status") == "OK" && field(result, "modelSlots").is_array()
                 && confirmed, "VCC rejected setting; refresh before continuing");
@@ -1483,23 +1573,31 @@ ServerLoad BackendClient::serverLoad(const std::string& instance,int generation)
     return loadSnapshot(host);
 }
 
-ServerInfo BackendClient::selectProfile(const ServerInfo& expected,const std::string& profile) {
+ServerInfo BackendClient::selectProfile(const ServerInfo& expected,const std::string& profile,const std::string& runtime) {
+    const auto preference=runtime.empty() && expected.inference.runtimeControls?std::string{"auto"}:runtime;
+    const auto permitted=[&](const ServerInfo& h) {
+        return h.inference.selection(profile,false,preference,findSlot(h,h.slot))==Inference::Block::None;
+    };
     require(!connection_->shared && connection_->epoch.empty() && expected.backend=="hybrid"
-        && expected.inference.blocked(profile,false)==Inference::Block::None,"shared_profile");
+        && permitted(expected),"shared_profile");
     const auto prior=probeForWrite(true);
     checkBaseline(expected,prior);
     checkSlot(expected,prior,prior.slot);
-    require(prior.ready && prior.inference.blocked(profile,false)==Inference::Block::None,"shared_profile");
-    if (profile==prior.inference.profile) return prior;
-    connection_->setting("hybridProfile",profile);
+    require(prior.ready && permitted(prior),"shared_profile");
+    const auto& target=profile.empty()?prior.inference.profile:profile;
+    if (target==prior.inference.profile && preference==prior.inference.runtimePreference &&
+        (profile.empty() || !prior.inference.autoQuality)) return prior;
+    if (profile.empty()) connection_->setting("hybridRuntime",preference);
+    else connection_->setting("hybridProfile",preference.empty()?profile:preference+":"+profile);
     auto actual=readback(*this,prior,prior.slot);
-    require(actual.backend=="hybrid" && actual.inference.profile==profile
-        && actual.inference.blocked(profile,false)==Inference::Block::None,"Hybrid profile readback failed");
+    require(actual.backend=="hybrid" && (profile.empty()?prior.inference.acceptsQuality(actual.inference):
+        actual.inference.profile==target && !actual.inference.autoQuality)
+        && actual.inference.runtimePreference==preference && permitted(actual),"Hybrid profile readback failed");
     return actual;
 }
 
 ServerInfo BackendClient::acquireShared(std::optional<int> slot, const ServerInfo* preview,
-                                        const std::string& profile) {
+                                        const std::string& profile,const std::string& runtime) {
     auto& c = *connection_;
     require(c.lease.empty(), "Shared mode requires a new connection");
     require(!slot || (*slot >= 0 && *slot < 500), "Invalid shared slot");
@@ -1517,7 +1615,7 @@ ServerInfo BackendClient::acquireShared(std::optional<int> slot, const ServerInf
     const int current = field(model, "slot").get<int>();
     if ((engine=="vcc" && backend=="legacy") ||
         ((engine=="vcc" || engine=="rvc-official") && backend=="official")) {
-        require(profile.empty(),"shared_profile");
+        require(profile.empty() && runtime.empty(),"shared_profile");
         require(c.authorization.empty(), "Shared RVC requires a local Host");
         require(device.size() > 5 && device.rfind("cuda:", 0) == 0
                 && device.find_first_not_of("0123456789", 5) == std::string::npos,
@@ -1533,7 +1631,9 @@ ServerInfo BackendClient::acquireShared(std::optional<int> slot, const ServerInf
     if (preview)
         require(preview->instance == field(host, "instance_id") && preview->backend == backend
                 && preview->generation == field(field(host, "worker"), "generation"), "Host or Worker changed");
-    c.reserve(host, true, slot,profile);
+    // Without a capability preview the CLI omits an unspecified preference.
+    // New Workers default to auto. Old and fixed-policy Workers need no header.
+    c.reserve(host, true, slot,profile,runtime);
     // Session metrics and tuning may differ from the default model's.
     auto info = probe();
     require(info.instance == field(host, "instance_id")
@@ -1542,6 +1642,10 @@ ServerInfo BackendClient::acquireShared(std::optional<int> slot, const ServerInf
             && info.slot == slot.value_or(current),
         "Shared model changed or unavailable");
     if (preview) checkSlot(*preview, info, info.slot);
+    if (!runtime.empty() || info.inference.runtimeControls)
+        require(info.inference.runtimeControls && info.inference.runtimePreference==(runtime.empty()?"auto":runtime)
+            && info.inference.selection(info.inference.profile,true,runtime,findSlot(info,info.slot))==Inference::Block::None,
+            "Hybrid runtime readback failed");
     require(profile.empty() || (info.inference.profile==profile
         && info.inference.blocked(profile,true)==Inference::Block::None),"Hybrid profile readback failed");
     if (info.device != "CPU" && info.backend=="hybrid" && info.slot != current)
@@ -1554,6 +1658,10 @@ ServerInfo BackendClient::probeForWrite(bool reserve) {
     if (reserve) connection_->reserve(host);
     const auto details = connection_->request(L"/info", 4 * 1024 * 1024, 4500);
     auto info = describe(host, details);
+    // A retained shared selection previews its private profile. Following the
+    // server on the next acquisition uses the root Worker's default instead.
+    if (info.inference.runtimeControls && !connection_->shared)
+        info.inference.defaultProfile=info.inference.profile;
     // A local status response can also describe a separate LAN listener.
     info.remoteHost = !connection_->authorization.empty();
     const auto& session = field(host, "audio_session");
@@ -1594,6 +1702,10 @@ ServerInfo BackendClient::probeForWrite(bool reserve) {
             // inference failure before interpreting the empty profile list.
             require(field(details,"backendError")!="inference_failed","Hybrid inference failed");
             require(field(pipeline,"ready")==true,"VCC model not ready");
+            const auto& plan=info.inference;
+            if (plan.runtimeControls && plan.runtime!="mixed")
+                require(plan.selection(plan.profile,true,plan.runtime,findSlot(info,info.slot))==Inference::Block::None,
+                    "Hybrid runtime readback failed");
             require(info.backend == "hybrid" && (info.inference.policy.empty() ? (info.device == "CPU"
                     || (info.device == "CUDA+CPU" && field(pipeline, "profile") == "cuda-vec"
                         && (mode == "serial" || mode == "threads" || mode == "streams")))
@@ -1938,7 +2050,8 @@ void BackendClient::exportModel(const ServerInfo& expected, int slot, const fs::
     saveModel(expected, slot, newFolder, true);
 }
 
-ServerInfo BackendClient::selectModel(const ServerInfo& expected, int slot, const std::string& engine) {
+ServerInfo BackendClient::selectModel(const ServerInfo& expected, int slot, const std::string& engine,
+                                      const std::string& runtime,const std::string& profile) {
     require(!connection_->shared || (expected.sharedSwitch && engine.empty()), "shared_slot_unavailable");
     require(connection_->epoch.empty(), "Stop audio before changing model");
     const auto prior = probeForWrite(true);
@@ -1950,16 +2063,32 @@ ServerInfo BackendClient::selectModel(const ServerInfo& expected, int slot, cons
     if (backend == "official" && target.isONNX)
         require(target.supportsBackend(backend), "This Official worker requires a PyTorch model");
     require(target.supportsBackend(backend), "unsupported_model");
-    if (prior.slot == slot && prior.ready && prior.backend == backend) return prior;
+    // A previous RVC slot may have pinned a different runtime. Apply the new
+    // choice together with the slot so a failed load leaves both untouched.
+    const bool atomic=!connection_->shared && prior.inference.runtimeControls && !target.beatrice();
+    const auto preference=atomic?(runtime.empty()?std::string{"auto"}:runtime):prior.inference.runtimePreference;
+    if (atomic) {
+        require(validRuntime(preference) && ((profile.empty() && prior.inference.profile.empty()) ||
+            prior.inference.selection(profile,false,preference,&target)==Inference::Block::None),"shared_profile");
+    } else require(runtime.empty() && profile.empty(),"Invalid Hybrid runtime or profile");
+    const auto profileMatches=[&](const Inference& result) {
+        return profile.empty()?prior.inference.acceptsQuality(result):result.profile==profile && !result.autoQuality;
+    };
+    if (prior.slot == slot && prior.ready && prior.backend == backend &&
+        preference==prior.inference.runtimePreference && profileMatches(prior.inference)) return prior;
     if (target.beatrice() && isBeatriceBackend(prior.beatricePreference)) {
         connection_->setting("beatriceSelection", std::to_string(slot) + ":" + backend);
+    } else if (atomic) {
+        connection_->setting("modelSlotIndex",preference+":"+(profile.empty()?"":profile+":")+std::to_string(slot));
     } else {
         require(backend != "beatrice-open", "unsupported_model");
         connection_->setting("modelSlotIndex", slot);
     }
     auto now = readback(*this, prior, slot);
     require((!target.beatrice() && backend != "hybrid") || now.backend == backend, "Model backend readback failed");
-    require(backend!="hybrid" || now.inference.beatrice!=prior.inference.beatrice || now.inference.profile==prior.inference.profile,"Hybrid profile readback failed");
+    require(backend!="hybrid" || now.inference.beatrice!=prior.inference.beatrice ||
+        (profileMatches(now.inference) && now.inference.runtimePreference==preference),
+        "Hybrid profile readback failed");
     return now;
 }
 
@@ -2036,24 +2165,42 @@ void BackendClient::pauseAudio() {
     connection_->disconnect();
 }
 
-ServerInfo BackendClient::restoreAudio(const ServerInfo& verified) {
+ServerInfo BackendClient::restoreAudio(const ServerInfo& verified,int attemptedSlot,const std::string& attemptedProfile) {
     pauseAudio();
     // A failed POST can have taken effect. Read the actual Worker before
     // compensating, and never write to another instance or a replaced slot.
     auto current = probe();
     checkWriter(verified, current);
-    require(current.inference.profile==verified.inference.profile,"Hybrid profile readback failed");
+    // A pinned model switch can reach the Worker before its response is lost.
+    // Only compensate the exact attempted slot and profile on the same lease.
+    const bool restoreProfile=!current.shared && current.inference.runtimeControls &&
+        current.slot==attemptedSlot && !attemptedProfile.empty() &&
+        (current.slot!=verified.slot || !current.inference.sameExecution(verified.inference)) &&
+        current.inference.profile==attemptedProfile && !current.inference.autoQuality;
+    require(restoreProfile || verified.inference.acceptsQuality(current.inference),"Hybrid profile readback failed");
     checkSlot(verified, current, verified.slot);
-    if (!current.ready || current.slot != verified.slot || current.backend != verified.backend) {
+    if (restoreProfile) checkSlot(verified,current,attemptedSlot);
+    if (restoreProfile && verified.inference.autoQuality) {
+        // The rejected model may not advertise the old decoder's E tier.
+        // Re-evaluate the old slot, then verify both its policy and actual tier.
+        const auto& plan=verified.inference;
+        require((plan.profile=="cuda-all" || plan.profile=="cuda-all-e") && validRuntime(plan.runtimePreference),
+            "Invalid automatic Hybrid profile");
+        connection_->setting("modelSlotIndex",plan.runtimePreference+":recommended:"+std::to_string(verified.slot),&plan);
+        current=readback(*this,verified,verified.slot);
+    } else if (restoreProfile || !current.ready || current.slot != verified.slot || current.backend != verified.backend) {
         current = selectModel(current, verified.slot,
-            isBeatriceBackend(verified.backend) ? verified.backend : std::string{});
+            isBeatriceBackend(verified.backend) ? verified.backend : std::string{},
+            current.inference.runtimeControls && !current.shared?verified.inference.runtimePreference:std::string{},
+            restoreProfile?verified.inference.profile:std::string{});
     }
-    require(current.backend == verified.backend && current.slot == verified.slot,
+    require(current.backend == verified.backend && current.slot == verified.slot &&
+            current.inference.sameExecution(verified.inference),
         "Previous model backend unavailable");
     if (!sameTuning(current.tuning, verified.tuning))
         current = applySettings(current, verified.tuning);
     require(current.ready && current.device == verified.device && current.blockFrames == verified.blockFrames
-            && current.inference.profile==verified.inference.profile
+            && current.inference.sameExecution(verified.inference)
             && current.tuningAvailable == verified.tuningAvailable && sameTuning(current.tuning, verified.tuning),
         "Previous model settings unavailable");
     return current;
@@ -2076,7 +2223,7 @@ void BackendClient::begin() {
     // The caller may already have sized its audio buffers from an earlier probe.
     require(prior.instance.empty() || (info.instance == prior.instance && info.generation == prior.generation
             && info.slot == prior.slot && info.backend == prior.backend && info.device == prior.device
-            && info.inference.profile == prior.inference.profile
+            && info.inference.sameExecution(prior.inference)
             && info.modelInstance == prior.modelInstance && info.tuningAvailable == prior.tuningAvailable
             && info.blockFrames == prior.blockFrames && sameTuning(info.tuning, prior.tuning)),
         "Host, Worker or model configuration changed");

@@ -241,6 +241,7 @@ void manageModels(Layout& l,float w,const View& v) {
             l.text("weight",x+20,324,rw-40,28,f.weights.filename().u8string(),14,palette.muted);
         } else {
             l.text("specs",x+20,237,rw-40,31,h.backend=="hybrid"?
+                   !onnx&&h.catalog&&h.catalog->canImport("pth")?"RVC v2 · 32 / 40 / 48 kHz · PTH":
                    h.catalog&&h.catalog->canImport("zip")?
                    (h.catalog->canImport("pth")?"RVC v2 · PTH / ONNX    |    Beatrice rc.0 · ZIP / ONNX":"RVC v2 · ONNX    |    Beatrice rc.0 · ZIP / ONNX"):
                    h.hybridRvcV2?(h.catalog&&h.catalog->canImport("pth")?"RVC v2 · 32 / 40 / 48 kHz · PTH / ONNX":"RVC v2 · 32 / 40 / 48 kHz · ONNX"):

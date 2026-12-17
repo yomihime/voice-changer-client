@@ -28,6 +28,7 @@ struct DesktopSettings {
     std::string hybridProfile;
     int accent=0;
     std::string beatriceProfile;
+    std::string hybridRuntime="auto";
 };
 
 nlohmann::json routeProfile(const Options&);

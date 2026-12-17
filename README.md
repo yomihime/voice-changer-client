@@ -4,21 +4,29 @@
 
 <img src="native/assets/voice-changer.png" width="96" alt="Voice Changer Client">
 
-Windows でマイクや WAV の声を変えられます。音声の変換には [Voice Changer Server](https://github.com/yomihime/voice-changer) とモデルが必要です。
+いつもの「もしもし」が、今日はちょっと違って聞こえるかも。
 
-## はじめに
+Windows でマイクの声を変えたり、WAV を変換して聴き比べたりできます。[Voice Changer Server](https://github.com/yomihime/voice-changer) は、手元の PC でも同じ LAN の別の PC でも大丈夫です。
 
 ![Client で音声機器、推論時間、バッファーの推移を確認](docs/images/live-ja.png)
 
-1. サーバーを起動してから、展開したフォルダーの `VoiceChangerNative.exe` を開きます。
-2. 「モデル設定」で声を選び、F6 で適用します。初回は「モデル管理」からモデルを追加します。
-3. 「リアルタイム変声」でマイクと出力を選び、開始します。録音する前に、モニターで声を確認できます。
+## ヘッドホンをつけて、ちょっとお試し
 
-LAN 経由では登録済みの声を選べます。モデルの追加・編集・削除は、サーバーと同じ PC で Client をローカル接続して行ってください。
+1. `VoiceChangerNative.exe` を開き、F5 で接続を確認します。
+2. 「モデル設定」で声を選び、F6 で適用します。初めてなら「モデル管理」で信頼できるモデルを追加してください。
+3. 「リアルタイム変声」でマイクと主出力を選びます。モニターにヘッドホンを指定して、音量は小さめに。変声を始めたら、まずはひとこと、どうぞ。
 
-[モデル・録音・設定](native/README.md) · [Tauri 版](TAURI.md) · [ソースからのビルド](BUILD.md)
+LAN からは登録済みの声を選べます。追加・編集・削除は Server と同じ PC の Client からローカル接続で行います。
 
-表示言語はシステムに従い、非対応の場合は日本語になります。設定での選択は自動保存されます。[Hybrid](https://github.com/yomihime/voice-changer-hybrid) では RVC と Beatrice ONNX が使えます。
+## 声の仕上がりを選ぶ
+
+**開発版の Hybrid 1.16 と対応する Server** では、「推論設定」でランタイムを選べます。「自動」なら、対応する NVIDIA GPU で標準の RVC v2 PTH を使うときに PyTorch を優先します。別の方式を試すときは、画面上部の使用中の設定も見てみてね。
+
+- 普段は「高品質」から。音が途切れたら「バランス」を試します。Beatrice の設定は別に保存されます。
+- 友達と使うときは、変声を止めて「専用」から「共有」へ。対応する RVC の設定なら、それぞれの声や音の高さを選べます。
+- 言語はシステムに合わせ、未対応なら日本語で開きます。手動で選んだ言語や配色は、次回もそのままです。
+
+[ランタイムの選び方](https://github.com/yomihime/voice-changer/blob/master/docs/hybrid.md#runtime) · [モデル・録音・設定](native/README.md) · [Tauri 版](TAURI.md) · [ソースからのビルド](BUILD.md)
 
 ## 出典とライセンス
 

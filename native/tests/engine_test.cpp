@@ -364,18 +364,19 @@ void liveBacklog() {
     CHECK(!engine.stats().inputDropped && !engine.stats().inputQueued);
     engine.render(false,out.data(),480);
     const auto stats=engine.stats();
-    CHECK(!stats.mainDropped && stats.mainQueued==38400 && !engine.requestQuietReset());
+    CHECK(!stats.mainDropped && stats.mainQueued==38400 && !engine.trimQuietBacklog());
     CHECK(!stats.monitorDropped && stats.monitorQueued==38400);
+    std::fill(out.begin(),out.end(),0.f); // Only 480 frames were rendered into the previous voiced block.
     for (int i=0;i<5;++i) engine.capture(out.data(),out.size());
     CHECK(engine.stats().inputQueued==48000 && !engine.stats().inputDropped);
+    CHECK(engine.take(out.data()) && engine.take(out.data()));
     for (int i=0;i<10;++i) engine.render(false,out.data(),4800);
-    CHECK(!engine.requestQuietReset()); // monitor still contains speech
+    CHECK(!engine.trimQuietBacklog()); // monitor still contains speech
     for (int i=0;i<9;++i) engine.render(true,out.data(),4800);
-    CHECK(!engine.requestQuietReset()); // less than 50 ms of silence
+    CHECK(!engine.trimQuietBacklog()); // less than 50 ms of silence
     engine.render(true,out.data(),2400);
-    CHECK(engine.requestQuietReset());
-    engine.flush();
-    engine.resume();
+    CHECK(engine.trimQuietBacklog());
+    CHECK(!gate.pending() && !engine.stats().inputQueued);
     Buffer silence(9600);
     for (int i=0;i<4;++i) engine.publish(silence.data(),silence.size());
     engine.render(false,out.data(),2400);
@@ -385,6 +386,31 @@ void liveBacklog() {
     engine.flush();
     CHECK(!engine.stats().inputQueued && !engine.stats().monitorQueued && !engine.stats().mainQueued);
     engine.resume();
+}
+
+void speechSafeReset() {
+    vc::StreamControl gate;
+    AudioEngine engine(4800,false,false,gate,14400);
+    Buffer out(4800), speech(4800,.12f), silence(4800);
+    engine.render(false,out.data(),out.size());
+    engine.capture(speech.data(),speech.size());
+    for (int i=0;i<10;++i) engine.capture(silence.data(),silence.size());
+    CHECK(!engine.trimQuietBacklog()); // all outputs empty, queued speech
+    CHECK(engine.take(out.data()) && uniform(out,.12f));
+    for (int i=0;i<2;++i) CHECK(engine.take(out.data()));
+    CHECK(!engine.trimQuietBacklog()); // 200 ms between syllables
+    CHECK(engine.take(out.data()));
+    engine.publish(silence.data(),silence.size());
+    CHECK(engine.trimQuietBacklog() && !gate.pending());
+    // A fresh attack while the server is resetting must survive both trims.
+    engine.capture(speech.data(),speech.size());
+    CHECK(engine.take(out.data()) && uniform(out,.12f));
+    engine.publish(speech.data(),speech.size());
+    engine.render(false,out.data(),out.size());
+    CHECK(out.back()>.11f);
+    CHECK(gate.requestReset());
+    engine.flush();
+    CHECK(!engine.stats().inputQueued && !engine.stats().mainQueued);
 }
 
 void overload() {
@@ -629,6 +655,7 @@ int main() {
         liveReset();
         threadedReset();
         liveBacklog();
+        speechSafeReset();
         overload();
         drift();
         jitterAndLongBlocks();

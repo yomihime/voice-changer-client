@@ -27,9 +27,19 @@ Json describe(const vc::ServerInfo& i, int created = -1) {
         if (!plan.policy.empty()) result["inference"]={{"policy",plan.policy},{"cuda",plan.cuda},
             {"profiles",plan.profiles},{"sharedProfiles",plan.sharedProfiles},{"warmProfiles",plan.warmProfiles},
             {"defaultProfile",plan.defaultProfile}};
+        if (plan.runtimeControls) {
+            auto& caps=result["inference"];
+            caps["runtimes"]=plan.runtimes;
+            caps["sharedRuntimes"]=plan.sharedRuntimes;
+            caps["cudaRuntimes"]=plan.cudaRuntimes;
+            caps["runtime"]=plan.runtime;
+            caps["runtimePreference"]=plan.runtimePreference;
+            caps["autoQuality"]=plan.autoQuality;
+        }
         if (plan.stageControls || plan.beatrice) {
             auto& caps=result["inference"];
             caps["version"]=1;
+            if (!plan.qualityTiers.empty()) caps["qualityTiers"]=plan.qualityTiers;
             if (plan.beatrice) caps["family"]="BeatriceV2";
             else for (int j=0;j<3;++j) caps["stageOptions"][vc::stageNames[j]]=plan.stageOptions[j];
             caps["cudaDevices"]=Json::array();
@@ -57,6 +67,7 @@ Json describe(const vc::ServerInfo& i, int created = -1) {
     if (i.catalog) for (const auto& model : i.catalog->models) {
         if (model.slot!=i.slot && model.slot!=created) continue;
         auto& target=model.slot==created ? result["created"] : result;
+        if (model.runtimes) target["runtimes"]=*model.runtimes;
         const auto& d=model.descriptor;
         if (model.beatrice() || i.backend=="hybrid") target["backends"]=d.backends;
         target.update(Json{{"slot",model.slot},{"family",d.family},{"format",d.format},
@@ -95,7 +106,7 @@ void help() {
   vc-native probe [--port 18888]
   vc-native import --model voice.zip --target 23 --exclusive [--port 18888]
   vc-native quantize --source 7 --target 23 --calibration speech.wav --exclusive [--port 18888]
-  vc-native select --slot 23 [--backend ENGINE] --exclusive [--port 18888]
+  vc-native select --slot 23 [--backend ENGINE] [--runtime auto|torch|ort|ov] [--profile ID] --exclusive [--port 18888]
 Beatrice V2: beatrice-open (experimental PyTorch CPU). See probe for available engines.
   vc-native tune [--pitch -12] [--speaker 0] [--chunk 75] [--extra-ms 3000] [--fade-ms 85] --exclusive [--port 18888]
 Hybrid also accepts [--index-rate 0.4] [--protect 0.25] [--volume-mode rms|sqrt|off] [--rms-mix 0.5] [--rmvpe-threshold 0.03] where available.
@@ -115,8 +126,10 @@ Tuning applies to this conversion only. Speaker and RMS mix require Hybrid.
                  [--seconds 60] [--port 18888] [--limit-ms 600] [--no-auto]
 For live, replace --exclusive with --shared [--slot N] and optional shared tuning.
 Hybrid live and convert: [--profile ID] from probe inference.profiles or sharedProfiles.
+Hybrid RVC: [--runtime auto|torch|ort|ov] if advertised. A manual choice must match the device.
 All CUDA (quality to speed): cuda-all, cuda-all-e, cuda-all-d, cuda-all-f, cuda-all-g.
 For custom stages use mix-<vec>-<f0>-<rvc> with values from inference.stageOptions.
+If inference.qualityTiers is present, append -q<tier> for RVC, e.g. mix-o-o-o-qe.
 Example: --profile mix-g1e-c-g0d (CUDA 1, OpenVINO CPU, CUDA 0).
 Example: --profile mix-v0h-c-v0h (OpenVINO GPU.0 FP16 with CPU pitch).
 Omit --profile to follow the server. Only use profiles advertised for this mode.
@@ -141,12 +154,12 @@ int wmain(int argc, wchar_t** argv) try {
     else if (mode == "probe") allowed = {"--port"};
     else if (mode == "import") allowed = {"--model","--target","--port","--exclusive"};
     else if (mode == "quantize") allowed = {"--source","--target","--calibration","--port","--exclusive"};
-    else if (mode == "select") allowed = {"--slot","--backend","--port","--exclusive"};
+    else if (mode == "select") allowed = {"--slot","--backend","--runtime","--profile","--port","--exclusive"};
     else if (mode == "tune") allowed = {"--chunk","--extra-ms","--fade-ms","--port","--exclusive"};
     else if (mode != "devices") throw std::invalid_argument("Unknown mode. See --help");
     if (mode=="convert" || mode=="live" || mode=="tune")
         allowed.insert({"--pitch","--speaker","--index-rate","--protect","--rms-mix","--volume-mode","--rmvpe-threshold"});
-    if(mode=="live" || mode=="convert") allowed.insert({"--gate","--high-pass","--low-pass","--denoise","--profile"});
+    if(mode=="live" || mode=="convert") allowed.insert({"--gate","--high-pass","--low-pass","--denoise","--profile","--runtime"});
     std::map<std::string, std::string> args;
     for (int i=2; i<argc; ++i) {
         auto key = arg(i);
@@ -181,6 +194,10 @@ int wmain(int argc, wchar_t** argv) try {
         return 0;
     }
     o.shared=args.count("--shared")!=0;
+    if (args.count("--runtime")) {
+        o.runtime=args.at("--runtime");
+        if (!vc::validRuntime(o.runtime)) throw std::invalid_argument("Invalid Hybrid runtime");
+    }
     if (args.count("--profile")) {
         o.profile=args.at("--profile");
         if (!vc::hybridRoute(o.profile)) throw std::invalid_argument("Invalid Hybrid profile");
@@ -283,7 +300,7 @@ int wmain(int argc, wchar_t** argv) try {
             auto info=api.probe();
             if (mode=="import") info=api.importModel(info,target,path);
             else if (mode=="quantize") info=api.convertModel(info,source,target,"int8",path);
-            else if (mode=="select") info=api.selectModel(info,source,args["--backend"]);
+            else if (mode=="select") info=api.selectModel(info,source,args["--backend"],o.runtime,o.profile);
             else info=o.restore(api,info);
             emit(describe(info,target));
         });
