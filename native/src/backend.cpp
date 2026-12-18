@@ -355,6 +355,8 @@ void readCatalog(ServerInfo& result, const Json& info) {
         const auto& mix = field(info, "rmsMixRate");
         result.hybridContext = field(field(info, "clientCapabilities"), "hybridContext") == true;
         result.hybridWideWindows = field(field(info, "clientCapabilities"), "hybridWideWindows") == true;
+        result.hybridMultiBlockFade = result.hybridContext && !result.inference.beatrice &&
+            field(field(info, "clientCapabilities"), "hybridMultiBlockFade") == true;
         result.hybridLongContext = result.hybridContext && field(field(info, "clientCapabilities"), "hybridLongContext") == true;
         if (!integer(speaker, 0, 255) || !mix.is_number() || mix < 0 || mix > 1
             || tuning.f0Detector != "rmvpe_onnx" || !validHybridContext(tuning.extraFrames, tuning.crossfadeFrames, result.hybridLongContext, result.hybridWideWindows)

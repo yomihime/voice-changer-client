@@ -357,7 +357,7 @@ void hybrid(vc::BackendClient& client, const std::string& scenario, const std::s
         return;
     }
     if (scenario=="hybrid_wide") {
-        expect(info.hybridWideWindows && !vc::validChunk("hybrid",60) &&
+        expect(info.hybridWideWindows && info.hybridMultiBlockFade && !vc::validChunk("hybrid",60) &&
                vc::validChunk("hybrid",15,true) && !vc::validChunk("hybrid",16,true),"Window negotiation");
         auto desired=info.tuning;
         desired.extraFrames=480000;
@@ -368,7 +368,7 @@ void hybrid(vc::BackendClient& client, const std::string& scenario, const std::s
         return;
     }
     if (scenario=="hybrid_long") {
-        expect(info.hybridLongContext && info.catalog->canImport("pth"),"Missing Hybrid 1.8 capabilities");
+        expect(info.hybridLongContext && !info.hybridMultiBlockFade && info.catalog->canImport("pth"),"Missing Hybrid 1.8 capabilities");
         auto desired=info.tuning;
         desired.extraFrames=144000;
         desired.crossfadeFrames=4080;

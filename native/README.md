@@ -24,7 +24,7 @@
 
 同じフレーズを短い WAV にしておくと、設定を変えたときの違いが聴き取りやすいですよ。
 
-- **ランタイム**　Hybrid 1.16 と対応する Server では「推論設定」から選べます。まずは「自動」で。標準の RVC v2 PTH は対応する NVIDIA GPU で PyTorch を優先します。手動で選んだ方式が使えないときは、[モデルとデバイスの組み合わせ](https://github.com/yomihime/voice-changer/blob/master/docs/hybrid.md#runtime)を確認してください。
+- **ランタイム**　Hybrid 1.16 以降と対応する Server では「推論設定」から選べます。まずは「自動」で。標準の RVC v2 PTH は対応する NVIDIA GPU で PyTorch を優先します。手動で選んだ方式が使えないときは、[モデルとデバイスの組み合わせ](https://github.com/yomihime/voice-changer/blob/master/docs/hybrid.md#runtime)を確認してください。
 - **音質と速度**　いつものおしゃべりには「高品質」、処理が追いつかないときは「バランス」や「高速」を試します。
 
 - **Beatrice V2 rc.0**　専用モードで ZIP を選択します。推論設定で OpenVINO CPU（1.15.0 以降の既定）、OpenVINO GPU、ONNX CPU、CUDA から選べます。利用できる方式はサーバーの構成によって異なります。
