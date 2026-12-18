@@ -423,6 +423,8 @@ class Handler(BaseHTTPRequestHandler):
                                                       modelFormats={"RVC": ["pth"]})
                 if mode in ("hybrid_long", "hybrid_wide"):
                     data["clientCapabilities"]["hybridWideWindows"] = mode == "hybrid_wide"
+                    if mode == "hybrid_wide":
+                        data["clientCapabilities"]["hybridMultiBlockFade"] = True
                     data["clientCapabilities"].update(hybridContext=True, hybridLongContext=True,
                                                       hybridPthImport=True, modelFormats={"RVC":["onnx","pth"]})
                 if mode == "hybrid_adjust":

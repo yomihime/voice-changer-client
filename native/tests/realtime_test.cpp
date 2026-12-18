@@ -27,6 +27,8 @@ vc::StreamControl control;
 std::atomic<bool> resumed{false};
 std::atomic<unsigned> stage{0};
 constexpr std::size_t quantum = 480;
+bool traceEnvelopes = false;
+std::array<std::vector<std::array<double,2>>,3> envelopes;
 
 struct LiveTest {
     int slot = -1;
@@ -142,6 +144,12 @@ void Devices::start(AudioEngine& engine, const std::string&, const std::string&,
                         ++sink.count;
                     }
                 }
+                if (traceEnvelopes) {
+                    double energy = 0;
+                    for (double x : block) energy += x*x;
+                    envelopes[i].push_back({std::chrono::duration<double,std::milli>(Clock::now()-start).count(),
+                                            std::sqrt(energy/block.size())});
+                }
                 next+=period;
                 std::this_thread::sleep_until(next);
             }
@@ -167,6 +175,7 @@ int wmain(int argc,wchar_t** argv) try {
         const std::wstring arg=argv[i];
         if (arg==L"--reset") reset=true;
         else if (arg==L"--dry") cfg.dry=true;
+        else if (arg==L"--envelopes") traceEnvelopes=true;
         else if (cfg.shared && arg==L"--slot" && i+1<argc) cfg.sharedSlot=std::stoi(argv[++i]);
         else if (arg==L"--profile" && i+1<argc) {
             cfg.profile=std::filesystem::path(argv[++i]).u8string();
@@ -241,6 +250,7 @@ int wmain(int argc,wchar_t** argv) try {
             {"monitorDropped",p.engine.monitorDropped},{"peak",p.peak},
             {"commandCount",p.commandCount},{"commandError",p.commandError},{"passthrough",p.passthrough},
             {"slot",p.host.slot},{"backend",p.host.backend},{"chunk",p.host.tuning.chunk},
+            {"fadeFrames",p.host.tuning.crossfadeFrames},{"multiBlockFade",p.host.hybridMultiBlockFade},
             {"shared",p.host.shared},{"switchState",p.host.switchState},{"profile",p.host.inference.profile},
             {"pitch",p.host.tuning.tran},{"speaker",p.host.tuning.speaker},
             {"rtf",p.rtf},{"overloaded",p.overloaded},{"limitMs",p.bufferLimitMs},{"autoResets",p.autoResets},
@@ -250,6 +260,7 @@ int wmain(int argc,wchar_t** argv) try {
             {"resets",p.resets},{"inFlight",p.inFlight},
             {"input",p.engine.inputQueued},{"main",p.engine.mainQueued},{"monitor",p.engine.monitorQueued}} << '\n';
     },&control);
+    if (traceEnvelopes) std::cout << nlohmann::json{{"envelopes",envelopes}} << '\n';
     const auto& e=last.engine;
     const double mutedPeak=std::max(mainSink.mutedPeak,monitorSink.mutedPeak);
     const auto mutedFrames=std::min(mainSink.mutedFrames,monitorSink.mutedFrames);

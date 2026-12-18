@@ -177,6 +177,7 @@ struct ServerInfo {
     int generation = 0;
     bool tuningAvailable = false;
     bool hybridContext = false, hybridLongContext = false, hybridWideWindows = false, hybridRvcV2 = false;
+    bool hybridMultiBlockFade = false;
     std::string modelInstance; // Optional Worker runtime UUID, changes even on a same-slot reload.
     bool modelManagement = false;
     std::string rvcBackend; // Retained when another family is active.

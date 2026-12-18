@@ -55,10 +55,11 @@ void contextLength(bool extra) {
         }
     }
     if(!extra && v.connection.backend=="official") ms.insert(ms.begin(),0);
-    if(!extra) ms.erase(std::remove_if(ms.begin(),ms.end(),[&](int t){
+    if(!extra&&!v.connection.hybridMultiBlockFade) ms.erase(std::remove_if(ms.begin(),ms.end(),[&](int t){
         return t*48>v.draft.chunk*128;
     }),ms.end());
-    int current=extra?v.draft.extraFrames:std::min(v.draft.crossfadeFrames,v.draft.chunk*128);
+    int current=extra?v.draft.extraFrames:v.connection.hybridMultiBlockFade?v.draft.crossfadeFrames:
+        std::min(v.draft.crossfadeFrames,v.draft.chunk*128);
     std::vector<std::string> labels;
     int selected=-1;
     for(int t:ms) {
@@ -119,7 +120,7 @@ void processingPanel(Layout& l,float w,const View& v) {
     }
     const bool hybrid=h.backend=="hybrid";
     row("context.extra",x,hybrid?116:125,tr("额外推理"),durationLabel(t.extraFrames),[]{contextLength(true);},ready&&(!hybrid||(h.hybridContext&&!client.options.shared))&&t.extraFrames>=0);
-    const int overlap=std::min(t.crossfadeFrames,t.chunk*128);
+    const int overlap=h.hybridMultiBlockFade?t.crossfadeFrames:std::min(t.crossfadeFrames,t.chunk*128);
     row("context.fade",x,hybrid?166:184,tr("交叉淡化"),durationLabel(overlap),[]{contextLength(false);},ready&&(!hybrid||h.hybridContext)&&t.crossfadeFrames>=0);
     if(hybrid) {
         const auto supports=[&](const char* key){

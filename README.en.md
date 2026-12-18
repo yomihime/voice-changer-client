@@ -18,7 +18,9 @@ Over LAN, choose a voice already on the server. To add, edit or remove a model, 
 
 ## Try another sound
 
-With **Hybrid 1.16 and a matching Server**, you can choose a runtime in **Compute**. Auto prefers PyTorch for standard RVC v2 PTH voices on compatible NVIDIA GPUs. The top of the panel shows what’s in use.
+With **Hybrid 1.16+ and a matching Server**, you can choose a runtime in **Compute**. Auto prefers PyTorch for standard RVC v2 PTH voices on compatible NVIDIA GPUs. The top of the panel shows what’s in use.
+
+**Hybrid 1.17.0**　Hybrid RVC can keep an 85 ms crossfade with 40 or 80 ms blocks.
 
 - Start with Quality and try Balanced if you hear gaps. Beatrice keeps its own settings.
 - Sharing with friends? Stop conversion and switch from Exclusive to Shared. Compatible RVC setups let everyone pick a voice and adjust pitch independently.
