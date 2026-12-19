@@ -10,8 +10,10 @@ nlohmann::json routeProfile(const vc::Options& o) {
     return {{"format","vc-routes-1"},{"input",o.input},{"output",o.output},
             {"monitor",o.monitor},{"dry",o.dry},{"gains",{o.inGain,o.outGain,o.monitorGain}},
             {"autoClear",o.autoClear},{"bufferLimitMs",o.bufferLimitMs},
+            {"effects",{{"limiter",o.effects.limiter},{"compressor",o.effects.compressor},
+                        {"deEsser",o.effects.deEsser}}},
             {"afx",{{"enabled",o.afx.enabled},{"rate",o.afx.rate},{"strength",o.afx.strength},
-                    {"dereverb",o.afx.dereverb},{"gpu",o.afx.gpu},{"route",int(o.afx.route)}}},
+                    {"dereverb",o.afx.dereverb},{"gpu",o.afx.gpu},{"mode",int(o.afx.mode)},{"route",int(o.afx.route)}}},
             {"processing",{{"denoise",o.processing.denoise},{"gate",o.processing.gate},
                 {"highPassHz",o.processing.highPassHz},{"lowPassHz",o.processing.lowPassHz}}}};
 }
@@ -31,6 +33,11 @@ vc::Options readRoutes(const nlohmann::json& j,vc::Options next) {
         next.bufferLimitMs=limit.get<int>();
     }
     next.afx = {};
+    next.effects = {};
+    if (j.contains("effects")) {
+        const auto& fx=j.at("effects");
+        next.effects={fx.at("limiter").get<bool>(),fx.at("compressor").get<bool>(),fx.at("deEsser").get<bool>()};
+    }
     if (j.contains("afx")) {
         const auto& a=j.at("afx");
         for (auto key : {"rate","strength","gpu"})
@@ -41,6 +48,12 @@ vc::Options readRoutes(const nlohmann::json& j,vc::Options next) {
         const auto& route=a.at("route");
         if (!route.is_number_integer() || route<0 || route>2) throw std::runtime_error("Invalid AFX route");
         next.afx.route=static_cast<AfxSettings::Route>(route.get<int>());
+        if (a.contains("mode")) {
+            const auto& mode=a.at("mode");
+            if (!mode.is_number_integer() || mode<0 || mode>2)
+                throw std::runtime_error("Invalid AFX mode");
+            next.afx.mode=static_cast<AfxSettings::Mode>(mode.get<int>());
+        }
         validateAfx(next.afx);
     }
     if (j.contains("processing")) {

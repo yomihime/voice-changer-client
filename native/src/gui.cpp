@@ -65,7 +65,7 @@ namespace app {
 namespace {
 using Color = eui::Color;
 namespace fs = std::filesystem;
-enum class Job { Scan, File, Live, Apply, Library, Embedder, ServerStart, ServerStop };
+enum class Job { Scan, Benchmark, File, Live, Apply, Library, Embedder, ServerStart, ServerStop };
 enum class LibraryAction { Import, Edit, Move, Delete, Download, Export, Convert };
 struct LibraryForm {
     LibraryAction action=LibraryAction::Edit;
@@ -104,7 +104,7 @@ struct View {
     std::string error;
     LibraryForm form;
     std::string result;
-    bool running=false, streaming=false, commandPending=false;
+    bool running=false, streaming=false, testing=false, commandPending=false;
     bool adjustable() const {
         return streaming && !commandPending && progress.phase=="running";
     }
@@ -637,7 +637,7 @@ struct Controller {
     void run(Job mode, std::string embedder={}, vc::ServerDeviceInfo desired={}) {
         const auto initial=read();
         if (options.shared && mode!=Job::Scan) {
-            if (mode!=Job::Apply && mode!=Job::Live && mode!=Job::File) return;
+            if (mode!=Job::Apply && mode!=Job::Live && mode!=Job::File && mode!=Job::Benchmark) return;
             const auto& h=initial.connection;
             if (!supportsShared(h) || !h.ready || !h.sharedCapacity || !*h.sharedCapacity) {
                 update([](View& v){v.error="shared_unavailable";});
@@ -667,7 +667,8 @@ struct Controller {
             (initial.connection.backend!="legacy" && initial.connection.backend!="hybrid") || initial.connection.busy || initial.connection.passthrough)) return;
         if (mode==Job::Library && (!managing || !initial.connection.modelManagement)) return;
         if (mode!=Job::Scan) options.port=static_cast<unsigned short>(number);
-        if ((mode==Job::File || mode==Job::Live) && initial.connection.busy) {
+        if (mode==Job::Benchmark && (!initial.connection.ready || initial.connection.passthrough)) return;
+        if ((mode==Job::File || mode==Job::Live || mode==Job::Benchmark) && initial.connection.busy) {
             update([](View& v){v.error=tr("请先停止服务端音频并关闭直通模式");});
             return;
         }
@@ -686,7 +687,7 @@ struct Controller {
             initial.connection.backend=="hybrid" ? desktop.hybridProfile : "";
         options.runtime=inference.runtimeControls && !inference.beatrice?desktop.hybridRuntime:"";
         if (mode==Job::Apply && initial.model() && initial.model()->beatrice()) options.runtime.clear();
-        if ((mode==Job::Live || mode==Job::File || (mode==Job::Apply && options.shared)) &&
+        if ((mode==Job::Live || mode==Job::File || ((mode==Job::Apply || mode==Job::Benchmark) && options.shared)) &&
             (inference.selection(options.profile,options.shared,options.runtime,initial.model())!=vc::Inference::Block::None
              || ((!desktop.hybridProfile.empty() || desktop.hybridRuntime!="auto") && initial.connection.instance.empty()))) {
             update([](View& v){v.error="shared_profile";});
@@ -699,6 +700,7 @@ struct Controller {
         update([&](View& v){
             v.running=true;
             v.streaming=mode==Job::Live;
+            v.testing=mode==Job::Benchmark;
             v.commandPending=false;
             command.reset();
             v.result.clear();
@@ -726,7 +728,7 @@ struct Controller {
                     if (mode==Job::Live && (p.phase=="running" || p.phase=="resetting"))
                         v.history.sample(p.engine,tick);
                     v.progress=p;
-                    if (!p.host.instance.empty() && v.connection.catalog!=p.host.catalog) v.connection=p.host;
+                    if (mode!=Job::Benchmark && !p.host.instance.empty() && v.connection.catalog!=p.host.catalog) v.connection=p.host;
                     if (!redraw) return;
                 }
                 requestUpdate();
@@ -736,7 +738,8 @@ struct Controller {
                 if (mode==Job::Scan) {
                     auto devices=vc::Devices().list();
                     update([&](View& v){v.endpoints=std::move(devices);v.progress.phase="scanned";});
-                } else if (mode==Job::File) vc::convertFile(config,stopped,report);
+                } else if (mode==Job::Benchmark) vc::benchmark(config,stopped,report);
+                else if (mode==Job::File) vc::convertFile(config,stopped,report);
                 else if (mode==Job::Live) vc::stream(config,stopped,report,control.get());
                 else {
                     vc::BackendClient backend(config.port,stopped,config.target);
@@ -814,7 +817,9 @@ struct Controller {
                          message.find("shared_memory")!=std::string::npos ||
                          message.find("shared_vram")!=std::string::npos);
                     v.progress.phase="stopped";
-                    if (mode==Job::Library) {
+                    if (mode==Job::Benchmark) {
+                        if (!cancel.load()) v.error=message;
+                    } else if (mode==Job::Library) {
                         const bool uncertain=message.find("WinHTTP")!=std::string::npos ||
                             message.find("timed out")!=std::string::npos || message.find("HTTP 504")!=std::string::npos;
                         v.error=cancel.load()?"operation_cancelled":uncertain?"transfer_interrupted":message;
@@ -837,7 +842,7 @@ struct Controller {
                 });
             }
             update([&](View& v){
-                v.running=v.streaming=false;
+                v.running=v.streaming=v.testing=false;
                 if(v.commandPending) v.connection={};
                 v.commandPending=false;
                 v.progress.passthrough=false;
@@ -855,7 +860,7 @@ struct Controller {
 };
 Controller client;
 
-enum class Panel { None, Server, Preferences, Close, Details, Keys, About, Embedder, Inference };
+enum class Panel { None, Server, Preferences, Close, Details, Keys, About, Embedder, Inference, Diagnostics, Effects };
 struct Anchor { float x=0,y=0,w=0,h=0; };
 struct ChoiceList {
     std::vector<std::string> items;
@@ -1766,6 +1771,19 @@ std::string beatriceLabel(const std::string& backend) {
     return "Beatrice DLL";
 }
 
+std::vector<int> blockChoices(const View& v) {
+    std::vector<int> sizes={32,39,45,48,54,60,66,75,90,120,150,188,225,300,375};
+    if(v.connection.backend=="hybrid") {
+        sizes.clear();
+        for(int n=15;n<=375;n+=15)
+            if(vc::validChunk("hybrid",n,v.connection.hybridWideWindows)
+                && (!v.connection.inference.beatrice || (v.model()&&v.model()->beatriceChunk(n)))) sizes.push_back(n);
+    }
+    if(v.connection.backend=="beatrice") sizes.insert(sizes.begin(),{8,12,15,24,30});
+    if(v.connection.backend=="beatrice-open") sizes.insert(sizes.begin(),30);
+    return sizes;
+}
+
 void selectSetting(int row) {
     const auto v=client.read();
     auto library=v.connection.catalog;
@@ -1776,15 +1794,7 @@ void selectSetting(int row) {
         choices.push_back(std::move(name));
     };
     int selected=-1;
-    std::vector<int> sizes={32,39,45,48,54,60,66,75,90,120,150,188,225,300,375};
-    if(v.connection.backend=="hybrid") {
-        sizes.clear();
-        for(int n=15;n<=375;n+=15)
-            if(vc::validChunk("hybrid",n,v.connection.hybridWideWindows)
-                && (!v.connection.inference.beatrice || (v.model()&&v.model()->beatriceChunk(n)))) sizes.push_back(n);
-    }
-    if(v.connection.backend=="beatrice") sizes.insert(sizes.begin(),{8,12,15,24,30});
-    if(v.connection.backend=="beatrice-open") sizes.insert(sizes.begin(),30);
+    const auto sizes=blockChoices(v);
     std::vector<ChoiceList::Voice> voices;
     if (row==0) {
         std::map<int,ChoiceList::Voice> entries;
@@ -2077,7 +2087,7 @@ void queuePlot(Layout& l,float w,const View& v,unsigned chunk) {
 void bufferPanel(Layout& l,float w,const View& v) {
     const auto& p=v.progress;
     const auto& e=p.engine;
-    const bool active=v.running && p.phase=="running";
+    const bool active=v.streaming && p.phase=="running";
     const bool clearing=v.running && (p.phase=="resetting" || (client.control && client.control->pending()));
     const auto& h=v.connection;
     const auto chunk=unsigned((h.blockFrames+47)/48);
@@ -2123,7 +2133,8 @@ void bufferPanel(Layout& l,float w,const View& v) {
              !v.running&&o.autoClear,Style::Outline,tr("自动清理阈值 ")+threshold);
     if (!v.running&&o.autoClear) l.icon("auto.arrow",w-39,315,14,"M6 9l6 6 6-6",palette.muted);
     const bool canClear=active&&!clearing&&!client.cancel.load();
-    l.button("flush",18,348,w-36,36,clearing?tr("正在清理…"):tr("清理缓冲    F7"),[]{client.resetBuffer();},
+    l.button("diagnose",18,348,half,36,tr("延迟分析"),[]{overlay.begin(Panel::Diagnostics);},true,Style::Soft);
+    l.button("flush",26+half,348,half,36,clearing?tr("正在清理…"):tr("清理缓冲    F7"),[]{client.resetBuffer();},
              canClear,canClear?Style::Soft:Style::Outline);
     const bool showReserve=active && !clearing && o.autoClear && e.mainMargin && limit<=o.bufferLimitMs;
     const std::string note=showReserve?
@@ -2369,7 +2380,8 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
     navActive=rgb(palette.tone.active);
     // EUI captures the clear color once at startup. Repaint the entire client area on a theme change.
     ui.rect("window.background").size(screen.width,screen.height).color(palette.canvas).build();
-    if (!overlay.active() || overlay.panel==Panel::Server || overlay.panel==Panel::About) {
+    if (!overlay.active() || overlay.panel==Panel::Server || overlay.panel==Panel::About ||
+        overlay.panel==Panel::Diagnostics) {
         const bool refreshing=client.probing;
         client.publishProbe();
         if(refreshing && !client.probing && overlay.panel==Panel::Server) {

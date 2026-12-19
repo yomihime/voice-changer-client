@@ -20,13 +20,17 @@
 
 搭配 **Hybrid 1.16+ 和对应的 Server**，可以在「推理设置」里选运行时。兼容的 NVIDIA 显卡搭配标准 RVC v2 PTH 时，「自动」会优先使用 PyTorch。切换后看看窗口上方，就知道实际用的是哪一种了。
 
-**Hybrid 1.17.0**　Hybrid 的 RVC 用 40 或 80 ms 分块时，也可以保留 85 ms 交叉淡化。
+**Hybrid 1.18.0-rc.1**　Hybrid 的 RVC 用 40 或 80 ms 分块时，也可以保留 85 ms 交叉淡化。
 
 - 日常从「质量」开始，有断音再试「均衡」。Beatrice 的设置会单独记住。
 - 和朋友一起用时，先停止变声，从「独占」切到「共享」。支持共享的 RVC 配置下，每个人都可以自己选音色、调音高。
 - 默认跟随系统语言，无法匹配时使用日文。手选的语言和配色会自动保存。
+- 「延迟分析」会分开显示主输出和监听的缓冲。停止变声后点「一键测速」，用当前模型估算适合的分块长度，全程不录音、不播放。
+- 在「音频处理 → 输出效果」里可以选游戏、通话或直播，也可以自己组合限幅、压缩和齿音抑制。默认关闭。
 
 麦克风有杂音时，可以试试「音频处理 → NVIDIA AFX」。点击「下载并打开安装程序」，客户端会将匹配的安装包保存到「下载」文件夹，验证 NVIDIA 签名后打开。请在官方安装程序内自行确认条款和安装选项。无法识别时可到 [NVIDIA 官网选包](https://www.nvidia.com/en-us/geforce/broadcasting/broadcast-sdk/resources/)。安装后重启客户端，建议从「仅输入」、16 kHz、75% 开始。非常不推荐「输入＋输出」，两次降噪会叠加延迟，也容易压掉轻声。
+
+停止变声后可以选择降噪模式。默认「标准」支持实时调整强度。「轻声保护」适合耳语和气声，也会稍微减轻说话时的键盘和鼠标点击声，请选择「仅输入」。「强力降噪」使用 100% 强度，也可能削弱轻声。
 
 [怎么选运行时](https://github.com/yomihime/voice-changer/blob/master/docs/hybrid.zh-CN.md#runtime) · [Hybrid 引擎](https://github.com/yomihime/voice-changer-hybrid/blob/main/README.zh-CN.md) · [原生客户端指南（日文）](native/README.md) · [构建](BUILD.md) · [来源和许可](NOTICE.md)
 

@@ -244,14 +244,101 @@ void preferencesPanel(Layout& l,float w) {
     l.button("pref.done",w-138,412,112,42,tr("完成"),[]{overlay.dismiss();},true,Style::Primary);
 }
 
+void effectsPanel(Layout& l,float w) {
+    const bool unlocked=!client.read().running;
+    auto& fx=client.options.effects;
+    l.text("wet.scope",26,65,w-52,30,tr("变声输出、监听与文件生效，原声不处理"),15,palette.muted);
+    const std::string names[]={tr("关闭"),tr("游戏"),tr("通话"),tr("直播")};
+    const vc::Effects scenes[]={{},{true,false,false},{true,true,false},{true,true,true}};
+    const float cw=(w-76)/4;
+    for(int i=0;i<4;++i) {
+        auto preset=scenes[i];
+        bool match=preset.limiter==fx.limiter && preset.compressor==fx.compressor && preset.deEsser==fx.deEsser;
+        l.button("scene."+std::to_string(i),26+i*(cw+8),110,cw,42,names[i],
+                 [preset]{client.options.effects=preset;},unlocked,match?Style::Selected:Style::Outline);
+    }
+    auto option=[&](std::string id,float y,std::string name,std::string hint,bool vc::Effects::*field){
+        l.text(id+".name",26,y,w-190,28,name,17,palette.ink,600);
+        l.text(id+".note",26,y+26,w-190,25,hint,14,palette.muted);
+        bool on=fx.*field;
+        l.button(id,w-148,y+4,122,40,on?tr("开启"):tr("关闭"),[field]{
+            auto& value=client.options.effects.*field;
+            value=!value;
+        },unlocked,on?Style::Selected:Style::Outline,name);
+    };
+    option("limiter",174,tr("限幅器"),tr("增益后平滑限制峰值"),&vc::Effects::limiter);
+    option("compressor",242,tr("压缩器"),tr("减小强弱音量差"),&vc::Effects::compressor);
+    option("deesser",310,tr("齿音抑制"),tr("轻柔衰减突出的高频"),&vc::Effects::deEsser);
+    l.text("wet.auto",26,384,w-52,30,unlocked?tr("自动保存，适用于文件和实时变声"):tr("停止变声后可调整"),14,palette.muted);
+}
+
+void diagnosticsPanel(Layout& l,float w) {
+    const auto v=client.read();
+    const auto& p=v.progress;
+    const auto& test=p.test;
+    const bool measuring=v.streaming || v.testing || test.complete;
+    const auto& h=measuring && !p.host.instance.empty()?p.host:v.connection;
+    auto ms=[](double value)->std::string {
+        if (!(value>=0)) return "—";
+        char text[48];
+        std::snprintf(text,sizeof(text),"%.1f ms",value);
+        return text;
+    };
+    const double block=h.blockFrames/48.;
+    l.text("diag.source",26,60,w-52,28,h.ready?h.modelName+"   /   "+h.device+"   ·   "+ms(block):tr("等待加载模型"),15,palette.muted);
+    auto cell=[&](const std::string& id,int col,int row,const std::string& label,const std::string& value) {
+        const float cw=(w-68)/3,x=26+col*(cw+8),y=104+row*80;
+        l.box(id,x,y,cw,72,palette.subtle,12);
+        l.text(id+".label",x+13,y+6,cw-26,25,label,14,palette.muted);
+        l.text(id+".number",x+13,y+31,cw-26,32,value,18,palette.ink,600);
+    };
+    if(test.complete) {
+        cell("p50",0,0,tr("往返")+" P50",ms(test.median));
+        cell("p95",1,0,tr("往返")+" P95",ms(test.p95));
+        cell("max",2,0,tr("最大往返"),ms(test.maximum));
+    } else {
+        cell("chunk",0,0,tr("音频分块"),block?ms(block):"—");
+        cell("main",1,0,tr("输出缓冲"),v.streaming?ms(p.engine.mainQueued/48.):"—");
+        cell("monitor",2,0,tr("监听缓冲"),v.streaming && !client.options.monitor.empty() && !p.monitorOffline?ms(p.engine.monitorQueued/48.):"—");
+    }
+    cell("roundtrip",0,1,tr("最近往返"),measuring && p.blocks?ms(p.lastMs):"—");
+    cell("infer",1,1,tr("服务端推理"),measuring?ms(p.server.processing):"—");
+    cell("wait",2,1,tr("服务端排队"),measuring && p.server.workerQueue>=0 && p.server.hostQueue>=0?
+        ms(p.server.workerQueue+p.server.hostQueue):"—");
+    std::string detail=tr("合成信号测试当前模型，不录音、不播放");
+    if(v.streaming) detail=tr("输入积压")+"  "+ms(p.engine.inputQueued/48.)+"    ·    AFX  "+ms(p.afxDelayMs);
+    if(v.testing) detail=tr("测速中")+"   "+std::to_string(p.blocks)+" / 40";
+    if(test.complete) {
+        const bool fixed=client.options.shared || h.inference.beatrice || vc::isBeatriceBackend(h.backend);
+        int suggestion=0;
+        if (!fixed && h.tuningAvailable && h.instance==v.connection.instance && h.backend==v.connection.backend && h.slot==v.connection.slot) {
+            const double budget=std::max(test.p95/.7,test.maximum);
+            for (int n:blockChoices(v)) {
+                if (vc::validChunk(h.backend,n,h.hybridWideWindows) && n*128./48>=budget) {suggestion=n;break;}
+            }
+        }
+        detail=tr("超时分块")+"  "+std::to_string(test.late)+" / 40    ·    "+
+            (suggestion?tr("建议试用分块")+"  "+blockLabel(suggestion):
+             test.p95>.7*block || test.late?tr("建议降低推理负载"):tr("当前分块可用"));
+    }
+    l.text("diag.advice",26,270,w-52,32,!v.error.empty()?v.error:detail,16,v.error.empty()?palette.ink:palette.red,600);
+    l.text("diag.scope",26,306,w-52,28,tr("往返已包含服务端推理和排队，不含设备延迟"),14,palette.muted);
+    l.text("diag.help",26,334,w-52,28,test.complete?tr("分块为估算值，调整后请重新测速"):tr("主输出与监听并行，缓冲分别计算"),14,palette.muted);
+    if(v.testing) l.button("diag.stop",26,394,w-52,52,tr("停止"),[]{client.cancel.store(true);},true,Style::Danger);
+    else l.button("diag.test",26,394,w-52,52,v.streaming?tr("停止变声后可测速"):tr("一键测速"),
+        []{client.run(Job::Benchmark);},!v.running && !client.probing && v.connection.ready &&
+            !v.connection.busy && !v.connection.passthrough,Style::Primary);
+}
+
 void modal(eui::Ui& ui,const eui::Screen& screen,float scale) {
     const bool close=overlay.panel==Panel::Close, keys=overlay.panel==Panel::Keys;
     const bool about=overlay.panel==Panel::About, preferences=overlay.panel==Panel::Preferences;
     const bool server=overlay.panel==Panel::Server;
     const bool inference=overlay.panel==Panel::Inference;
     const bool embedding=overlay.panel==Panel::Embedder;
-    const float w=inference?700.f:server?664.f:embedding?570.f:about?674.f:close?508.f:keys?646.f:550.f,h=inference?inferenceHeight():server?576.f:embedding?405.f:about?562.f:close?380.f:keys?548.f:preferences?482.f:430.f;
-    const auto title=tr(overlay.guiding()?"第一次变声":inference?"推理设置":server?"服务器与音频设备":preferences?"客户端设置":embedding?"嵌入器覆盖":about?"关于与许可证":close?"关闭 Voice Changer":keys?"全局快捷键":"编辑模型资料");
+    const bool test=overlay.panel==Panel::Diagnostics, effects=overlay.panel==Panel::Effects;
+    const float w=test||effects?610.f:inference?700.f:server?664.f:embedding?570.f:about?674.f:close?508.f:keys?646.f:550.f,h=test?485.f:effects?440.f:inference?inferenceHeight():server?576.f:embedding?405.f:about?562.f:close?380.f:keys?548.f:preferences?482.f:430.f;
+    const auto title=tr(test?"延迟分析":effects?"输出效果":overlay.guiding()?"第一次变声":inference?"推理设置":server?"服务器与音频设备":preferences?"客户端设置":embedding?"嵌入器覆盖":about?"关于与许可证":close?"关闭 Voice Changer":keys?"全局快捷键":"编辑模型资料");
     ui.stack("modal").stackingContext().focusScope().zIndex(50).size(screen.width,screen.height)
         .accessible(eui::AccessibleRole::Dialog,title).onDismiss([]{overlay.dismiss();}).content([&]{
         const Color shade{.03f,.06f,.12f,palette.dark?.65f:.39f};
@@ -262,7 +349,9 @@ void modal(eui::Ui& ui,const eui::Screen& screen,float scale) {
             .shadow(28*scale,9*scale,{.06f,.07f,.18f,.18f}).radius(20*scale).build();
         l.text("modal.title",26,16,w-(server && !client.options.target.remote()?282:94),44,title,21,palette.ink,680);
         iconButton(l,"modal.dismiss",w-58,22,closePath,tr(preferences?"完成":about?"关闭信息窗口":"取消"),[]{overlay.dismiss();});
-        if(server) serverPanel(l,w);
+        if(test) diagnosticsPanel(l,w);
+        else if(effects) effectsPanel(l,w);
+        else if(server) serverPanel(l,w);
         else if(inference) inferencePanel(l,w);
         else if(preferences) preferencesPanel(l,w);
         else if(embedding) embedderPanel(l,w);
