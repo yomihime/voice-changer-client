@@ -1,4 +1,5 @@
 #include "afx.hpp"
+#include "afx_soft.hpp"
 #include <windows.h>
 #include <algorithm>
 #include <array>
@@ -102,10 +103,15 @@ struct Fir {
 }
 void validateAfx(const AfxSettings& s) {
     if ((s.rate!=16000 && s.rate!=48000) || s.strength<1 || s.strength>100 ||
-        s.gpu < -1 || s.gpu>63 || int(s.route)<0 || int(s.route)>2)
+        s.gpu < -1 || s.gpu>63 || int(s.route)<0 || int(s.route)>2 ||
+        int(s.mode)<0 || int(s.mode)>2 ||
+        (s.mode==AfxSettings::Mode::Soft && s.route!=AfxSettings::Route::Input))
         throw std::invalid_argument("Invalid AFX setting");
 }
-bool afxInstalled(const AfxSettings& s) {
+bool afxInstalled(const AfxSettings& options) {
+    auto s=options;
+    s.rate=options.inputRate();
+    s.dereverb=options.useDereverb();
     const auto dir=sdkDir();
     std::error_code ec;
     return !dir.empty() && (s.route==AfxSettings::Route::Output || fs::is_regular_file(dir/model(s),ec))
@@ -163,6 +169,8 @@ struct AfxProcessor::State {
     Fir down,up;
     Frame input{}, output{}, in{}, out{};
     std::array<float,3360> dry{};
+    AfxSettings settings;
+    std::unique_ptr<SoftVoiceFilter> soft;
     float mix=0;
     ~State() {
         if(handle) {
@@ -172,8 +180,12 @@ struct AfxProcessor::State {
             if(pushed) gpu.pop(&prev);
         }
     }
-    void load(const AfxSettings& s) {
+    void load(AfxSettings s) {
         validateAfx(s);
+        settings=s;
+        s.rate=s.inputRate();
+        s.dereverb=s.useDereverb();
+        if(s.mode==AfxSettings::Mode::Soft) soft=std::make_unique<SoftVoiceFilter>();
         const auto dir=sdkDir();
         if(dir.empty() || !fs::is_regular_file(dir/model(s))) throw std::runtime_error("AFX missing");
         search.add(dir);
@@ -201,8 +213,8 @@ struct AfxProcessor::State {
             if(n!=(std::string(k).find("channels")==std::string::npos?length:1u))
                 throw std::runtime_error("AFX incompatible frame format");
         }
-        delay=length==160?1980:3360;
-        mix=s.strength*.01f;
+        delay=length==160?SoftVoiceFilter::delaySamples:3360;
+        mix=s.mixPercent(s.strength)*.01f;
     }
     void frame(float target) {
         if(length==160) {
@@ -223,6 +235,7 @@ struct AfxProcessor::State {
             dry[cursor]=input[i];
             cursor=(cursor+1)%delay;
         }
+        if(soft) soft->process(input,output);
         mix=target;
     }
 };
@@ -243,12 +256,13 @@ void AfxProcessor::flush() {
     for(int i=0;i<16;++i) s.frame(s.mix);
     s.down={}; s.up={}; s.dry.fill(0); s.output.fill(0);
     s.cursor=s.pos=0;
+    if(s.soft) s.soft->reset();
     s.buffered=false;
 }
 void AfxProcessor::process(float* samples,std::size_t count,int strength) {
     auto& s=*state_;
     Gpu::Scope bind(s.gpu);
-    const float target=std::clamp(strength,1,100)*.01f;
+    const float target=std::clamp(s.settings.mixPercent(strength),1,100)*.01f;
     // A non-integral 10 ms block needs one staging frame. Never pad between blocks.
     if(count%480) s.buffered=true;
     if(!s.buffered) {

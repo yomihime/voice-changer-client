@@ -255,15 +255,37 @@ int main() {
             CHECK(d.language==2 && fresh.processing.denoise && fresh.processing.gate==.05f &&
                   fresh.processing.highPassHz==100 && fresh.processing.lowPassHz==10000);
             auto legacy=routeProfile(fresh);
+            auto speech=fresh;
+            speech.effects={true,false,true};
+            const auto wet=readRoutes(routeProfile(speech),{}).effects;
+            CHECK(wet.limiter && !wet.compressor && wet.deEsser);
+            legacy.erase("effects");
+            CHECK(!readRoutes(legacy,speech).effects.limiter);
             CHECK(!fresh.afx.enabled && fresh.afx.rate==16000 && fresh.afx.strength==75);
             auto configured=fresh;
             configured.afx={true,true,48000,86,1,AfxSettings::Route::Both};
             const auto fx=readRoutes(routeProfile(configured),{}).afx;
             CHECK(fx.enabled && fx.dereverb && fx.rate==48000 && fx.strength==86 &&
                   fx.gpu==1 && fx.route==AfxSettings::Route::Both);
+            using Mode=AfxSettings::Mode;
+            CHECK(fresh.afx.mode==Mode::Standard);
+            auto priorAfx=routeProfile(configured);
+            priorAfx["afx"].erase("mode");
+            configured.afx.mode=Mode::Strong;
+            CHECK(readRoutes(priorAfx,configured).afx.mode==Mode::Standard);
+            CHECK(readRoutes(routeProfile(configured),{}).afx.mixPercent(12)==100);
+            configured.afx.mode=Mode::Soft;
+            bool incompatible=false;
+            try { validateAfx(configured.afx); } catch(const std::invalid_argument&) { incompatible=true; }
+            CHECK(incompatible);
+            configured.afx.route=AfxSettings::Route::Input;
+            auto soft=readRoutes(routeProfile(configured),{}).afx;
+            CHECK(soft.mode==Mode::Soft && soft.inputRate()==16000 && !soft.useDereverb());
+            soft.mode=Mode::Standard;
+            CHECK(soft.inputRate()==48000 && soft.useDereverb() && soft.mixPercent(86)==86);
             legacy.erase("afx");
             CHECK(!readRoutes(legacy,configured).afx.enabled);
-            for(auto key:{"rate","strength","gpu","route"}) {
+            for(auto key:{"rate","strength","gpu","route","mode"}) {
                 auto invalid=routeProfile(configured);
                 invalid["afx"][key]=999;
                 bool rejected=false;

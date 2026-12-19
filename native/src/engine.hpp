@@ -28,6 +28,7 @@ struct EngineStats {
 struct PlaybackPolicy {
     enum Profile { standard, localCuda, cpu } profile = standard;
     bool autoClear = true;
+    Effects effects{};
 };
 
 // One per live stream. Requests coalesce while muted. The owner must keep

@@ -81,6 +81,20 @@ def main(exe):
                 assert not dst.exists() and not partial.exists()
             src.write_bytes(good)
             assert server.requests == []
+            speed = run([exe, "benchmark", "--exclusive", "--port", str(server.server_port)], 0)
+            assert speed["blocks"] == 40 and speed["blockMs"] == 200
+            assert 0 < speed["p50Ms"] <= speed["p95Ms"] <= speed["maxMs"]
+            assert len(server.blocks[1]) == 40 and all(any(buf) for buf in server.blocks[1])
+            assert UPDATE not in server.requests and not dst.exists()
+            server.requests.clear()
+            server.blocks = [[], []]
+            server.scenario = "interrupt"
+            failure = run([exe, "benchmark", "--exclusive", "--port", str(server.server_port)], 1)
+            assert "stale_session" in failure["error"] and "p95Ms" not in failure
+            assert len(server.blocks[1]) == 2
+            server.scenario = "ok"
+            server.requests.clear()
+            server.blocks = [[], []]
             report = run(cmd, 0)
             assert report["phase"] == "complete" and report["blocks"] == 5
             assert report["transport"] == "http" and report["linkRtf"] == report["rtf"]

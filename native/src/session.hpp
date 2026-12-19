@@ -35,6 +35,7 @@ struct Options {
     // Optional desktop preset or per-file CLI tuning, applied before warm-up.
     std::function<ServerInfo(BackendClient&,const ServerInfo&)> restore;
     Processing processing;
+    Effects effects;
     AfxSettings afx;
     std::function<int()> liveAfxStrength;
     // Called on the inference and device-management threads respectively.
@@ -44,6 +45,11 @@ struct Options {
     std::function<void(const float*,std::size_t)> recordOutput;
 };
 struct Progress {
+    struct Test {
+        double median=0, p95=0, maximum=0;
+        int late=0;
+        bool complete=false;
+    } test;
     ServerInfo host;
     std::string phase, devices;
     EngineStats engine{};
@@ -73,6 +79,7 @@ using Stop = std::function<bool()>;
 Progress switchIdle(BackendClient&,const Stop&,const Options&,const ServerInfo& previous,
                     int slot,const std::string& backend);
 void convertFile(const Options&, const Stop&, const Notify&);
+void benchmark(const Options&, const Stop&, const Notify&);
 // Supplying control enables live reset and additional queue snapshots while
 // a conversion is in progress. Callbacks are serialized.
 void stream(const Options&, const Stop&, const Notify&, StreamControl* control = nullptr);

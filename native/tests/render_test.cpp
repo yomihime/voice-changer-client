@@ -71,6 +71,42 @@ void snapshot(const std::string& name) {
 }
 void compose(eui::Ui& ui,const eui::Screen& screen) try {
     static unsigned frame=GetEnvironmentVariableW(L"VC_RENDER_SHARED_ONLY",nullptr,0)?382:0;
+    if(GetEnvironmentVariableW(L"VC_RENDER_DIAGNOSTICS",nullptr,0)) {
+        ++frame;
+        if(frame==1) {
+            setLanguage(0);
+            motionEnabled=false;
+            client.live=true;
+            overlay.begin(Panel::Diagnostics);
+        }
+        if(frame==6) {
+            snapshot("latency");
+            auto& h=client.view.connection;
+            h.ready=h.hybridWideWindows=h.tuningAvailable=true;
+            h.modelName="Voice 01";
+            h.device="CUDA";
+            h.backend="hybrid";
+            h.blockFrames=9600;
+            auto& p=client.view.progress;
+            p.blocks=40;
+            p.server={13,.6f,.4f,.07f};
+            p.lastMs=15.6;
+            p.test={15.,18.,21.,0,true};
+            setLanguage(2);
+        }
+        if(frame==12) {
+            snapshot("benchmark");
+            setLanguage(1);
+            overlay.begin(Panel::Effects);
+        }
+        if(frame==18) {
+            snapshot("effects");
+            glfwSetWindowShouldClose(glfwGetCurrentContext(),1);
+        }
+        composeClient(ui,screen);
+        requestUpdate();
+        return;
+    }
     if(GetEnvironmentVariableW(L"VC_RENDER_AFX_ONLY",nullptr,0)) {
         ++frame;
         if(frame==1) {
@@ -111,9 +147,16 @@ void compose(eui::Ui& ui,const eui::Screen& screen) try {
             press("afx.open");
         }
         if(frame==30) press("afx.cancel");
-        if(frame==12) { press("afx.preset.2"); press("afx.route.2"); }
+        if(frame==12) press("afx.mode.1");
+        if(frame==15) {
+            snapshot("afx-soft");
+            if(client.options.afx.mode!=vc::AfxSettings::Mode::Soft || ui.find("afx.mix"))
+                throw std::runtime_error("AFX soft mode not applied");
+            press("afx.mode.2");
+        }
+        if(frame==17) press("afx.route.2");
         if(frame==18) {
-            if(client.options.afx.route!=vc::AfxSettings::Route::Both || client.options.afx.strength!=100)
+            if(client.options.afx.route!=vc::AfxSettings::Route::Both || client.options.afx.mode!=vc::AfxSettings::Mode::Strong || client.options.afx.strength!=75)
                 throw std::runtime_error("AFX route or strength not applied");
             setLanguage(1);
             press("afx.route.1");

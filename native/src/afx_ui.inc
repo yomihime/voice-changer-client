@@ -1,6 +1,8 @@
 void drawAfx(Layout& l,float w,const View& v) {
     using Route=vc::AfxSettings::Route;
+    using Mode=vc::AfxSettings::Mode;
     auto& fx=client.options.afx;
+    const bool soft=fx.mode==Mode::Soft, standard=fx.mode==Mode::Standard;
     const bool input=fx.route!=Route::Output, output=fx.route!=Route::Input;
     const bool both=input && output, idle=!v.running;
     const float side=(w-18)/2, x=side+18;
@@ -22,7 +24,7 @@ void drawAfx(Layout& l,float w,const View& v) {
     const auto stage=client.afxDownload.stage();
     const bool canCancel=stage==Stage::Downloading || stage==Stage::Verifying;
     const bool busy=canCancel || stage==Stage::Cancelling || stage==Stage::Opening;
-    const bool installed=(!input || availability[(fx.dereverb?2:0)+(fx.rate==48000)]) &&
+    const bool installed=(!input || availability[(fx.useDereverb()?2:0)+(fx.inputRate()==48000)]) &&
                          (!output || availability[4]);
     const bool broadcast=endpointName(v,client.options.input,true,false).find("NVIDIA Broadcast")!=std::string::npos;
     l.box("afx.card",0,0,side,420,palette.paper,17,true);
@@ -42,12 +44,12 @@ void drawAfx(Layout& l,float w,const View& v) {
             auto& f=client.options.afx;
             f.route=static_cast<Route>(i);
             if(f.enabled && i!=1) client.options.processing.denoise=false;
-        },idle,active?Style::Primary:Style::Outline,i==2?label+" · "+tr("非常不推荐"):label,active);
+        },idle&&(!soft||i==0),active?Style::Primary:Style::Outline,i==2?label+" · "+tr("非常不推荐"):label,active);
     }
     l.text("afx.route.note",20,201,side-40,28,both?tr("非常不推荐 · 延迟叠加，轻声可能丢失"):
-        input?tr("推荐在变声前处理麦克风噪声"):tr("仅处理变声结果，固定 48 kHz"),14,both?palette.red:palette.muted,550);
+        soft?tr("轻声保护仅用于麦克风输入"):input?tr("推荐在变声前处理麦克风噪声"):tr("仅处理变声结果，固定 48 kHz"),14,both?palette.red:palette.muted,550);
     l.text("afx.route.warn",20,231,side-40,26,broadcast&&input?tr("请避免与 Broadcast 降噪叠加"):
-        both?tr("输出端固定使用 48 kHz"):tr("输入＋输出 · 非常不推荐"),14,broadcast&&input?palette.red:palette.muted);
+        soft?tr("建议关闭噪声门以保留轻声"):both?tr("输出端固定使用 48 kHz"):tr("输入＋输出 · 非常不推荐"),14,broadcast&&input?palette.red:palette.muted);
     l.box("afx.rule",20,268,side-40,1,palette.line);
     // Probe the driver independently of the optional SDK. Never fetch a
     // page or executable on startup, device detection or settings changes.
@@ -101,33 +103,40 @@ void drawAfx(Layout& l,float w,const View& v) {
         },true,Style::Soft);
 
     l.box("afx.params",x,0,side,420,palette.paper,17,true);
-    l.text("afx.strength",x+20,14,side-124,38,tr("降噪强度"),19,palette.ink,650);
-    l.text("afx.value",w-103,14,82,38,std::to_string(fx.strength)+"%",19,palette.accent,650,2);
-    components::SliderStyle style;
-    style.track=palette.line; style.fill=style.knob=palette.accent;
-    components::slider(l.ui,"afx.mix").position(l.left+(x+20)*l.s,l.row(57,32))
-        .size((side-40)*l.s,32*l.s).range(1,100).step(1).value(float(fx.strength)).style(style)
-        .disabled(!idle&&!v.streaming).onChange([](float value){
-            client.afxStrength=client.options.afx.strength=int(std::lround(value));
-            requestUpdate();
-        }).build();
     for(int i=0;i<3;++i) {
-        const int value=50+i*25;
-        l.button("afx.preset."+std::to_string(i),x+20+(cell+6)*i,100,cell,36,
-            i==0?tr("自然"):i==1?tr("均衡"):tr("强力"),[value]{client.afxStrength=client.options.afx.strength=value;},
-            idle||v.streaming,fx.strength==value?Style::Soft:Style::Outline);
+        const bool chosen=i==int(fx.mode);
+        const auto name=i==0?tr("标准"):i==1?tr("轻声保护"):tr("强力降噪");
+        l.button("afx.mode."+std::to_string(i),x+20+(cell+6)*i,17,cell,39,name,[i]{
+            client.options.afx.mode=static_cast<Mode>(i);
+        },idle&&(i!=1||!output),chosen?Style::Primary:Style::Outline,
+          i==1&&output?tr("轻声保护仅用于麦克风输入"):name,chosen);
+    }
+    if(standard) {
+        l.text("afx.strength",x+20,66,side-124,32,tr("降噪强度"),16,palette.ink,600);
+        l.text("afx.value",w-103,66,82,32,std::to_string(fx.strength)+"%",17,palette.accent,650,2);
+        components::SliderStyle style;
+        style.track=palette.line; style.fill=style.knob=palette.accent;
+        components::slider(l.ui,"afx.mix").position(l.left+(x+20)*l.s,l.row(101,32))
+            .size((side-40)*l.s,32*l.s).range(1,100).step(1).value(float(fx.strength)).style(style)
+            .disabled(!idle&&!v.streaming).onChange([](float value){
+                client.afxStrength=client.options.afx.strength=int(std::lround(value));
+                requestUpdate();
+            }).build();
+    } else {
+        l.text("afx.strategy",x+20,68,side-40,32,soft?tr("分频自适应"):tr("降噪强度")+"   100%",16,palette.ink,600);
+        l.text("afx.explain",x+20,102,side-40,30,soft?tr("保留耳语、气声和呼吸声"):tr("优先压低杂音，轻声可能变弱"),14,palette.muted);
     }
     auto row=[&](std::string id,float y,std::string label,std::string text,Action fn,bool available) {
         l.text(id+".title",x+20,y,111,38,label,15,palette.ink,500);
         l.button(id,x+130,y,side-150,38,text,fn,available&&idle,Style::Outline);
     };
-    row("afx.rate",154,tr("输入模式"),!input?"—":fx.rate==16000?tr("低延迟 · 16 kHz"):tr("全频 · 48 kHz"),[]{
+    row("afx.rate",154,tr("输入模式"),!input?"—":fx.inputRate()==16000?tr("低延迟 · 16 kHz"):tr("全频 · 48 kHz"),[]{
         menuChoice({tr("低延迟 · 16 kHz"),tr("全频 · 48 kHz")},client.options.afx.rate==16000?0:1,
             [](int i){client.options.afx.rate=i?48000:16000;});
-    },input);
-    row("afx.room",206,tr("输入去混响"),!input?"—":fx.dereverb?tr("开启"):tr("关闭"),[]{
+    },input&&!soft);
+    row("afx.room",206,tr("输入去混响"),!input?"—":fx.useDereverb()?tr("开启"):tr("关闭"),[]{
         auto& room=client.options.afx.dereverb;room=!room;
-    },input);
+    },input&&!soft);
     row("afx.gpu",258,"GPU",scan.valid()?tr("正在查找设备"):fx.gpu<0?tr("自动"):"GPU "+std::to_string(fx.gpu),[]{
         std::vector<std::string> names{tr("自动")};
         for(const auto& device:devices)
@@ -136,11 +145,11 @@ void drawAfx(Layout& l,float w,const View& v) {
     },!busy && !scan.valid() && (!devices.empty() || fx.gpu>=0));
     const auto& p=v.progress;
     const bool active=v.streaming && p.phase=="running" && p.afxDelayMs>0;
-    const double expected=(input?(fx.rate==16000?41.25:70):0)+(output?70:0);
+    const double expected=(input?(fx.inputRate()==16000?41.25:70):0)+(output?70:0);
     l.box("afx.readout",x+20,315,side-40,85,palette.tint,12);
     char value[64];
     std::snprintf(value,sizeof value,"%.2f ms",active?p.afxDelayMs:expected);
     l.text("afx.latency",x+35,324,side-70,30,tr("预计附加延迟")+"   "+value,16,palette.accent,600);
     std::snprintf(value,sizeof value,"%.2f ms",p.afxBlockMs);
-    l.text("afx.cost",x+35,358,side-70,28,active?tr("上个分块耗时")+"   "+value:tr("变声中可实时调整强度"),14,palette.muted);
+    l.text("afx.cost",x+35,358,side-70,28,active?tr("上个分块耗时")+"   "+value:output?tr("轻声保护仅用于麦克风输入"):standard?tr("变声中可实时调整强度"):tr("停止变声后可切换模式"),14,palette.muted);
 }

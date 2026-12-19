@@ -142,6 +142,7 @@ std::optional<ServerInfo> changeLive(BackendClient& client, const Stop& stop, co
 PlaybackPolicy playbackPolicy(const Options& o, const ServerInfo& host) {
     PlaybackPolicy policy;
     policy.autoClear = o.autoClear;
+    policy.effects = o.effects;
     if (host.backend == "hybrid") {
         if (host.device == "CPU") policy.profile = PlaybackPolicy::cpu;
         else if (host.device == "CUDA" && !o.shared && !o.target.remote())
@@ -218,8 +219,80 @@ Progress switchIdle(BackendClient& client,const Stop& stop,const Options& option
     return p;
 }
 
+static void verifyRun(BackendClient& client, Progress& p, const Stop& stop) {
+    if (p.host.backend == "hybrid" || p.host.shared) {
+        // A failed inference may be returned as silence. Inspect the Worker's
+        // cumulative counter while we still hold the writer, before publishing.
+        const auto end = client.probe();
+        const std::string engine = p.host.backend=="hybrid"?"Hybrid":p.host.backend=="official"?"Official":"Legacy";
+        if (end.instance != p.host.instance || end.generation != p.host.generation
+            || end.backend != p.host.backend || end.slot != p.host.slot
+            || !end.inference.sameExecution(p.host.inference)
+            || end.modelInstance != p.host.modelInstance || !end.inferenceFailures
+            || end.inferenceEpoch != p.host.inferenceEpoch)
+            throw std::runtime_error(engine + " inference metrics changed or unavailable");
+        if (end.inferenceFailures != p.host.inferenceFailures || end.hostFailures != p.host.hostFailures || !end.ready)
+            throw std::runtime_error(engine + " inference failed during conversion");
+        p.host.stageMs = end.stageMs;
+        ensureRunning(stop);
+    }
+}
+
+void benchmark(const Options& o, const Stop& stop, const Notify& report) {
+    std::optional<Writer> writer;
+    if (!o.shared) writer.emplace(o.port);
+    BackendClient client(o.port, stop, o.target);
+    Progress p;
+    // Never select a model or persist a preset on the exclusive Worker.
+    p.host = o.shared ? client.acquireShared(o.sharedSlot,
+        o.sharedPreview ? &*o.sharedPreview : nullptr,o.profile,o.runtime) : client.probe();
+    if (p.host.backend=="hybrid" && !p.host.inferenceFailures)
+        throw std::runtime_error("Hybrid inference metrics unavailable");
+    p.phase="warming";
+    report(p);
+    warm(client,stop,p.host);
+    p.transport=client.binaryAudio()?"pcm-v1":"http";
+    p.phase="running";
+    std::vector<float> tone(p.host.blockFrames);
+    std::vector<double> ms;
+    double phase=0;
+    bool audible=false;
+    constexpr int count=40;
+    p.totalFrames=count*tone.size();
+    for (int i=0;i<count;++i) {
+        ensureRunning(stop);
+        for (float& x:tone) {
+            const double t=double(p.inputFrames++)/48000;
+            phase+=6.283185307*(183+38*std::sin(t*5))/48000;
+            x=float((.17+.06*std::sin(t*9))*(std::sin(phase)+.35*std::sin(2*phase)));
+        }
+        send(client,tone,p);
+        audible |= p.peak>0;
+        ms.push_back(p.lastMs);
+        if (p.linkRtf>1) ++p.test.late;
+        report(p);
+        // Limit offered load to one real-time session, including on shared servers.
+        const auto due=Clock::now()+std::chrono::duration<double,std::milli>(tone.size()/48.-p.lastMs);
+        while (i+1<count && Clock::now()<due) {
+            ensureRunning(stop);
+            std::this_thread::sleep_for(1ms);
+        }
+    }
+    ensureRunning(stop);
+    verifyRun(client,p,stop);
+    if (!audible) throw std::runtime_error("No converted signal");
+    std::sort(ms.begin(),ms.end());
+    p.test.median=(ms[count/2-1]+ms[count/2])*.5;
+    p.test.p95=ms[(count*95+99)/100-1];
+    p.test.maximum=ms.back();
+    p.test.complete=true;
+    p.phase="probed";
+    report(p);
+}
+
 void convertFile(const Options& o, const Stop& stop, const Notify& report) {
     InputProcessor dsp(o.processing);
+    OutputProcessor effects(o.effects);
     std::optional<Writer> writer;
     if (!o.shared) writer.emplace(o.port);
     Wav wav(o.source, o.destination);
@@ -249,26 +322,12 @@ void convertFile(const Options& o, const Stop& stop, const Notify& report) {
         p.dsp = dsp.stats();
         auto result = send(client, samples, p);
         ensureRunning(stop);
+        for (auto& x : result) x = effects.sample(x);
         wav.append(result.data(), result.size());
         report(p);
     }
     ensureRunning(stop);
-    if (p.host.backend == "hybrid" || p.host.shared) {
-        // A failed inference may be returned as silence. Inspect the Worker's
-        // cumulative counter while we still hold the writer, before publishing.
-        const auto end = client.probe();
-        const std::string engine = p.host.backend=="hybrid"?"Hybrid":p.host.backend=="official"?"Official":"Legacy";
-        if (end.instance != p.host.instance || end.generation != p.host.generation
-            || end.backend != p.host.backend || end.slot != p.host.slot
-            || !end.inference.sameExecution(p.host.inference)
-            || end.modelInstance != p.host.modelInstance || !end.inferenceFailures
-            || end.inferenceEpoch != p.host.inferenceEpoch)
-            throw std::runtime_error(engine + " inference metrics changed or unavailable");
-        if (end.inferenceFailures != p.host.inferenceFailures || end.hostFailures != p.host.hostFailures || !end.ready)
-            throw std::runtime_error(engine + " inference failed during file conversion");
-        p.host.stageMs = end.stageMs;
-        ensureRunning(stop);
-    }
+    verifyRun(client,p,stop);
     wav.commit();
     p.phase = "complete";
     report(p);

@@ -152,7 +152,7 @@ public:
     }
 
     size_t read(const Fifo::View& source, float* out, size_t frames,
-                float gain, size_t batch, size_t margin, size_t& written) noexcept {
+                float gain, size_t batch, size_t margin, size_t& written, OutputProcessor& fx) noexcept {
         constexpr double maxPpm = 500;
         constexpr double slewPerSecond = 50;
         const double seconds = static_cast<double>(frames) / sampleRate;
@@ -173,7 +173,7 @@ public:
             if (index + 1 == source.count && pos > index) break;
             const float a = source[index];
             const float b = index + 1 < source.count ? source[index + 1] : a;
-            out[written] = scale(a + (b - a) * static_cast<float>(pos - index), gain);
+            out[written] = fx.sample((a + (b - a) * static_cast<float>(pos - index)) * gain);
             pos += ratio;
         }
         if (written < frames) return source.count;
@@ -193,6 +193,7 @@ class Output {
     size_t startup_;
     size_t stable_ = 0, measured_ = 0, minimum_ = 0, late_ = 0;
     DriftResampler drift_;
+    OutputProcessor fx_;
     std::atomic<size_t> quiet_{0};
     std::atomic<uint64_t> trimThrough_{0};
 
@@ -211,11 +212,13 @@ public:
                    std::clamp(batch / 2, jitter,
                               policy.profile == PlaybackPolicy::localCuda ? jitter * 3 / 2 : jitter * 3)),
           startup_(initial_),
+          fx_(batch ? policy.effects : Effects{}),
           queue(limit_ ? 3 * sampleRate + batch : 3 * batch + 4 * jitter), margin(initial_) {}
 
     double ppm() const noexcept { return drift_.ppm(); }
 
     void restart() noexcept {
+        fx_.reset();
         quiet_.store(0);
         startup_ = initial_;
         margin.store(initial_);
@@ -332,7 +335,7 @@ private:
         if (recover_) recoverSilence(view, reserve);
         size_t written;
         const auto consumed = drift_.read(view, out, frames, gain.load(std::memory_order_relaxed),
-                                          batch_ ? batch_ : frames, reserve, written);
+                                          batch_ ? batch_ : frames, reserve, written, fx_);
         queue.consume(view, consumed);
         if (written < frames) {
             std::fill(out + written, out + frames, 0.f);

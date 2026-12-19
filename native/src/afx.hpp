@@ -10,6 +10,11 @@ struct AfxSettings {
     enum class Route { Input, Output, Both };
     int rate = 16000, strength = 75, gpu = -1;
     Route route = Route::Input;
+    enum class Mode { Standard, Soft, Strong };
+    Mode mode = Mode::Standard;
+    int inputRate() const { return mode==Mode::Soft ? 16000 : rate; }
+    bool useDereverb() const { return mode!=Mode::Soft && dereverb; }
+    int mixPercent(int live) const { return mode==Mode::Standard ? live : 100; }
 };
 void validateAfx(const AfxSettings&);
 bool afxInstalled(const AfxSettings&);

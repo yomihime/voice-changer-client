@@ -114,6 +114,7 @@ Chunk units are 128 frames. Hybrid 15..375 (step 15 on 1.9+, 45 or 75 on older s
 Import and static INT8 quantization require a free target slot. Select it separately.
 Calibration: 3-30 s PCM16 WAV, mono or stereo, 16-96 kHz, up to 16 MiB.
   vc-native convert --in input.wav --out new.wav --exclusive [--port 18888]
+  vc-native benchmark (--exclusive | --shared) [--port 18888]
   vc-native convert --in input.wav --out new.wav --shared [--slot N] [--port 18888]
                     [--pitch -3] [--speaker 0] [--index-rate 0.4] [--protect 0.25] [--volume-mode rms|sqrt|off] [--rms-mix 0.5] [--rmvpe-threshold 0.03]
 Local shared conversions: see probe for capacity (1..5). The block size is fixed.
@@ -123,7 +124,7 @@ Legacy and Official CUDA: current PyTorch slot only, RMVPE, 48 kHz I/O. Official
 Tuning applies to this conversion only. Speaker and RMS mix require Hybrid.
   vc-native devices
   vc-native live --input ID --output ID --exclusive [--monitor ID] [--dry]
-                 [--afx input|output|both] [--afx-rate 16000|48000] [--afx-strength 1..100]
+                 [--afx input|output|both] [--afx-mode standard|soft|strong] [--afx-rate 16000|48000] [--afx-strength 1..100]
                  [--afx-gpu N] [--afx-dereverb] (both strongly discouraged)
                  [--seconds 60] [--port 18888] [--limit-ms 600] [--no-auto]
 For live, replace --exclusive with --shared [--slot N] and optional shared tuning.
@@ -151,8 +152,9 @@ int wmain(int argc, wchar_t** argv) try {
     const auto mode = arg(1);
     vc::Options o;
     std::set<std::string> allowed;
-    if (mode == "live") allowed = {"--afx","--afx-rate","--afx-strength","--afx-gpu","--afx-dereverb","--input","--output","--monitor","--seconds","--dry","--port","--exclusive","--shared","--slot","--no-auto","--limit-ms"};
+    if (mode == "live") allowed = {"--afx","--afx-mode","--afx-rate","--afx-strength","--afx-gpu","--afx-dereverb","--input","--output","--monitor","--seconds","--dry","--port","--exclusive","--shared","--slot","--no-auto","--limit-ms"};
     else if (mode == "convert") allowed = {"--in","--out","--exclusive","--shared","--slot","--port"};
+    else if (mode == "benchmark") allowed = {"--exclusive","--shared","--port"};
     else if (mode == "probe") allowed = {"--port"};
     else if (mode == "import") allowed = {"--model","--target","--port","--exclusive"};
     else if (mode == "quantize") allowed = {"--source","--target","--calibration","--port","--exclusive"};
@@ -329,7 +331,13 @@ int wmain(int argc, wchar_t** argv) try {
             {"autoResets",p.autoResets},{"resets",p.resets},{"resetDiscarded",p.resetDiscarded},
             {"queuedFrames",{e.inputQueued,e.mainQueued,e.monitorQueued}}});
     };
-    if (mode == "convert") {
+    if (mode == "benchmark") {
+        vc::benchmark(o,stop,[](const vc::Progress& p) {
+            if(p.test.complete) emit({{"blocks",p.blocks},{"blockMs",p.host.blockFrames/48.},
+                {"p50Ms",p.test.median},{"p95Ms",p.test.p95},{"maxMs",p.test.maximum},
+                {"late",p.test.late},{"transport",p.transport}});
+        });
+    } else if (mode == "convert") {
         if (!args.count("--in") || !args.count("--out")) throw std::invalid_argument("Specify --in and --out");
         o.source = fs::u8path(args["--in"]);
         o.destination = fs::u8path(args["--out"]);
@@ -348,8 +356,19 @@ int wmain(int argc, wchar_t** argv) try {
             o.afx.dereverb=args.count("--afx-dereverb")!=0;
             if (o.afx.route==Route::Output && (o.afx.dereverb || args.count("--afx-rate")))
                 throw std::invalid_argument("AFX output uses full-band denoising only");
+            using Mode=vc::AfxSettings::Mode;
+            if (args.count("--afx-mode")) {
+                const auto& name=args.at("--afx-mode");
+                if (name=="soft") o.afx.mode=Mode::Soft;
+                else if (name=="strong") o.afx.mode=Mode::Strong;
+                else if (name!="standard") throw std::invalid_argument("Unknown AFX mode");
+            }
+            if (o.afx.mode==Mode::Soft && (o.afx.route!=Route::Input || o.afx.dereverb || o.afx.rate!=16000))
+                throw std::invalid_argument("Soft AFX requires input only, 16000 Hz and no dereverb");
+            if (o.afx.mode!=Mode::Standard && args.count("--afx-strength"))
+                throw std::invalid_argument("--afx-strength requires standard mode");
             vc::validateAfx(o.afx);
-        } else if (args.count("--afx-strength") || args.count("--afx-rate") ||
+        } else if (args.count("--afx-mode") || args.count("--afx-strength") || args.count("--afx-rate") ||
                    args.count("--afx-gpu") || args.count("--afx-dereverb"))
             throw std::invalid_argument("Specify --afx input, output or both");
         o.input = args["--input"];

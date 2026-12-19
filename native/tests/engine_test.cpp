@@ -194,6 +194,48 @@ void inputAndReset() {
     CHECK(dest[0] == 0 && dest[1] == 1 && dest[2] == -1 && dest[3] == source[3] / 2);
 }
 
+void effects() {
+    vc::OutputProcessor limiter({true,false,false}), comp({false,true,false}), de({false,false,true});
+    for (float x : {0.f,1.f/32768,-.1f,.8f}) CHECK(limiter.sample(x)==x);
+    CHECK(limiter.sample(10)<.98f && limiter.sample(-10)>-.98f);
+    CHECK(limiter.sample(1)<limiter.sample(10));
+    for(int i=0;i<4800;++i) {
+        comp.sample(.8f);
+        de.sample(i%2?.6f:-.6f);
+    }
+    CHECK(comp.sample(.8f)<.5f && std::abs(de.sample(-.6f))<.5f);
+    de.reset();
+    CHECK(de.sample(1.f/32768)==1.f/32768);
+    for (bool dry:{false,true}) {
+        vc::StreamControl control;
+        vc::PlaybackPolicy policy;
+        policy.effects.limiter=true;
+        AudioEngine engine(960,true,dry,control,28800,{},policy);
+        engine.setGains(1,10,10);
+        Buffer in(960,.9f), out(960);
+        engine.capture(in.data(),960);
+        CHECK(engine.take(out.data()));
+        engine.publish(in.data(),960);
+        for(bool ear:{false,true}) {
+            engine.render(ear,out.data(),960);
+            engine.render(ear,out.data(),960);
+            CHECK(uniform(out,dry && ear?1.f:limiter.sample(9.f)));
+        }
+        control.requestReset();
+        engine.reconfigure(960,28800,true,policy);
+        engine.resume();
+        engine.capture(in.data(),960);
+        engine.render(false,out.data(),960);
+        engine.render(false,out.data(),960);
+        CHECK(uniform(out,1.f)); // Direct main output bypasses the wet limiter.
+    }
+    vc::OutputProcessor talk({true,true,true});
+    for (int i=0;i<4800;++i) talk.sample(i%2?9.f:-9.f);
+    for (int i=0;i<48000;++i) talk.sample(0);
+    CHECK(talk.sample(0)==0);
+    CHECK(talk.sample(1.f/32768)==1.f/32768);
+}
+
 void boostedGains() {
     for (bool dry : {false, true}) {
         AudioEngine engine(960, true, dry);
@@ -743,6 +785,7 @@ int main() {
         suppressionAndContinuity();
         inputAndReset();
         boostedGains();
+        effects();
         routesAndRecovery();
         monitorReconnect();
         pendingSharedSwitch();
