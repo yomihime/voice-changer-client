@@ -52,6 +52,8 @@ void serverPanel(Layout& l,float w) {
             if(client.options.target.remote()) return;
             showCenter(overlay.server==desktop::Peer::Ready?L"open":L"download");
         },!centerLaunch.active(),Style::Soft);
+        if(opening==L"open" || opening==L"download")
+            l.waiting("server.opening",w-241,61,166,palette.accent);
     }
     const bool linked=!h.instance.empty();
     const bool busy=v.running || client.probing;

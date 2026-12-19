@@ -67,7 +67,7 @@ public:
 
     void capture(const float* input, std::size_t frames) noexcept;
     bool take(float* block) noexcept; // Exactly blockFrames, or false with block untouched.
-    void publish(const float* converted, std::size_t frames) noexcept;
+    void publish(const float* converted, std::size_t frames, double roundtripMs = 0) noexcept;
     void render(bool monitor, float* output, std::size_t frames) noexcept;
     // After closing the monitor, suspend its producer until the next render
     // can discard the old queue. Capture and main playback remain live.

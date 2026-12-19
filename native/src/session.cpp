@@ -553,7 +553,7 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
                     std::chrono::duration<double, std::milli>(Clock::now()-startFx).count();
                 p.afxDelayMs = (afx ? afx->delayMs() : 0) + post->delayMs();
             }
-            engine.publish(changed.data(), changed.size());
+            engine.publish(changed.data(), changed.size(), (afx || post) ? 0 : p.lastMs);
             notify(true);
         }
     });

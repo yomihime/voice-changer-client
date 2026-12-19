@@ -1,4 +1,25 @@
-# 来源、许可与修改
+# Voice Changer Client · ライセンスと出典
+
+[MIT License](LICENSE) · [日本語](README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md)
+
+## Windows Client
+
+VCClient を基に yomihime が独自に保守するクライアントです。Windows 版は C++ と EUI-NEO を使用します。「製品情報」のライセンス画面と、配布 ZIP の `licenses/VoiceChangerNative/` で、プロジェクトと同梱ライブラリのライセンスを確認できます。
+
+The Windows ZIP includes the project license and `THIRD-PARTY-NOTICES.txt`.
+The latter covers EUI-NEO, GLFW, miniaudio, nlohmann/json and supporting
+libraries. The optional NVIDIA Audio Effects installer and its models are
+obtained separately from NVIDIA. Voice models have their own terms.
+
+Portions of this software are copyright © 1996–2024 The FreeType Project
+(www.freetype.org). All rights reserved.
+
+- [FreeType 2.13.3 license](native/licenses/FTL.txt)
+- [glad 0.1.34 license](native/licenses/glad.txt)
+
+Windows 版的 MIT 许可和第三方声明随 ZIP 提供，也可以在客户端「关于与许可证」中查看。单独安装的运行时、模型和素材各自适用其提供方的条款。
+
+## Web UI の出典 / Web UI provenance
 
 本仓库基于 w-okada/voice-changer 的 `vcclient_win_cuda_2.1.4-alpha.zip`，
 实际页面入口为 `dist/main/web_front/index.html`。
@@ -9,18 +30,9 @@
 参考 CSS 来自 `index-GtP8_cVt.css`，ponyfill 和 public 资源来自同一发布包。
 参考文件以 SHA-256 校验，不参与构建。
 
-本仓库将恢复代码按声明依赖拆到 `src/`，把可确认的业务变量改为语义名称，
-并保留来源映射与重命名清单。第三方运行库集中在 `src/vendor/recovered-runtime.js`。
-`recovered/app.js` 仅作兼容入口；`recovered/app.css` 与 ponyfill 仍用于运行。
-ponyfill 的主模块引用已指向 vendor，浏览器平台适配在 `src/platform/`，
-连接提示和样式覆盖也由本仓库维护。未迁移旧桌面壳；`src-tauri/` 是本仓库新增的
-Tauri 2 试验性桌面入口，其依赖版本记录于 Cargo.lock。
+恢复和修改后的 Web UI 保留在 `src/`、`recovered/` 和 `src-tauri/`。相关清单用于说明该版本的来源。
 
 保留上游版权注释、根目录 LICENSE、`public/licenses-js.json`、
 `public/licenses-py.json` 及 `public/assets/licenses/`；这些清单是发布包的来源记录，
 不表示本仓库重新分发了其中全部组件。原发布包的 JVNV 样例音频（CC BY-SA 4.0）
 不随本仓库分发，署名与说明保留于 `public/assets/voices/JVNV/`。
-模型、个人录音、原生 EXE 和 Python 推理程序不属于本仓库。
-
-更早的二进制分析记录保留在
-[服务端仓库的 reverse_engineering/v214_native_client](https://github.com/yomihime/voice-changer/tree/8794a93889a889c358b715e4ae702a70a4d96bcd/reverse_engineering/v214_native_client)。

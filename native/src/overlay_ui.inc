@@ -452,17 +452,18 @@ void dropdown(eui::Ui& ui,const eui::Screen& screen,float s) {
 
 void drawOverlays(eui::Ui& ui,const eui::Screen& screen,float scale) {
     if(scale<=0) return;
+    // Fade the full-screen hit shield in place so the top edge never becomes clickable.
     const int dialog=static_cast<int>(overlay.panel);
     if(overlay.panel!=Panel::None) {
         const auto first=ui.roots().size();
         modal(ui,screen,scale);
-        motion.enter(ui,first,motion.dialog!=dialog,motion.dialogPending,6*scale,.16f);
+        motion.enter(ui,first,motion.dialog!=dialog,motion.dialogPending,0,.19f);
     }
     motion.dialog=dialog;
     if(overlay.menu.open()) {
         const auto first=ui.roots().size();
         dropdown(ui,screen,scale);
-        motion.enter(ui,first,!motion.menu,motion.menuPending,-4*scale,.11f);
+        motion.enter(ui,first,!motion.menu,motion.menuPending,0,.14f);
     }
     motion.menu=overlay.menu.open();
 }

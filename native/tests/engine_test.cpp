@@ -558,6 +558,58 @@ void cpuJitterReserve() {
     }
 }
 
+void shortLocalLatency() {
+    for (int batch : {1920, 3840, 9600}) for (int rtt : {0, 12, 220}) {
+        for (auto route : {vc::PlaybackPolicy::localCuda, vc::PlaybackPolicy::standard}) {
+            vc::StreamControl control;
+            AudioEngine engine(batch, true, false, control, 48000, {}, {route, true});
+            Buffer packet(batch, .25f), out(480);
+            engine.publish(packet.data(), packet.size(), rtt);
+            int delay = std::min(batch / 2, route == vc::PlaybackPolicy::localCuda ? 1440 : 2880);
+            if (route == vc::PlaybackPolicy::localCuda && rtt == 12 && batch <= 3840)
+                delay -= batch == 1920 ? 240 : 480;
+            for (int t = 0; t <= delay; t += 480) for (bool monitor : {false, true}) {
+                engine.render(monitor, out.data(), out.size());
+                CHECK(t + 480 > delay ? out.back() > .1f : out.back() == 0);
+            }
+            const auto stats = engine.stats();
+            CHECK(stats.mainMargin == delay && stats.monitorMargin == delay);
+            CHECK(!stats.mainUnderruns && !stats.monitorUnderruns);
+        }
+    }
+}
+
+void shortPauseRecovery() {
+    constexpr int batch = 1920, period = 480;
+    for (bool automatic : {false, true}) {
+        vc::StreamControl control;
+        AudioEngine engine(batch, true, false, control, 48000, {},
+                           {vc::PlaybackPolicy::localCuda, automatic});
+        Buffer packet(batch), out(period);
+        int seq = 0, due = 2;
+        bool resumed[2] = {};
+        for (int tick = 0; tick < 850; ++tick) {
+            if (tick == due) {
+                std::fill(packet.begin(), packet.end(), seq < 100 ? .25f : seq < 160 ? 0.f : -.25f);
+                engine.publish(packet.data(), packet.size(), 12);
+                ++seq;
+                // A 70 ms stall followed by a short burst of late packets.
+                due = std::max(due + 1, seq * 4 + 2 + (seq == 12 ? 7 : 0));
+            }
+            for (int sink : {0, 1}) {
+                engine.render(sink != 0, out.data(), period);
+                if (out.back() < -.1f) resumed[sink] = true;
+            }
+            if (tick < 420) CHECK(!engine.stats().mainTrimmed && !engine.stats().monitorTrimmed);
+        }
+        const auto stats = engine.stats();
+        CHECK(resumed[0] && resumed[1]);
+        CHECK(stats.mainUnderruns == 1 && stats.monitorUnderruns == 1);
+        for (auto trimmed : {stats.mainTrimmed, stats.monitorTrimmed})
+            CHECK(automatic ? trimmed > 0 && trimmed <= 90 * 48 : !trimmed);
+    }
+}
+
 void wetLatency() {
     // 200 ms blocks, 20 ms replies except for one additional 300 ms stall.
     // The worker catches up in order. Neither sink exceeds the 1 s limit.
@@ -798,6 +850,8 @@ int main() {
         drift(vc::PlaybackPolicy::localCuda, 18 * 48);
         jitterAndLongBlocks();
         cpuJitterReserve();
+        shortLocalLatency();
+        shortPauseRecovery();
         wetLatency();
         fastSilentReplies();
         stallBeforePause();

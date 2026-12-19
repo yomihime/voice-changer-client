@@ -22,7 +22,9 @@ LAN からは登録済みの声を選べます。追加・編集・削除は Ser
 
 **Hybrid 1.16+ と対応する Server** では、「推論設定」でランタイムを選べます。「自動」なら、対応する NVIDIA GPU で標準の RVC v2 PTH を使うときに PyTorch を優先します。別の方式を試すときは、画面上部の使用中の設定も見てみてね。
 
-**Hybrid 1.18.0-rc.1**　Hybrid の RVC では、40 ms や 80 ms のブロックでもクロスフェードを 85 ms に保てます。
+ゲームをしながらなら 200 ms から。音が途切れなければ 160 ms、120 ms と短くしてみてね。
+
+Hybrid の RVC では、40 ms や 80 ms のブロックでもクロスフェードを 85 ms に保てます。
 
 - 普段は「高品質」から。音が途切れたら「バランス」を試します。Beatrice の設定は別に保存されます。
 - 友達と使うときは、変声を止めて「専用」から「共有」へ。対応する RVC の設定なら、それぞれの声や音の高さを選べます。
@@ -41,3 +43,5 @@ LAN からは登録済みの声を選べます。追加・編集・削除は Ser
 Web UI は w-okada 氏の VCClient 2.1.4-alpha 配布物から復元・変更したコードです。原作者の TypeScript / TSX ソースとは異なります。出典、変更と第三者ライセンスは [NOTICE](NOTICE.md)、C++ 版の依存関係は [ビルドガイド](native/reference.md#ビルドと検証) を確認してください。
 
 [困ったとき](https://github.com/yomihime/voice-changer/blob/master/docs/faq.md) · [配布物の選び方](https://github.com/yomihime/voice-changer/blob/master/docs/desktop-updates.md)
+
+[使い方](https://github.com/yomihime/voice-changer/blob/master/docs/README.md) · [声の通り道](https://github.com/yomihime/voice-changer/blob/master/docs/architecture.md)

@@ -190,6 +190,9 @@ class Output {
     const size_t limit_;
     const bool recover_;
     const size_t initial_;
+    const bool shortLocal_;
+    bool firstPacket_ = true; // producer only, reset with endpoints quiescent
+    std::atomic<size_t> credit_{0};
     size_t startup_;
     size_t stable_ = 0, measured_ = 0, minimum_ = 0, late_ = 0;
     DriftResampler drift_;
@@ -211,11 +214,28 @@ public:
           initial_(batch && policy.profile == PlaybackPolicy::cpu ? maxJitter :
                    std::clamp(batch / 2, jitter,
                               policy.profile == PlaybackPolicy::localCuda ? jitter * 3 / 2 : jitter * 3)),
+          shortLocal_(policy.profile == PlaybackPolicy::localCuda &&
+                      batch >= sampleRate / 25 && batch <= sampleRate * 80 / 1000),
           startup_(initial_),
           fx_(batch ? policy.effects : Effects{}),
           queue(limit_ ? 3 * sampleRate + batch : 3 * batch + 4 * jitter), margin(initial_) {}
 
     double ppm() const noexcept { return drift_.ppm(); }
+
+    void publish(const float* samples, size_t frames, double roundtripMs) noexcept {
+        if (shortLocal_ && firstPacket_ && frames) {
+            firstPacket_ = false;
+            // The first conversion already covered part of the wait for the
+            // next packet. Fast silent replies must keep the full cushion.
+            // Retain at least 15 ms on 40 ms blocks: one 10 ms callback
+            // alone has no slack for clock drift or a late capture period.
+            if (roundtripMs > 0 && roundtripMs < batch_ / 96.) {
+                const auto cap = std::min(jitter / 2, batch_ / 8);
+                credit_.store(std::min(cap, static_cast<size_t>(roundtripMs * 48)));
+            }
+        }
+        queue.push(samples, frames, 1);
+    }
 
     void restart() noexcept {
         fx_.reset();
@@ -227,6 +247,8 @@ public:
     }
 
     void reset(bool clearCounters) noexcept {
+        firstPacket_ = true;
+        credit_.store(0);
         trimThrough_.store(0);
         queue.reset(clearCounters);
         if (clearCounters) {
@@ -262,7 +284,11 @@ private:
         // the full jitter budget again on the next consonant. Leave such
         // variations alone. Hold a sustained excess until the next pause.
         const auto depth = std::min(minimum_, view.count);
-        const bool excess = late_ && depth > reserve + maxJitter;
+        // A 40 ms stream can lose an entire block and still never cross the
+        // CPU's 100 ms threshold. Require a full extra 20 ms beyond the raised
+        // reserve for local short blocks. Only reclaim inserted silence below.
+        const auto guard = shortLocal_ ? jitter : maxJitter;
+        const bool excess = late_ && depth > reserve + guard;
         if (!excess) measured_ = 0;
         // Snapshot first. Even if another packet arrives after silentTail(),
         // the reader can only skip frames from this already silent view.
@@ -324,6 +350,12 @@ private:
                 if (late_) late_ = std::min(limit_, late_ + frames);
                 std::fill_n(out, frames, 0.f);
                 return;
+            }
+            if (shortLocal_ && !view.start && startup_ == initial_) {
+                const auto credit = credit_.exchange(0);
+                startup_ -= credit;
+                reserve -= credit;
+                margin.store(reserve, std::memory_order_relaxed);
             }
             const size_t silence = std::min(startup_, frames);
             std::fill_n(out, silence, 0.f);
@@ -426,13 +458,13 @@ bool AudioEngine::take(float* block) noexcept {
     return true;
 }
 
-void AudioEngine::publish(const float* converted, size_t frames) noexcept {
+void AudioEngine::publish(const float* converted, size_t frames, double roundtripMs) noexcept {
     auto& s = *state_;
     if (control_ && control_->pending()) return;
     if (captureOnly_.load()) captureOnly_.store(false);
-    if (!s.passthrough) s.main.queue.push(converted, frames, 1);
+    if (!s.passthrough) s.main.publish(converted, frames, roundtripMs);
     if (s.monitorEnabled && !s.dry) {
-        if (monitorWriters_.enter()) s.monitor.queue.push(converted, frames, 1);
+        if (monitorWriters_.enter()) s.monitor.publish(converted, frames, roundtripMs);
         monitorWriters_.leave();
     }
 }
