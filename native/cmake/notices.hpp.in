@@ -4,4 +4,7 @@ inline constexpr char project[] = R"notice(@PROJECT_LICENSE@)notice";
 inline constexpr char eui[] = R"notice(@EUI_LICENSE@)notice";
 inline constexpr char glfw[] = R"notice(@GLFW_LICENSE@)notice";
 inline constexpr char audio[] = R"notice(@AUDIO_LICENSE@)notice";
+struct Notice { const char* title; const char* text; };
+inline constexpr Notice extra[] = {
+@extra_notices@};
 }

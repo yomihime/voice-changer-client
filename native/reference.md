@@ -8,7 +8,7 @@ Windows x64 向けの C++17 クライアントです。音声の変換には別�
 
 ローカル接続時はサーバー画面の「打开服务端」から管理画面を開けます。未導入の場合は「下载服务端」、ファイルが不足している場合は「修复服务端」から既存のアプリの場所を指定するか、対応する ZIP を導入してください。LAN 経由で接続する場合は、手元にサーバーを用意する必要はありません。
 
-設定の ⓘ から「应用管理」または「检查更新」を選べます。配布版では `update.exe`、`desktop-app.json`、`licenses` を含むフォルダー全体を保持してください。更新を適用するときは変換と録音を止め、トレイからもアプリを終了します。起動だけで更新の確認やダウンロードが始まることはありません。
+上部の ⓘ から「アプリ管理」または更新の確認を選べます。配布版では `update.exe`、`desktop-app.json`、`licenses` を含むフォルダー全体を保持してください。更新を適用するときは変換と録音を止め、トレイからもアプリを終了します。起動だけで更新の確認やダウンロードが始まることはありません。
 
 ## テーマ
 
@@ -78,7 +78,7 @@ Hybrid 1.8 以降は追加推論 3 秒、クロスフェード 85 ms が初期�
 
 Hybrid 1.9 ではブロック長を 40～1000 ms（40 ms 刻み）、追加推論を最大 10 秒まで選べます。クロスフェードは 1 ブロック分が上限です。CLI では `vc-native tune --chunk 75 --extra-ms 10000 --fade-ms 85 --exclusive` で 200 ms 分割、追加推論 10 秒、クロスフェード 85 ms に変更できます。
 
-Hybrid 1.9、VCC 1.2、Official 1.2 以降では、同じサーバーで RVC v2 のスロットを共有できます。開発版 Hybrid 1.16 の PyTorch CUDA は、標準の RVC v2 PTH を直接使用できます。ONNX Runtime や OpenVINO で PTH を使う場合は、Server 側で [PTH 変換の環境](https://github.com/yomihime/voice-changer/blob/master/docs/windows-setup.md#pth)を確認します。「下载权重」では登録時の元ファイルを取得できます。
+Hybrid 1.9、VCC 1.2、Official 1.2 以降では、同じサーバーで RVC v2 のスロットを共有できます。Hybrid 1.16 以降の PyTorch CUDA は、標準の RVC v2 PTH を直接使用できます。ONNX Runtime や OpenVINO で PTH を使う場合は、Server 側で [PTH 変換の環境](https://github.com/yomihime/voice-changer/blob/master/docs/windows-setup.md#pth)を確認します。「下载权重」では登録時の元ファイルを取得できます。
 
 サーバー管理画面で RVC Hybrid と使用を許可するデバイスを設定し、サービスを起動します。クライアントで F5 を押してモデルを取得します。標準の RVC v2（32 / 40 / 48 kHz）を使用します。F0 なしのモデルでは音程を調整できません。音声の入出力はクライアント側で設定します。
 
@@ -323,5 +323,5 @@ GUI に WAV を渡しても自動変換は始まりません。CLI の `live` �
 - CLI の `probe` は `audio_session` に Host が公開した使用状況と統計を表示します。`convert` と `live` の進捗には `transport`、直近の `linkRtf`、`serverRtf`、`serverProcessingMs`、`hostQueueMs`、`workerQueueMs` が含まれます。従来の経路ではサーバー側の値は `null` です。
 - [engine.cpp](src/engine.cpp) が入力と出力ごとの有界 FIFO を管理し、各出力クロックを独立に補正します。初期の待ち時間は変換音がブロック長に応じて 20～60 ms、原音が 20 ms です。変換音は欠載時に 10 ms ずつ上限 100 ms まで増やします。実際の遅延には推論と機器のバッファなども加わります。
 - [devices.cpp](src/devices.cpp) が miniaudio の WASAPI 共有モードを管理します。音声コールバックは通信や画面操作を行いません。UI は管理スレッドに処理を依頼し、状態を読み取ります。
-- UI は [EUI-NEO](https://github.com/sudoevolve/EUI-NEO/tree/6daac649d875806b28d636699d221f7f5717a08b) の GLFW / OpenGL 構成です。付属の音声プレイヤー、デモ用フォント・メディアは組み込みません。[miniaudio](https://github.com/mackron/miniaudio/tree/0.11.25) は 0.11.25、[nlohmann/json](https://github.com/nlohmann/json/tree/v3.12.0) は 3.12.0 です。SVG アイコンはビルド用コピーで 128 px に展開し、容量 1 の静止カバーはフレーム消費後のアニメーション更新を止めます。依存元のソースは変更しません。配布前に同梱ライブラリを含むライセンス表示の確認が必要です。
+- UI は [EUI-NEO](https://github.com/sudoevolve/EUI-NEO/tree/6daac649d875806b28d636699d221f7f5717a08b) の GLFW / OpenGL 構成です。付属の音声プレイヤー、デモ用フォント・メディアは組み込みません。[miniaudio](https://github.com/mackron/miniaudio/tree/0.11.25) は 0.11.25、[nlohmann/json](https://github.com/nlohmann/json/tree/v3.12.0) は 3.12.0 です。SVG アイコンはビルド用コピーで 128 px に展開し、容量 1 の静止カバーはフレーム消費後のアニメーション更新を止めます。依存元のソースは変更しません。ライセンスと出典は [NOTICE](../NOTICE.md) と配布 ZIP の `THIRD-PARTY-NOTICES.txt` で確認できます。
 - C++ 版は独立したポータブル ZIP で配布します。Tauri 版やサーバー ZIP には含まれません。

@@ -1489,7 +1489,7 @@ struct PageMotion {
             auto& item=*roots[i];
             if (changed) {
                 item.transform.translate.y+=y;
-                item.opacity*=.48f;
+                item.opacity*=.62f;
             } else {
                 auto& t=item.transition;
                 const auto props=t.enabled?t.properties:eui::AnimProperty::None;
@@ -1514,6 +1514,12 @@ struct Layout {
         b.position(left+x*s,top+y*s*rows).size(w*s,h*s*rows).color(fill).radius(r*s);
         if(stroke) b.border(s,palette.line);
         b.build();
+    }
+    // A moving segment communicates an unknown duration without inventing a percentage.
+    void waiting(const std::string& id,float x,float y,float w,Color tint) {
+        float t=motionEnabled?.5f-.5f*float(std::cos(double(GetTickCount64()%1400)*(6.283185307/1400.))):.5f;
+        box(id,x+.72f*w*t,y,w*.28f,3,tint,1.5f);
+        if(motionEnabled)requestUpdate();
     }
     void tile(const std::string& id,float x,float y,float size,Color fill,float r) {
         ui.rect(id).position(left+x*s,row(y,size)).size(size*s,size*s).color(fill).radius(r*s).build();
@@ -1559,7 +1565,7 @@ struct Layout {
         if(style==Style::Current) {
             auto marker=ui.rect("tab.marker");
             marker.position(left+(x+w/2-10)*s,top+(y+h-3)*s).size(20*s,3*s).color(mint).radius(1.5f*s);
-            if(motionEnabled) marker.transition(.20f,eui::Ease::OutCubic).animate(eui::AnimProperty::Frame);
+            if(motionEnabled) marker.transition(.23f,eui::Ease::OutCubic).animate(eui::AnimProperty::Frame);
             marker.build();
         }
         text(id+".label",x+4,y,w-8,h,title,nav?14:solid?18:16,fg,solid||selected?650:500,1);
@@ -2162,6 +2168,7 @@ void status(Layout& l,float w,const View& v) {
     l.text("progress.value",115,163,w-137,30,done||p.totalFrames?std::to_string(percent)+"%":"—",16,done?palette.green:palette.accent,600,2);
     l.box("track",22,203,w-44,8,palette.line,4);
     if(percent) l.box("progress",22,203,(w-44)*percent/100,8,done?palette.green:palette.accent,4);
+    else if(v.running && !p.totalFrames && v.error.empty()) l.waiting("progress.wait",22,205,w-44,palette.accent);
     auto pair=[&](int i,const std::string& title,const std::string& value) {
         auto key="metric."+std::to_string(i);
         l.text(key,22,228+i*35,108,32,title,15,palette.muted);
@@ -2441,7 +2448,8 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
     l.button("port",tools+91,5,61,38,client.options.target.remote()?"LAN":client.port,
              []{overlay.begin(Panel::Server);},idle,Style::Nav,tr("服务器与音频设备"));
     l.button("probe",tools+152,5,108,38,client.probing?tr("正在连接"):linked?tr("已连接  F5"):tr("检查连接  F5"),
-             []{client.probe();},idle,Style::Nav,tr("服务器与音频设备"));
+             []{client.probe();},idle && !client.probing,Style::Nav,tr("服务器与音频设备"));
+    if(client.probing)l.waiting("probe.wait",tools+158,44,96,mint);
     const HWND hwnd=glfwGetWin32Window(glfwGetCurrentContext());
     const bool zoomed=IsZoomed(hwnd);
     frame.layout(hwnd,screen.width,l.top+58*s,l.left+tabX*s,l.top+5*s,l.left+(tools+260)*s,
@@ -2497,7 +2505,7 @@ void compose(eui::Ui& ui,const eui::Screen& screen) {
         l.top=top+508*s;
         liveBar(l,w,v);
     }
-    motion.enter(ui,first,motion.page>=0 && motion.page!=page,motion.bodyPending,5*s,.18f);
+    motion.enter(ui,first,motion.page!=page,motion.bodyPending,(motion.page<0?4.f:8.f)*s,.23f);
     motion.page=page;
     l.top=top+(518+toolbarHeight)*s;
     l.box("footer.rule",0,0,w,1,palette.line);

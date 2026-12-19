@@ -144,7 +144,6 @@ if(VC_GUI)
     endif()
     string(SUBSTRING "${audio_source}" ${audio_start} -1 AUDIO_LICENSE)
     string(REGEX REPLACE "[*]/[ \r\n]*$" "" AUDIO_LICENSE "${AUDIO_LICENSE}")
-    configure_file(cmake/notices.hpp.in notices.hpp @ONLY)
     string(FIND "${PROJECT_LICENSE}" "Permission is hereby granted" mit_start)
     string(FIND "${PROJECT_LICENSE}" "SOFTWARE." mit_end)
     if(mit_start LESS 0 OR mit_end LESS mit_start)
@@ -155,6 +154,8 @@ if(VC_GUI)
     file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/THIRD-PARTY-NOTICES.txt"
         "EUI-NEO\n${EUI_LICENSE}\n\nGLFW\n${GLFW_LICENSE}\n\nminiaudio\n${AUDIO_LICENSE}\n\n"
         "nlohmann/json\nMIT License\nCopyright (c) 2013 - 2025 Niels Lohmann <https://nlohmann.me>\n\n${mit_terms}\n")
+    include(cmake/third_party.cmake)
+    configure_file(cmake/notices.hpp.in notices.hpp @ONLY)
     set_property(SOURCE src/gui.cpp tests/render_test.cpp APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_BINARY_DIR}/notices.hpp;${CMAKE_CURRENT_SOURCE_DIR}/src/about_ui.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/product.hpp")
     add_library(vc_afx_download STATIC src/afx_download.cpp)

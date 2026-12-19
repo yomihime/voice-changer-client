@@ -1,12 +1,13 @@
 // License texts are compiled from the checkout and pinned dependency sources.
 const std::vector<std::string>& noticeLines(int index) {
     static const auto documents=[] {
-        std::array<std::vector<std::string>,5> pages;
         std::string mit=notices::project;
         auto start=mit.find("Permission is hereby granted");
         auto json=std::string("MIT License\n\nCopyright (c) 2013 - 2025 Niels Lohmann <https://nlohmann.me>\n\n")
             +mit.substr(start,mit.find("MIT License",start)-start);
-        const char* texts[]={notices::project,notices::eui,notices::audio,json.c_str(),notices::glfw};
+        std::vector<const char*> texts={notices::project,notices::eui,notices::audio,json.c_str(),notices::glfw};
+        for(const auto& notice:notices::extra)texts.push_back(notice.text);
+        std::vector<std::vector<std::string>> pages(texts.size());
         for(size_t i=0;i<pages.size();++i) {
             std::istringstream in(texts[i]);
             std::string row;
@@ -122,6 +123,7 @@ void aboutPanel(Layout& l,float w) {
     std::vector<std::string> titles={tr("项目许可")+"   ·   MIT","EUI-NEO  6daac64   ·   Apache-2.0",
         "miniaudio  0.11.25   ·   Unlicense / MIT-0","nlohmann/json  3.12.0   ·   MIT","GLFW  3.4   ·   zlib"};
     if(overlay.infoTab==2) {
+        for(const auto& notice:notices::extra)titles.emplace_back(notice.title);
         titles.erase(titles.begin());
         l.button("info.choose",24,208,w-48,36,"",[titles]{
             menuChoice(titles,overlay.notice-1,[](int i){overlay.notice=i+1;overlay.page=0;});
@@ -149,5 +151,7 @@ void aboutPanel(Layout& l,float w) {
              []{showCenter(L"manage");},!centerLaunch.active(),Style::Soft);
     l.button("info.check",214,506,298,36,tr(opening==L"check"?"正在打开…":"检查更新与选择通道"),
              []{showCenter(L"check");},!centerLaunch.active());
+    if(opening==L"manage")l.waiting("info.opening",26,547,176,palette.accent);
+    if(opening==L"check")l.waiting("info.opening",216,547,294,palette.accent);
     l.button("info.ok",w-146,506,122,36,tr("确定"),[]{overlay.dismiss();},true,Style::Primary);
 }

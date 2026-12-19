@@ -20,7 +20,9 @@
 
 搭配 **Hybrid 1.16+ 和对应的 Server**，可以在「推理设置」里选运行时。兼容的 NVIDIA 显卡搭配标准 RVC v2 PTH 时，「自动」会优先使用 PyTorch。切换后看看窗口上方，就知道实际用的是哪一种了。
 
-**Hybrid 1.18.0-rc.1**　Hybrid 的 RVC 用 40 或 80 ms 分块时，也可以保留 85 ms 交叉淡化。
+开着游戏聊天，先从 200 ms 开始。没断音，再试试 160 ms 和 120 ms。
+
+Hybrid 的 RVC 用 40 或 80 ms 分块时，也可以保留 85 ms 交叉淡化。
 
 - 日常从「质量」开始，有断音再试「均衡」。Beatrice 的设置会单独记住。
 - 和朋友一起用时，先停止变声，从「独占」切到「共享」。支持共享的 RVC 配置下，每个人都可以自己选音色、调音高。
@@ -35,3 +37,5 @@
 [怎么选运行时](https://github.com/yomihime/voice-changer/blob/master/docs/hybrid.zh-CN.md#runtime) · [Hybrid 引擎](https://github.com/yomihime/voice-changer-hybrid/blob/main/README.zh-CN.md) · [原生客户端指南（日文）](native/README.md) · [构建](BUILD.md) · [来源和许可](NOTICE.md)
 
 [常见问题](https://github.com/yomihime/voice-changer/blob/master/docs/faq.zh-CN.md) · [安装包选择](https://github.com/yomihime/voice-changer/blob/master/docs/desktop-updates.zh-CN.md)
+
+[使用指南](https://github.com/yomihime/voice-changer/blob/master/docs/README.zh-CN.md) · [声音的去向](https://github.com/yomihime/voice-changer/blob/master/docs/architecture.zh-CN.md)

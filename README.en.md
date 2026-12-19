@@ -20,7 +20,9 @@ Over LAN, choose a voice already on the server. To add, edit or remove a model, 
 
 With **Hybrid 1.16+ and a matching Server**, you can choose a runtime in **Compute**. Auto prefers PyTorch for standard RVC v2 PTH voices on compatible NVIDIA GPUs. The top of the panel shows what’s in use.
 
-**Hybrid 1.18.0-rc.1**　Hybrid RVC can keep an 85 ms crossfade with 40 or 80 ms blocks.
+Playing a game while you chat? Try 200 ms first, then 160 ms or 120 ms if playback stays smooth.
+
+Hybrid RVC can keep an 85 ms crossfade with 40 or 80 ms blocks.
 
 - Start with Quality and try Balanced if you hear gaps. Beatrice keeps its own settings.
 - Sharing with friends? Stop conversion and switch from Exclusive to Shared. Compatible RVC setups let everyone pick a voice and adjust pitch independently.
@@ -35,3 +37,5 @@ Stop conversion to change modes. Standard is the default and lets you adjust str
 [Choose a runtime](https://github.com/yomihime/voice-changer/blob/master/docs/hybrid.en.md#runtime) · [Hybrid engine](https://github.com/yomihime/voice-changer-hybrid/blob/main/README.en.md) · [Native guide in Japanese](native/README.md) · [Build](BUILD.md) · [Credits and licenses](NOTICE.md)
 
 [Troubleshooting](https://github.com/yomihime/voice-changer/blob/master/docs/faq.en.md) · [Choose a package](https://github.com/yomihime/voice-changer/blob/master/docs/desktop-updates.en.md)
+
+[Guide](https://github.com/yomihime/voice-changer/blob/master/docs/README.en.md) · [Follow the audio](https://github.com/yomihime/voice-changer/blob/master/docs/architecture.en.md)
