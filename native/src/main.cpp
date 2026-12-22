@@ -76,6 +76,7 @@ Json describe(const vc::ServerInfo& i, int created = -1) {
             if (model.supportsParameter("pitch",i.backend)) result["pitch"]=i.tuning.tran;
             if (i.shared || i.backend=="hybrid") {
                 if (model.supportsParameter("index",i.backend)) result["indexRatio"]=i.tuning.indexRatio;
+                if (model.supportsParameter("index_scope",i.backend)) result["indexScope"]=i.tuning.indexScope;
                 if (model.supportsParameter("protect",i.backend)) result["protect"]=i.tuning.protect;
                 if (model.supportsParameter("rms_mix",i.backend)) result["rmsMixRate"]=i.tuning.rmsMixRate;
                 if (model.supportsParameter("volume_mode",i.backend)) result["volumeMode"]=i.tuning.volumeMode;
@@ -109,7 +110,7 @@ void help() {
   vc-native select --slot 23 [--backend ENGINE] [--runtime auto|torch|ort|ov] [--profile ID] --exclusive [--port 18888]
 Beatrice V2: beatrice-open (experimental PyTorch CPU). See probe for available engines.
   vc-native tune [--pitch -12] [--speaker 0] [--chunk 75] [--extra-ms 3000] [--fade-ms 85] --exclusive [--port 18888]
-Hybrid also accepts [--index-rate 0.4] [--protect 0.25] [--volume-mode rms|sqrt|off] [--rms-mix 0.5] [--rmvpe-threshold 0.03] where available.
+Hybrid also accepts [--index-rate 0.4] [--index-scope auto|full|recent|short] [--protect 0.25] [--volume-mode rms|sqrt|off] [--rms-mix 0.5] [--rmvpe-threshold 0.03] where available.
 Chunk units are 128 frames. Hybrid 15..375 (step 15 on 1.9+, 45 or 75 on older servers), Legacy 32..375, beatrice-open 30..375, others 8..375.
 Import and static INT8 quantization require a free target slot. Select it separately.
 Calibration: 3-30 s PCM16 WAV, mono or stereo, 16-96 kHz, up to 16 MiB.
@@ -162,7 +163,7 @@ int wmain(int argc, wchar_t** argv) try {
     else if (mode == "tune") allowed = {"--chunk","--extra-ms","--fade-ms","--port","--exclusive"};
     else if (mode != "devices") throw std::invalid_argument("Unknown mode. See --help");
     if (mode=="convert" || mode=="live" || mode=="tune")
-        allowed.insert({"--pitch","--speaker","--index-rate","--protect","--rms-mix","--volume-mode","--rmvpe-threshold"});
+        allowed.insert({"--pitch","--speaker","--index-rate","--index-scope","--protect","--rms-mix","--volume-mode","--rmvpe-threshold"});
     if(mode=="live" || mode=="convert") allowed.insert({"--gate","--high-pass","--low-pass","--denoise","--profile","--runtime"});
     std::map<std::string, std::string> args;
     for (int i=2; i<argc; ++i) {
@@ -228,7 +229,7 @@ int wmain(int argc, wchar_t** argv) try {
     const auto stop = [] {return cancelled.load();};
     const bool tuning=args.count("--speaker") || args.count("--pitch") || args.count("--chunk")
         || args.count("--extra-ms") || args.count("--fade-ms")
-        || args.count("--index-rate") || args.count("--protect") || args.count("--rms-mix")
+        || args.count("--index-rate") || args.count("--index-scope") || args.count("--protect") || args.count("--rms-mix")
         || args.count("--volume-mode") || args.count("--rmvpe-threshold");
     if (mode=="tune" && !tuning)
         throw std::invalid_argument("Specify at least one tuning option");
@@ -263,6 +264,11 @@ int wmain(int argc, wchar_t** argv) try {
                     throw std::invalid_argument("Invalid ratio");
             };
             ratio("--index-rate","index",next.indexRatio);
+            if (args.count("--index-scope")) {
+                if (!supports("index_scope") || !vc::Tuning::validIndexScope(args.at("--index-scope")))
+                    throw std::invalid_argument("Invalid or unavailable index scope");
+                next.indexScope=args.at("--index-scope");
+            }
             ratio("--protect","protect",next.protect);
             ratio("--rms-mix","rms_mix",next.rmsMixRate);
             ratio("--rmvpe-threshold","rmvpe_threshold",next.rmvpeThreshold);

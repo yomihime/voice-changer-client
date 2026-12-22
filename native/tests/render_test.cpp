@@ -71,6 +71,79 @@ void snapshot(const std::string& name) {
 }
 void compose(eui::Ui& ui,const eui::Screen& screen) try {
     static unsigned frame=GetEnvironmentVariableW(L"VC_RENDER_SHARED_ONLY",nullptr,0)?382:0;
+    if(GetEnvironmentVariableW(L"VC_RENDER_PREPARATION",nullptr,0)) {
+        ++frame;
+        if(frame==1) {
+            setLanguage(0);
+            client.live=true;
+            client.view.running=true;
+            client.view.progress.phase="preparing";
+            client.view.preparation={"compile","rvc",2,3};
+        }
+        composeClient(ui,screen);
+        if(frame==6) {
+            snapshot("compiling");
+            if(!ui.find("work.pulse") || !ui.find("work.done")) throw std::runtime_error("Missing preparation display");
+            client.view.preparation={};
+            client.view.running=false;
+            client.view.progress.phase="probed";
+        }
+        if(frame==10) {
+            if(ui.find("work.pulse")) throw std::runtime_error("Stale preparation display");
+            glfwSetWindowShouldClose(glfwGetCurrentContext(),1);
+        }
+        requestUpdate();
+        return;
+    }
+    if(GetEnvironmentVariableW(L"VC_RENDER_FAMILIES",nullptr,0)) {
+        ++frame;
+        if(frame==1) {
+            setLanguage(0);
+            motionEnabled=false;
+            client.studio=true;
+            auto& h=client.view.connection;
+            h.instance="fixture";
+            h.ready=true;
+            h.backend="hybrid";
+            h.slot=client.view.selected=3;
+            auto catalog=std::make_shared<vc::Catalog>();
+            for (int slot:{3,12,19}) {
+                vc::ModelSlot m;
+                m.slot=slot;
+                m.name="Voice "+std::to_string(slot);
+                m.isONNX=slot==12;
+                m.f0=true;
+                m.samplingRate=48000;
+                m.descriptor={"RVC",m.isONNX?"onnx":"pth","v2","fp16",{"hybrid"},{"pitch"}};
+                catalog->models.push_back(m);
+            }
+            catalog->occupied={3,12,19,35};
+            catalog->unavailable[35]={"Unavailable","BeatriceV2"};
+            h.catalog=catalog;
+            overlay.anchor={50,110,430,40};
+            selectSetting(0);
+        }
+        if(frame==5) {
+            snapshot("families");
+            auto& m=overlay.menu;
+            if(m.items.size()!=4 || !m.disabled(3)) throw std::runtime_error("Model availability changed");
+            m.filter(1);
+            if(m.items.size()!=2 || m.selected!=0) throw std::runtime_error("PTH selection lost");
+            m.filter(3);
+            overlay.choose(0);
+            if(!m.open() || client.view.selected!=3) throw std::runtime_error("Unavailable model chosen");
+            m.filter(2);
+        }
+        if(frame==9) {
+            snapshot("onnx");
+            overlay.choose(0);
+            if(client.view.selected!=12) throw std::runtime_error("Filtered slot mismatch");
+            glfwSetWindowShouldClose(glfwGetCurrentContext(),1);
+        }
+        composeClient(ui,screen);
+        requestUpdate();
+        return;
+    }
     if(GetEnvironmentVariableW(L"VC_RENDER_DIAGNOSTICS",nullptr,0)) {
         ++frame;
         if(frame==1) {
@@ -880,7 +953,10 @@ void compose(eui::Ui& ui,const eui::Screen& screen) try {
         client.probing=false;
     }
     if(frame==380) {
-        client.options.target.address="192.0.2.1";
+        unsigned short port=0;
+        client.options.target=vc::LanTarget::parse("http://192.168.1.7:18888",port);
+        client.view.connection.remoteHost=true;
+        client.view.connection.serverDevice={};
         overlay.begin(Panel::Server);
     }
     if(frame==383) {
@@ -1120,14 +1196,38 @@ void compose(eui::Ui& ui,const eui::Screen& screen) try {
         v.connection.catalog=models;
         v.rememberArt(0,v.artKey(0),vc::brandArtwork());
     }
-    if(frame>=645) {
+    if(frame>=645 && frame<681) {
         client.live=true;
         client.studio=((frame-645)/3)%3!=0;
         client.managing=((frame-645)/3)%3==2;
     }
-    if(frame==681) glfwSetWindowShouldClose(glfwGetCurrentContext(),1);
+    // Stop a simulated live session on each settings page. Check the actual
+    // panels and row positions, independent of the footer's fixed position.
+    if(frame>=681) {
+        // snapshot() reads the previous frame's front buffer.
+        if(frame>=682 && frame<=685)
+            snapshot(std::array{"models-live","models-stopped","audio-live","audio-stopped"}[frame-682]);
+        client.view.running=client.view.streaming=frame%2!=0;
+        client.view.progress.phase=client.view.streaming?"running":"stopped";
+        if(frame==681 || frame==683) client.settings(frame==683);
+        if(frame==685) client.setMode(true);
+    }
     composeClient(ui,screen);
-    if(frame>=645) {
+    if(frame>=681 && frame<=684) {
+        static std::vector<float> beforeStop;
+        std::vector<float> bounds;
+        const auto ids=frame<=682?std::array{"library","settings","library.rule"}:
+                                  std::array{"input.fx","context","input.rule"};
+        for (auto id:ids) {
+            auto* el=ui.find(id);
+            if(!el) throw std::runtime_error(std::string("Missing settings control ")+id);
+            bounds.insert(bounds.end(),{el->x,el->y,el->width.value,el->height.value});
+        }
+        if(client.view.streaming) beforeStop=bounds;
+        else if(beforeStop!=bounds) throw std::runtime_error("Settings layout moved on stop");
+    }
+    if(frame==686) glfwSetWindowShouldClose(glfwGetCurrentContext(),1);
+    if(frame>=645 && frame<681) {
         const char* id=client.managing?"thumbnail":client.studio?"art":"voice.cover";
         auto* image=ui.find(id);
         if(!image || !image->imageStream) throw std::runtime_error("No visible cover");
@@ -1160,6 +1260,9 @@ void compose(eui::Ui& ui,const eui::Screen& screen) try {
     }
     if(chrome.emplace(std::make_pair(screen.width,screen.height),geometry).first->second!=geometry)
         throw std::runtime_error("Window geometry changed between tabs");
+    for(auto id:{"pass","record","export.wav","recordings","keys","rec.info"})
+        if(bool(ui.find(id))!=bool(ui.find("routes")))
+            throw std::runtime_error(std::string("Live toolbar on wrong page: ")+id);
     if(auto* bar=ui.find("pass")) {
         auto* folder=ui.find("recordings");
         auto* panel=ui.find("routes");
@@ -1729,7 +1832,10 @@ void compose(eui::Ui& ui,const eui::Screen& screen) try {
     }
     if(frame==379) {snapshot("server-device-ja");click("server.done");}
     if(frame==382) {
-        if(ui.find("server.desktop") || !ui.find("server.lan")) throw std::runtime_error("Local server offered on LAN");
+        auto* start=ui.find("server.start");
+        if(ui.find("server.desktop") || !ui.find("server.lan") || !start || start->onClick ||
+           !client.options.target.remote() || client.options.target.secure())
+            throw std::runtime_error("Invalid tokenless LAN view");
         snapshot("server-lan");
         // Keep all network probes pending in memory. Validate the same target
         // and port transitions as clipboard pairing, without using the clipboard.

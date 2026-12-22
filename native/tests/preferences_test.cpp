@@ -72,10 +72,17 @@ void diagnosticPrivacy() {
     h.serverDevice.inputs={{1,"private-mic"}};
     h.serverDevice.error="private error";
     const auto text=product::diagnostics("1.0.0-rc.1",h,true,true,false,true);
-    CHECK(text=="Voice Changer Client 1.0.0-rc.1\nWindows x64 / WASAPI\nConnection: LAN"
+    CHECK(text=="Voice Changer Client 1.0.0-rc.1\nWindows x64 / WASAPI\nConnection: remote"
                 "\nSession: shared\nError: yes\nHost API v1 / Server unknown"
                 "\nEngine: unknown unknown\nRuntime: unknown\nCompute: CUDA"
                 "\nModel ready: no\nOverload: no\nMonitor offline: yes");
+    CHECK(product::engineName("vcc","3.0.0")=="VCC v3");
+    CHECK(product::engineName("vcc","1.2.0")=="VCC Legacy");
+    vc::ServerInfo vcc;
+    vcc.backend="legacy"; vcc.device="cuda:1"; vcc.vccProvider="DirectML";
+    CHECK(product::computeLabel(vcc)=="DirectML 1");
+    vcc.vccProvider.clear();
+    CHECK(product::computeLabel(vcc)=="CUDA 1");
     CHECK(product::publicVersion("1.0.0-beta")=="1.0.0-beta");
     CHECK(product::publicVersion("1.0.0-beta.private")=="unknown");
     CHECK(product::publicVersion("10.0.0.1")=="unknown");
@@ -399,7 +406,8 @@ int main() {
             auto slots=std::make_shared<Catalog>();
             slots->models={{10,48000,"sample_voice","","sample_voice.onnx","sample_voice.index",true,true}};
             auto& onnx=slots->models.front();
-            onnx.descriptor={"RVC","onnx","v2.0","fp32",{"hybrid"},{"pitch","speaker","index","protect","rms_mix","volume_mode","rmvpe_threshold"}};
+            onnx.descriptor={"RVC","onnx","v2.0","fp32",{"hybrid"},{"pitch","speaker","index","index_scope","protect","rms_mix","volume_mode","rmvpe_threshold"}};
+            onnx.indexFile="voice.index";
             onnx.speakers={"A","B"};
             hybrid.catalog=slots;
             hybrid.slot=10;
@@ -407,6 +415,7 @@ int main() {
             hybrid.tuning.rmsMixRate=0.35;
             hybrid.tuning.volumeMode="sqrt";
             hybrid.tuning.rmvpeThreshold=.15;
+            hybrid.tuning.indexScope="recent";
             hybrid.hybridContext=true;
             hybrid.tuning.extraFrames=15360;
             hybrid.tuning.crossfadeFrames=1440;
@@ -415,11 +424,13 @@ int main() {
             hybrid.tuning.rmsMixRate=1;
             hybrid.tuning.volumeMode="rms";
             hybrid.tuning.rmvpeThreshold=.03;
+            hybrid.tuning.indexScope="auto";
             hybrid.tuning.extraFrames=7680;
             hybrid.tuning.crossfadeFrames=2400;
             auto recalled=p.recall(d.port,hybrid);
             CHECK(recalled.speaker==1 && recalled.rmsMixRate==0.35);
             CHECK(recalled.volumeMode=="sqrt" && recalled.rmvpeThreshold==.15);
+            CHECK(recalled.indexScope=="recent");
             CHECK(recalled.extraFrames==15360 && recalled.crossfadeFrames==1440);
             hybrid.hybridLongContext=true;
             hybrid.hybridWideWindows=true;

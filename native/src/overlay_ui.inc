@@ -377,13 +377,14 @@ void dropdown(eui::Ui& ui,const eui::Screen& screen,float s) {
     width=std::min(width,(screen.width-2*margin)/s);
     const float below=m.anchor.y+m.anchor.h+gap;
     const float above=m.anchor.y-gap;
-    const float room=std::max(above,screen.height-below)-margin;
+    const float header=m.library.empty()?0.f:44.f;
+    const float room=std::max(above,screen.height-below)-margin-header*s;
     const int limit=m.models?6:9;
     const int rows=std::min(limit,std::max(3,int((room/s-12)/row)));
     m.visible=count<=rows?count:std::max(3,int(std::min(float(limit),(room/s-50)/row)));
     const bool paged=count>m.visible;
     m.first=std::clamp(m.first,std::max(0,m.current-m.visible+1),std::min(m.current,count-m.visible));
-    const float height=12+row*m.visible+(paged?38:0);
+    const float height=header+12+row*m.visible+(paged?38:0);
     const float x=std::clamp(m.anchor.x,margin,std::max(margin,screen.width-margin-width*s));
     const float y=std::clamp(below+height*s<=screen.height-margin?below:above-height*s,
                              margin,screen.height-margin-height*s);
@@ -403,12 +404,21 @@ void dropdown(eui::Ui& ui,const eui::Screen& screen,float s) {
                 menu.current=std::clamp(menu.current,menu.first,menu.first+menu.visible-1);
                 requestUpdate();
             }).build();
+        if (header) {
+            const int tabs=m.hasFamily(3)?4:3;
+            const float tab=(width-12)/tabs;
+            for (int k=0;k<tabs;++k) {
+                l.button("family."+std::to_string(k),8+k*tab,7,tab-4,34,
+                    k==0?tr("全部"):k==1?"PTH":k==2?"ONNX":"Beatrice",
+                    [k]{overlay.menu.filter(k);requestUpdate();},m.hasFamily(k),m.family==k?Style::Selected:Style::Plain);
+            }
+        }
         for(int j=0;j<m.visible;++j) {
             const int i=m.first+j;
             const bool disabled=m.disabled(i);
             const bool selected=i==m.selected && !disabled;
             const auto id="option."+std::to_string(i);
-            const float top=6+j*row,w=width-(paged?18:12);
+            const float top=header+6+j*row,w=width-(paged?18:12);
             auto b=ui.rect(id);
             b.position(x+6*s,y+top*s).size(w*s,(row-2)*s).radius(9*s)
                 .states(selected?palette.tint:palette.paper,disabled?palette.paper:palette.hover,disabled?palette.paper:palette.pressed)
@@ -429,7 +439,7 @@ void dropdown(eui::Ui& ui,const eui::Screen& screen,float s) {
         if(paged) {
             const float track=row*m.visible-8;
             const float thumb=std::max(18.f,track*m.visible/count);
-            l.box("scroll",width-8,10+(track-thumb)*m.first/(count-m.visible),3,thumb,rgb(0x94b8ba),1.5f);
+            l.box("scroll",width-8,header+10+(track-thumb)*m.first/(count-m.visible),3,thumb,rgb(0x94b8ba),1.5f);
             l.box("page.line",10,height-42,width-20,1,palette.line);
             l.text("range",10,height-40,width-20,36,std::to_string(m.first+1)+"–"+
                    std::to_string(m.first+m.visible)+" / "+std::to_string(count),13,palette.muted,500,1);

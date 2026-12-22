@@ -2,13 +2,14 @@
 void useLanClipboard() {
     try {
         const auto* line=glfwGetClipboardString(glfwGetCurrentContext());
-        if(!line || std::strlen(line)>128) throw std::invalid_argument("Invalid LAN connection");
+        if(!line || strnlen(line,vc::LanTarget::maxLine+1)>vc::LanTarget::maxLine)
+            throw std::invalid_argument("Invalid remote connection");
         unsigned short port=0;
         auto target=vc::LanTarget::parse(line,port);
         overlay.error.clear();
         overlay.confirmStart=false;
         client.connectTo(std::move(target),port);
-    } catch(const std::exception&) { overlay.error=tr("请复制完整的局域网连接码"); }
+    } catch(const std::exception&) { overlay.error=tr("请复制完整的远程连接码"); }
 }
 
 void useLocalPort() {
@@ -62,7 +63,9 @@ void serverPanel(Layout& l,float w) {
     const bool canEdit=!shared && linked && !busy && actual.available && !active;
     const bool canStop=!shared && linked && !busy && actual.available && (active || actual.enabled);
     auto& d=overlay.devices;
-    const auto address=(lan?"https://"+client.options.target.address:"http://127.0.0.1")+":"+client.port;
+    const auto& target=client.options.target;
+    const auto address=(target.secure()?"https://":"http://")+
+        (lan?target.address:"127.0.0.1")+":"+client.port;
     l.box("server.banner",24,67,w-48,47,palette.subtle,10);
     l.text("server.address",37,70,366,40,address,16,palette.ink,600);
     l.text("server.status",395,70,230,40,client.probing?tr("正在连接"):linked?tr("已连接  F5"):tr("检查连接  F5"),
@@ -75,11 +78,13 @@ void serverPanel(Layout& l,float w) {
         .value(overlay.localPort).accessibleName(tr("本机端口")).placeholder("18888")
         .onChange([](const std::string& s){overlay.localPort=s.substr(0,6);overlay.error.clear();}).build();
     l.button("server.local",124,125,132,39,tr("连接本机"),useLocalPort,!v.running,Style::Outline);
-    l.button("server.lan",264,125,246,39,tr("粘贴局域网连接码"),useLanClipboard,!v.running,Style::Soft);
+    l.button("server.lan",264,125,246,39,tr("粘贴远程连接码"),useLanClipboard,!v.running,Style::Soft);
     l.button("server.refresh",518,125,122,39,tr("刷新状态"),[]{
         overlay.error.clear();overlay.confirmStart=false;client.probe();
     },!busy,Style::Outline);
-    l.text("server.tip",26,168,w-52,30,tr("在服务端的「局域网」页复制配对码，仅本次有效。"),14,palette.muted);
+    const bool plain=lan && !target.secure();
+    l.text("server.tip",26,168,w-52,30,plain?tr("HTTP 不加密音频，仅限可信局域网。"):
+           tr("从服务端复制连接码。公网连接需 HTTPS 和令牌。"),14,plain?palette.red:palette.muted);
     l.box("server.rule",24,207,w-48,1,palette.line);
     l.text("server.audio",26,216,331,36,tr("服务器上的音频设备"),18,palette.ink,650);
     l.text("server.state",357,216,281,36,shared?tr("仅查看"):!linked?"—":actual.active?tr("运行中"):active?tr("等待设备"):
@@ -153,7 +158,7 @@ void serverPanel(Layout& l,float w) {
     else if(shared) hint=tr("请先退出共享模式，再控制服务端音频");
     else if(busy) hint=tr("正在等待服务器确认设备状态");
     else if(!linked) hint=tr("请先连接服务器");
-    else if(!actual.available) hint=lan?tr("请在服务端的「局域网」页允许远程控制服务器音频"):tr("服务端不支持设备控制");
+    else if(!actual.available) hint=lan?tr("请检查服务端是否允许远程控制服务器音频"):tr("服务端不支持设备控制");
     else if(!actual.error.empty()) hint=actual.error;
     else if(!h.ready && !canStop) hint=tr("请先加载模型");
     else if(overlay.confirmStart) hint=tr("请核对服务器上的输入和输出，再次点击确认启动。");

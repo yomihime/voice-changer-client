@@ -85,9 +85,9 @@ void aboutPanel(Layout& l,float w) {
         const auto server=product::version(h.serverVersion),engine=product::version(h.engineVersion);
         auto name=product::engineLabel(h);
         if(name=="unknown") name="—";
-        const auto link=connected?tr(h.remoteHost?"局域网连接":"本机连接"):tr("未连接服务");
+        const auto link=connected?tr(h.remoteHost?"远程连接":"本机连接"):tr("未连接服务");
         const auto backend=connected?name+(engine.empty()?"":"  "+engine):"—";
-        const auto device=connected?product::device(h.device):"—";
+        const auto device=connected?product::computeLabel(h):"—";
         l.box("info.state",24,211,w-48,110,palette.subtle,12);
         auto row=[&](int i,const std::string& title,const std::string& value) {
             l.text("info.key"+std::to_string(i),42,218+32.f*i,165,32,title,14,palette.muted);

@@ -487,8 +487,35 @@ int wmain(int argc, wchar_t** argv) {
         const std::string token(64,'c');
         unsigned short parsed=0;
         auto remote=vc::LanTarget::parse("  192.168.1.5:18888 "+token+"\r\n",parsed);
-        expect(parsed==18888 && remote.address=="192.168.1.5" && remote.token==token,"LAN pairing");
+        expect(parsed==18888 && remote.address=="192.168.1.5" && remote.token==token && remote.pairedLan(),"LAN pairing");
+        const std::string label(63,'a'), domain=label+"."+label+"."+label+"."+label.substr(2);
+        for (auto name:std::vector<std::string>{"8.8.8.8","vc.Example.com","10.1.1.1",domain}) {
+            const auto url=vc::LanTarget::parse("https://"+name+":65535 "+token,parsed);
+            expect(parsed==65535 && url.address==name && url.remote() && url.secure() &&
+                   url.pairedLan()==(name=="10.1.1.1") &&
+                   url.authorization()==L"Authorization: Bearer "+std::wstring(64,L'c')+L"\r\n","Remote TLS pairing");
+        }
+        for (std::string name:{"10.1.2.3","172.16.1.1","172.31.255.2","192.168.2.1"}) {
+            for (bool tls:{true,false}) {
+                const auto url=vc::LanTarget::parse((tls?"https://":"http://")+name+":18888",parsed);
+                expect(parsed==18888 && url.remote() && !url.pairedLan() && url.secure()==tls && url.authorization().empty(),
+                       "Unauthenticated LAN endpoint");
+            }
+        }
+        remote.https=false;
+        bool insecure=false;
+        try { remote.authorization(); } catch(const std::exception&) { insecure=true; }
+        expect(insecure,"Manually built HTTP target allowed credentials");
         for(const auto& line:std::vector<std::string>{
+            "http://10.0.0.1:1234 "+token,"http://example.com:80","http://8.8.8.8:80",
+            "https://example.com:443","https://8.8.8.8:443","10.1.1.1:443","example.com:443 "+token,
+            "https://localhost:443 "+token,"https://svc.LocalHost:443 "+token,"https://127.0.0.1:443 "+token,
+            "https://169.254.1.2:443 "+token,"https://100.64.1.2:443 "+token,"https://225.1.2.3:443 "+token,
+            "https://192.0.2.1:443 "+token,"https://0.0.0.0:443 "+token,"http://172.32.0.1:80",
+            "https://"+domain+"a:443 "+token,"https://a"+label+".org:443 "+token,
+            "https://a.-b.net:443 "+token,"https://a..net:443 "+token,"https://a.12:443 "+token,
+            "https://host@a.b:443 "+token,"https://a.b:443/path "+token,"https://a.b:443 "+std::string(64,'F'),
+            "https://10.1.2.3:443 "+token+"\r\nX: 1",std::string(384,' ')+"http://10.1.2.3:80",
             "127.0.0.1:18888 "+token,"172.32.0.2:443 "+token,"10.0.0.01:443 "+token,
             "10.0.0.2:0 "+token,"192.168.1.1:65536 "+token,"10.0.0.3:1234 "+token+"\r\nX: 1",
             "10.0.0.3:1234 "+token.substr(1),"", "10.0.0.3 "+token,"10.0.0.3:44x "+token}) {

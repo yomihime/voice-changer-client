@@ -164,6 +164,10 @@ void processingPanel(Layout& l,float w,const View& v) {
                 ready&&available&&(client.options.shared||!client.options.target.remote())&&(delta<0?n>0:n<100),Style::Outline,
                 (delta<0?tr("降低"):tr("提高"))+tr("RMS 混合"));
         }
+        if(supports("index_scope")) {
+            indexScopeRow(l,x+20,366,side-40,t,ready);
+            return;
+        }
         l.text("context.device",x+20,368,side-40,32,!h.hybridContext?tr("更新 Hybrid 至 1.7 后可调整衔接"):
                h.device=="CPU"&&t.extraFrames>=48000?tr("CPU 负载过高时，请缩短额外推理"):
                client.options.shared?tr("共享模式沿用服务端的额外推理长度"):tr("历史越长，推理负载通常越高。"),14,palette.muted,550);

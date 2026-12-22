@@ -6,6 +6,8 @@
 
 在 Windows 上用麦克风实时变声，可以边说边监听、录音，也可以拿一小段 WAV 试听。先在本机启动 [Voice Changer Server](https://github.com/yomihime/voice-changer)，或连接局域网里的服务器。
 
+[下载 Windows x64 版 · RC 3](https://github.com/yomihime/voice-changer/releases/tag/v1.0.0-rc.3)
+
 ![Client 实时变声界面，显示输入输出设备、推理耗时和缓冲曲线](docs/images/live-zh-CN.png)
 
 ## 先戴上耳机，试一句吧
@@ -14,11 +16,11 @@
 2. 在「模型设置」选好音色，按 F6 应用。第一次使用时，先在「模型管理」导入可信的模型。
 3. 在「实时变声」选择麦克风和主输出，监听选耳机。把监听音量调小一点，开始变声，听听自己的新声音。
 
-局域网连接可以选用已有音色。要添加、编辑或删除模型，请在 Server 所在电脑上打开 Client，通过本机连接操作。
+只连接可信的服务器。外网连接必须使用 HTTPS 和配对码，请勿公开连接码。远程连接可以选用已有音色。添加、编辑和删除模型请在 Server 所在电脑上通过本机连接操作。
 
 ## 想再换一种听听？
 
-搭配 **Hybrid 1.16+ 和对应的 Server**，可以在「推理设置」里选运行时。兼容的 NVIDIA 显卡搭配标准 RVC v2 PTH 时，「自动」会优先使用 PyTorch。切换后看看窗口上方，就知道实际用的是哪一种了。
+使用 **Hybrid 1.19.0-rc.1** 和兼容的 RTX 时，在 Server 安装 TensorRT-RTX 和 PyTorch CUDA，在 Client「推理设置」选择「自动」。兼容的 48 kHz RVC v2 PTH 在 A、E、D、F 档优先使用 TensorRT-RTX。首次编译需要等待，之后会复用缓存。
 
 开着游戏聊天，先从 200 ms 开始。没断音，再试试 160 ms 和 120 ms。
 
