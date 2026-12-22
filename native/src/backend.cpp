@@ -1685,10 +1685,17 @@ ServerLoad BackendClient::serverLoad(const std::string& instance,int generation)
 
 bool BackendClient::predict(const ServerInfo& h,const std::string& profile,const std::string& runtime,const Tuning& w) {
     const auto& target=profile.empty()?h.inference.profile:profile;
+    // Secondary cards encode even standard CUDA presets as per-stage routes.
+    const auto route=hybridRoute(target);
+    if (!route) return false;
+    const auto gpu=cudaIndex((*route)[0]);
+    if (gpu<0 || gpu!=cudaIndex((*route)[1]) || gpu!=cudaIndex((*route)[2])) return false;
+    auto canonical=*route;
+    for (auto& stage:canonical) stage=std::string("g0")+stage.back();
+    if (profileId(canonical).rfind("cuda-all",0)!=0) return false;
     if (!h.hybridPredict || !h.ready || !h.tuningAvailable || h.busy || h.shared || h.passthrough ||
         h.sharedActive.value_or(0) || connection_->remote || connection_->shared ||
         runtime!="auto" || h.inference.beatrice || h.backend!="hybrid" ||
-        (target!="cuda-all" && target!="cuda-all-e" && target!="cuda-all-d" && target!="cuda-all-f") ||
         h.inference.selection(profile,false,runtime,findSlot(h,h.slot))!=Inference::Block::None ||
         !validChunk(h.backend,w.chunk,h.hybridWideWindows) ||
         !validHybridContext(w.extraFrames,w.crossfadeFrames,h.hybridLongContext,h.hybridWideWindows) ||

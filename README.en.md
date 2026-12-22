@@ -6,7 +6,7 @@ Your usual “Hey, can you hear me?” might sound a little different today.
 
 Change your voice live on Windows, record a take or try a WAV clip first. Run [Voice Changer Server](https://github.com/yomihime/voice-changer) on your PC or connect to one on your LAN.
 
-[Download for Windows x64 · RC 3](https://github.com/yomihime/voice-changer/releases/tag/v1.0.0-rc.3)
+[Download for Windows x64 · RC 4](https://github.com/yomihime/voice-changer/releases/tag/v1.0.0-rc.4)
 
 ![Live view showing audio devices, inference time and buffer history](docs/images/live-en.png)
 
@@ -20,7 +20,7 @@ Connect only to a server you trust. Internet connections require HTTPS and pairi
 
 ## Try another sound
 
-With **Hybrid 1.19.0-rc.1** and a compatible RTX GPU, install TensorRT-RTX and PyTorch CUDA in Server. Select Auto in **Compute**. Presets A, E, D and F prefer TensorRT-RTX for supported 48 kHz RVC v2 PTH voices. The first compilation takes time. Later runs reuse the cache.
+With **Hybrid 1.19.0-rc.2** and a compatible RTX GPU, install TensorRT-RTX and PyTorch CUDA in Server. Select Auto in **Compute**. Presets A, E, D, F and G prefer TensorRT-RTX for supported 48 kHz RVC v2 PTH voices. The first compilation takes time. Later runs reuse the cache.
 
 Playing a game while you chat? Try 200 ms first, then 160 ms or 120 ms if playback stays smooth.
 

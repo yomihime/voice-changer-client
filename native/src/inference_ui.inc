@@ -30,6 +30,12 @@ std::string tierLabel(const std::string& id) {
     return tr("自定义");
 }
 
+std::string tierCaution(std::string_view id) {
+    if (id=="cuda-all") return tr("负载可能较高");
+    if (id=="cuda-all-g") return tr("音质可能下降");
+    return {};
+}
+
 std::string gpuLabel(int card) {return "CUDA "+std::to_string(card);}
 std::string ovLabel(int card) {return "OpenVINO GPU."+std::to_string(card);}
 std::string ovCardLabel(const vc::Inference& plan,int card) {
@@ -423,8 +429,9 @@ void inferencePanel(Layout& l,float w) {
         const bool enabled=why==Block::None;
         const float x=26+(cell+8)*i;
         const auto caption=experimental?tr(i==0?"内容特征":i==1?"音高检测":i==2?"解码器":"全部阶段"):ov>=0?ovTier(id):tierLabel(id);
-        const auto note=!enabled?routeReason(why==Block::Runtime?Block::Missing:why):chosen?(follow?tr("服务端默认"):tr("已选择")):
-            id=="cuda-all"?tr("高负载"):id=="cuda-all-g"?tr("低配置 / 多路"):
+        const auto caution=tierCaution(id);
+        const auto note=!enabled?routeReason(why==Block::Runtime?Block::Missing:why):
+            !caution.empty()?caution:chosen?(follow?tr("服务端默认"):tr("已选择")):
             (id=="cuda-all-e" || id=="ov-balanced" || (id=="ov-cpu-f32" && !allowed(ovRoute(ov,"ov-balanced"))))?tr("推荐"):"";
         l.button(key,x,214,cell,59,"",[route]{chooseRoute(route);},enabled,
             chosen&&enabled?Style::Soft:Style::Outline,caption+" "+note,chosen&&enabled);
@@ -446,12 +453,16 @@ void inferencePanel(Layout& l,float w) {
         for (char t:tierCodes) {
             if (plan.blocked(vc::profileId(stages,t),shared)!=Block::None) continue;
             if (t==vc::profileTier(effective)) index=int(labels.size());
-            labels.push_back(tierLabel(cudaPresets[tierCodes.find(t)]));
+            const auto id=cudaPresets[tierCodes.find(t)];
+            const auto caution=tierCaution(id);
+            labels.push_back(tierLabel(id)+(caution.empty()?"":" · "+caution));
             codes.push_back(t);
         }
-        l.text("inference.quality.title",226,287,w-460,42,tr("质量预设"),14,palette.ink,600,2);
+        const auto current=index<0?tr("自动"):tierLabel(cudaPresets[tierCodes.find(codes.at(index))]);
+        const auto caution=index<0?std::string{}:tierCaution(cudaPresets[tierCodes.find(codes.at(index))]);
+        l.text("inference.quality.title",226,287,w-460,42,caution.empty()?tr("质量预设"):caution,14,palette.ink,600,2);
         inferencePicker(l,"inference.quality",w-221,288,195,tr("质量预设"),
-            index<0?tr("自动"):labels.at(index),labels,index,[codes](int i){chooseRoute(overlay.stages,codes.at(i));});
+            current,labels,index,[codes](int i){chooseRoute(overlay.stages,codes.at(i));});
     } else if (!overlay.advanced) l.text("advanced.summary",238,287,w-278,42,tr("分别选择每个阶段的设备和精度"),14,palette.muted,500,2);
     const float foot=inferenceHeight()-104;
     if (plan.runtimeControls && !overlay.runtime.empty()) {
