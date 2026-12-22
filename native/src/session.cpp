@@ -71,8 +71,15 @@ Progress prepare(BackendClient& client, const Stop& stop, const Notify& report, 
     progress.host = options.shared ? client.acquireShared(options.sharedSlot,
         options.sharedPreview ? &*options.sharedPreview : nullptr, options.profile, options.runtime) : client.probe();
     if (!options.shared && (!options.profile.empty() || !options.runtime.empty() ||
-        (progress.host.inference.runtimeControls && !progress.host.inference.beatrice)))
-        progress.host=client.selectProfile(progress.host,options.profile,options.runtime);
+        (progress.host.inference.runtimeControls && !progress.host.inference.beatrice))) {
+        std::optional<Tuning> window;
+        if (progress.host.hybridWindow && progress.host.tuningAvailable && options.recallWindow)
+            window=options.recallWindow(progress.host);
+        progress.phase="preparing";
+        report(progress);
+        ensureRunning(stop);
+        progress.host=client.selectProfile(progress.host,options.profile,options.runtime,window?&*window:nullptr);
+    }
     ensureRunning(stop);
     if (options.restore && progress.host.tuningAvailable)
         progress.host = options.restore(client, progress.host);

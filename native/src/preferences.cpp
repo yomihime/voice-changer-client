@@ -159,6 +159,9 @@ void validateModels(const Json& models) {
         if (p.contains("volumeMode") && (!p.at("volumeMode").is_string() ||
                 !Tuning::validVolumeMode(p.at("volumeMode").get<std::string>())))
             throw std::runtime_error("Invalid volume mode");
+        if (p.contains("indexScope") && (!p.at("indexScope").is_string() ||
+                !Tuning::validIndexScope(p.at("indexScope").get<std::string>())))
+            throw std::runtime_error("Invalid index scope");
         if (p.contains("rmvpeThreshold")) {
             const auto& threshold=p.at("rmvpeThreshold");
             if (!threshold.is_number() || threshold<0 || threshold>1)
@@ -323,6 +326,8 @@ void Preferences::remember(unsigned short port,const ServerInfo& info) {
     if (t.tran < -24 || t.tran > 24 || !(t.indexRatio>=0 && t.indexRatio<=1) ||
         !(t.protect>=0 && t.protect<=0.5)) return;
     Json saved={{"tran",t.tran},{"indexRatio",t.indexRatio},{"protect",t.protect}};
+    if (m->supportsParameter("index_scope",info.backend) && Tuning::validIndexScope(t.indexScope))
+        saved["indexScope"]=t.indexScope;
     if (info.inference.beatrice && m->beatriceChunk(t.chunk)) saved["beatriceChunk"]=t.chunk;
     if (info.hybridContext && validHybridContext(t.extraFrames,t.crossfadeFrames,info.hybridLongContext,info.hybridWideWindows)) {
         if (info.hybridWideWindows && validChunk(info.backend,t.chunk,true)) saved["chunk"]=t.chunk;
@@ -404,6 +409,8 @@ Tuning Preferences::recall(unsigned short port,const ServerInfo& info) const {
     }
     if (m->supportsParameter("index",info.backend)) {
         desired.indexRatio=p->at("indexRatio").get<double>();
+        if (m->supportsParameter("index_scope",info.backend) && p->contains("indexScope"))
+            desired.indexScope=p->at("indexScope").get<std::string>();
         if (m->supportsParameter("protect",info.backend) && desired.indexRatio>0)
             desired.protect=p->at("protect").get<double>();
     }
@@ -413,9 +420,10 @@ Tuning Preferences::recall(unsigned short port,const ServerInfo& info) const {
 ServerInfo Preferences::restore(unsigned short port,BackendClient& client,const ServerInfo& info) const {
     const auto t=recall(port,info);
     auto& prior=info.tuning;
-    if (t.tran==prior.tran && t.speaker==prior.speaker && t.indexRatio==prior.indexRatio
+    if (t.chunk==prior.chunk && t.tran==prior.tran && t.speaker==prior.speaker && t.indexRatio==prior.indexRatio
         && t.protect==prior.protect && t.rmsMixRate==prior.rmsMixRate
         && t.volumeMode==prior.volumeMode && t.rmvpeThreshold==prior.rmvpeThreshold
+        && t.indexScope==prior.indexScope
         && t.extraFrames==prior.extraFrames && t.crossfadeFrames==prior.crossfadeFrames) return info;
     return client.applySettings(info,t);
 }

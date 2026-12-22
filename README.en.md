@@ -6,6 +6,8 @@ Your usual “Hey, can you hear me?” might sound a little different today.
 
 Change your voice live on Windows, record a take or try a WAV clip first. Run [Voice Changer Server](https://github.com/yomihime/voice-changer) on your PC or connect to one on your LAN.
 
+[Download for Windows x64 · RC 3](https://github.com/yomihime/voice-changer/releases/tag/v1.0.0-rc.3)
+
 ![Live view showing audio devices, inference time and buffer history](docs/images/live-en.png)
 
 ## Headphones on? Try a few words
@@ -14,11 +16,11 @@ Change your voice live on Windows, record a take or try a WAV clip first. Run [V
 2. Pick a voice and press F6 to apply it. For your first voice, import a trusted model in Model Manager.
 3. Choose your mic and main output. Set your headphones as the monitor, turn the volume down a little and start live conversion.
 
-Over LAN, choose a voice already on the server. To add, edit or remove a model, open Client on the server PC and connect locally.
+Connect only to a server you trust. Internet connections require HTTPS and pairing. Keep the connection code private. You can choose an existing voice remotely. To add, edit or remove models, connect locally on the server PC.
 
 ## Try another sound
 
-With **Hybrid 1.16+ and a matching Server**, you can choose a runtime in **Compute**. Auto prefers PyTorch for standard RVC v2 PTH voices on compatible NVIDIA GPUs. The top of the panel shows what’s in use.
+With **Hybrid 1.19.0-rc.1** and a compatible RTX GPU, install TensorRT-RTX and PyTorch CUDA in Server. Select Auto in **Compute**. Presets A, E, D and F prefer TensorRT-RTX for supported 48 kHz RVC v2 PTH voices. The first compilation takes time. Later runs reuse the cache.
 
 Playing a game while you chat? Try 200 ms first, then 160 ms or 120 ms if playback stays smooth.
 

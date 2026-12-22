@@ -355,6 +355,9 @@ void readCatalog(ServerInfo& result, const Json& info) {
         const auto& mix = field(info, "rmsMixRate");
         result.hybridContext = field(field(info, "clientCapabilities"), "hybridContext") == true;
         result.hybridWideWindows = field(field(info, "clientCapabilities"), "hybridWideWindows") == true;
+        result.hybridWindow = result.hybridWideWindows && result.hybridContext &&
+            field(field(info, "clientCapabilities"), "hybridWindow") == true;
+        result.hybridPredict=result.hybridWindow && field(field(info,"clientCapabilities"),"hybridPredict")==true;
         result.hybridMultiBlockFade = result.hybridContext && !result.inference.beatrice &&
             field(field(info, "clientCapabilities"), "hybridMultiBlockFade") == true;
         result.hybridLongContext = result.hybridContext && field(field(info, "clientCapabilities"), "hybridLongContext") == true;
@@ -363,6 +366,11 @@ void readCatalog(ServerInfo& result, const Json& info) {
             || (!result.hybridContext && (tuning.extraFrames != 7680 || tuning.crossfadeFrames != 2400))) return;
         tuning.speaker = speaker.get<int>();
         tuning.rmsMixRate = mix.get<double>();
+        if (info.contains("indexScope")) {
+            const auto& scope = field(info, "indexScope");
+            if (!scope.is_string() || !Tuning::validIndexScope(scope.get<std::string>())) return;
+            tuning.indexScope = scope.get<std::string>();
+        }
         if (info.contains("volumeMode")) {
             const auto& mode = field(info, "volumeMode");
             if (!mode.is_string() || !Tuning::validVolumeMode(mode.get<std::string>())) return;
@@ -580,7 +588,7 @@ ServerDeviceInfo describeServerDevice(const Json& host, const Json& info) {
         && field(runtime, "active").is_boolean() && field(runtime, "ownsAudio").is_boolean() && !d.state.empty()
         && field(field(host, "audio_session"), "version") == 1
         // A local Host can advertise its listener without restricting local controls.
-        // The authenticated remote probe also requires an explicit grant below.
+        // Remote probes also require LAN pairing and an explicit grant below.
         && (!field(host, "lan").contains("server_device_control")
             || field(host.at("lan"), "server_device_control") == true);
     return d;
@@ -614,6 +622,10 @@ ServerInfo describe(const Json& host, const Json& info) {
     const auto& pipeline = field(info, "pipelineInfo");
     const auto& model = field(host, "model");
     result.backend = label(field(pipeline, "backend"));
+    if (result.backend=="legacy" && label(field(pipeline,"nativeEngine")).rfind("rvcn-3.",0)==0) {
+        const auto provider=label(field(pipeline,"executionProvider"));
+        if (provider=="DirectML" || provider=="CPU") result.vccProvider=provider;
+    }
     result.rvcBackend = label(field(info, "rvcBackend"));
     const auto& engines = field(host, "engines");
     const bool hybrid = engines.is_array() && engines.size() == 1
@@ -637,6 +649,7 @@ ServerInfo describe(const Json& host, const Json& info) {
                 plan.runtimeControls=true;
                 plan.autoQuality=field(caps,"autoQuality")==true;
                 plan.runtime=label(field(caps,"runtime"));
+                plan.tensorRtx=field(pipeline,"accelerator")=="tensorrt-rtx";
                 plan.runtimePreference=label(field(caps,"runtimePreference"));
                 plan.runtimes=labels(field(caps,"runtimes"));
                 plan.sharedRuntimes=labels(field(caps,"sharedRuntimes"));
@@ -741,6 +754,7 @@ bool sameTuning(const Tuning& a, const Tuning& b) {
     return a.gpu == b.gpu && a.tran == b.tran && a.speaker == b.speaker && a.chunk == b.chunk
         && a.extraFrames == b.extraFrames && a.crossfadeFrames == b.crossfadeFrames
         && a.volumeMode == b.volumeMode && a.rmvpeThreshold == b.rmvpeThreshold
+        && a.indexScope == b.indexScope
         && a.silentThreshold == b.silentThreshold && a.rmsMixRate == b.rmsMixRate
         && a.indexRatio == b.indexRatio && a.protect == b.protect && a.f0Detector == b.f0Detector;
 }
@@ -824,6 +838,8 @@ void validateSettings(const ServerInfo& current, const ModelSlot& model, const T
                 && (current.hybridContext || (next.extraFrames == prior.extraFrames
                     && next.crossfadeFrames == prior.crossfadeFrames)),
             "Hybrid detector is fixed or context unsupported");
+    require(next.indexScope == prior.indexScope || (model.supportsParameter("index_scope", current.backend)
+            && Tuning::validIndexScope(next.indexScope)), "Invalid index scope");
     require(next.volumeMode == prior.volumeMode || (model.supportsParameter("volume_mode", current.backend)
             && Tuning::validVolumeMode(next.volumeMode)), "Invalid volume mode");
     require(next.rmvpeThreshold == prior.rmvpeThreshold || (model.supportsParameter("rmvpe_threshold", current.backend)
@@ -1174,6 +1190,7 @@ bool ModelSlot::supportsParameter(const std::string& key, const std::string& bac
         if (key == "speaker") return !speakers.empty();
         if (key == "rms_mix" || key == "volume_mode") return true;
         if (key == "rmvpe_threshold") return f0;
+        if (key == "index_scope") return supportsParameter("index", backend);
         if (key == "detector") return false;
     }
     if (key == "pitch" || key == "detector") return f0;
@@ -1193,37 +1210,96 @@ bool Catalog::canImport(const std::string& format) const {
     return (format == "pth" || format == "onnx") && contains(rvcFormats, format);
 }
 
-LanTarget LanTarget::parse(std::string line, unsigned short& port) {
-    const auto first=line.find_first_not_of(" \r\n\t");
-    require(first!=std::string::npos, "Invalid LAN connection");
-    line.erase(0,first);
-    line.erase(line.find_last_not_of(" \r\n\t")+1);
-    const auto colon=line.find(':'), space=line.find(' ');
-    require(colon<=15 && space>colon+1 && space<=colon+6, "Invalid LAN connection");
-    LanTarget out{line.substr(0,colon),line.substr(space+1)};
-    require(out.token.size()==64 && out.token.find_first_not_of("0123456789abcdef")==std::string::npos,
-            "Invalid LAN connection");
-    const auto number=[](const std::string& s,int limit){
-        require(!s.empty() && s.size()<=5 && (s.size()==1 || s[0]!='0') &&
-                s.find_first_not_of("0123456789")==std::string::npos, "Invalid LAN connection");
-        const int value=std::stoi(s);
-        require(value<=limit,"Invalid LAN connection");
-        return value;
-    };
+namespace {
+constexpr auto invalidTarget="Invalid remote connection";
+
+int decimal(const std::string& s,int limit) {
+    require(!s.empty() && s.size()<=5 && (s.size()==1 || s[0]!='0') &&
+            s.find_first_not_of("0123456789")==std::string::npos,invalidTarget);
+    const int value=std::stoi(s);
+    require(value<=limit,invalidTarget);
+    return value;
+}
+
+// Match the Host's RFC1918 / global unicast split. Reject other special-use
+// addresses, including loopback, CGNAT and documentation networks.
+bool privateIPv4(const std::string& address) {
     int parts[4]{};
     std::size_t pos=0;
     for(int i=0;i<4;++i) {
-        const auto end=out.address.find('.',pos);
-        require((end==std::string::npos)==(i==3),"Invalid LAN connection");
-        parts[i]=number(out.address.substr(pos,end-pos),255);
+        const auto end=address.find('.',pos);
+        require((end==std::string::npos)==(i==3),invalidTarget);
+        parts[i]=decimal(address.substr(pos,end-pos),255);
         pos=end+1;
     }
-    require(parts[0]==10 || (parts[0]==172 && parts[1]>=16 && parts[1]<=31) ||
-            (parts[0]==192 && parts[1]==168), "Invalid LAN connection");
-    const int parsed=number(line.substr(colon+1,space-colon-1),65535);
-    require(parsed>0,"Invalid LAN connection");
+    const auto [a,b,c,d]=parts;
+    if (a==10 || (a==172 && b>=16 && b<=31) || (a==192 && b==168)) return true;
+    require(a!=0 && a!=127 && a<224 && !(a==100 && b>=64 && b<=127) &&
+            !(a==169 && b==254) && !(a==192 && b==0 && (c==2 || (c==0 && d!=9 && d!=10))) &&
+            !(a==198 && (b==18 || b==19 || (b==51 && c==100))) && !(a==203 && b==0 && c==113),
+            invalidTarget);
+    return false;
+}
+
+void validateDomain(const std::string& address) {
+    require(address.find('.')!=std::string::npos &&
+            address.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-")==std::string::npos,
+            invalidTarget);
+    std::size_t start=0;
+    for (;;) {
+        const auto end=address.find('.',start);
+        const auto label=address.substr(start,end-start);
+        require(!label.empty() && label.size()<=63 && label.front()!='-' && label.back()!='-',invalidTarget);
+        if (end==std::string::npos) {
+            require(std::isalpha(static_cast<unsigned char>(label.front())) && _stricmp(label.c_str(),"localhost")!=0,
+                    invalidTarget);
+            return;
+        }
+        start=end+1;
+    }
+}
+} // namespace
+
+void LanTarget::validate(bool legacy) const {
+    require(!address.empty() && address.size()<=253,invalidTarget);
+    const bool ipv4=address.find_first_not_of("0123456789.")==std::string::npos;
+    const bool lan=ipv4 && privateIPv4(address);
+    if (!ipv4) validateDomain(address);
+    if (legacy) require(lan && !token.empty(),invalidTarget);
+    if (!lan) require(https && !token.empty(),invalidTarget);
+    if (!token.empty())
+        require(https && token.size()==64 && token.find_first_not_of("0123456789abcdef")==std::string::npos,
+                invalidTarget);
+}
+
+LanTarget LanTarget::parse(std::string line, unsigned short& port) {
+    const auto first=line.find_first_not_of(" \r\n\t");
+    require(line.size()<=maxLine && first!=std::string::npos,invalidTarget);
+    line.erase(0,first);
+    line.erase(line.find_last_not_of(" \r\n\t")+1);
+    const bool tls=line.rfind("https://",0)==0;
+    const bool plain=line.rfind("http://",0)==0;
+    line.erase(0,tls?8:plain?7:0);
+    const auto colon=line.find(':'), space=line.find(' ');
+    require(colon<space,invalidTarget);
+    LanTarget out{line.substr(0,colon),space==std::string::npos?"":line.substr(space+1),!plain};
+    out.validate(!tls && !plain);
+    const int parsed=decimal(line.substr(colon+1,space-colon-1),65535);
+    require(parsed>0,invalidTarget);
     port=static_cast<unsigned short>(parsed);
     return out;
+}
+
+std::wstring LanTarget::authorization() const {
+    // Also validate programmatically constructed targets before any request.
+    validate();
+    if (token.empty()) return {};
+    return L"Authorization: Bearer "+std::wstring(token.begin(),token.end())+L"\r\n";
+}
+
+bool LanTarget::pairedLan() const {
+    return secure() && !token.empty() && address.find_first_not_of("0123456789.")==std::string::npos &&
+           privateIPv4(address);
 }
 
 struct BackendClient::Connection {
@@ -1242,15 +1318,16 @@ struct BackendClient::Connection {
     ServerInfo observed;
     std::function<bool()> stop;
 
+    const bool remote, secure, pairedLan;
     std::wstring authorization;
-    Connection(unsigned short port, std::function<bool()> cancelled, const LanTarget& target) : stop(std::move(cancelled)) {
+    Connection(unsigned short port, std::function<bool()> cancelled, const LanTarget& target)
+        : stop(std::move(cancelled)), remote(target.remote()), secure(target.secure()), pairedLan(target.pairedLan()) {
         check(session != nullptr);
         require(port != 0, "Invalid Host port");
         std::wstring address=L"127.0.0.1";
-        if(target.remote()) {
-            LanTarget::parse(target.address+":"+std::to_string(port)+" "+target.token,port);
+        if (remote) {
+            authorization=target.authorization();
             address.assign(target.address.begin(),target.address.end());
-            authorization=L"Authorization: Bearer "+std::wstring(target.token.begin(),target.token.end())+L"\r\n";
         }
         host.reset(WinHttpConnect(session.get(), address.c_str(), port, 0));
         check(host != nullptr);
@@ -1360,13 +1437,13 @@ struct BackendClient::Connection {
     Json request(const wchar_t* path, std::size_t limit, int timeoutMs, std::string body = {},
                  const wchar_t* headers = L"Content-Type: application/json\r\n", bool upgrade = false) {
         Handle http{WinHttpOpenRequest(host.get(), body.empty() ? L"GET" : L"POST", path,
-            nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, authorization.empty()?0:WINHTTP_FLAG_SECURE), WinHttpCloseHandle};
+            nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, secure?WINHTTP_FLAG_SECURE:0), WinHttpCloseHandle};
         check(http != nullptr);
         DWORD disabled = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
         check(WinHttpSetOption(http.get(), WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled)) != FALSE);
         check(WinHttpSetTimeouts(http.get(), 1000, 1500, 3000, timeoutMs) != FALSE);
         if (upgrade) {
-            require(authorization.empty(), "Local audio channel required");
+            require(!remote, "Local audio channel required");
             check(WinHttpSetOption(http.get(), WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0) != FALSE);
         }
         auto pending = std::make_unique<Transfer>();
@@ -1437,7 +1514,8 @@ struct BackendClient::Connection {
         const auto split=text.find(':');
         const auto last=text.rfind(':');
         const bool modelRuntime=std::string_view(key)=="modelSlotIndex" && split!=std::string::npos;
-        const auto result = request(L"/api/v1/session/update_settings", 4 * 1024 * 1024, profile || runtime || modelRuntime?310000:60000,
+        const bool window=std::string_view(key)=="hybridWindow";
+        const auto result = request(L"/api/v1/session/update_settings", 4 * 1024 * 1024, profile || runtime || modelRuntime || window?310000:60000,
             std::string("key=") + key + "&val=" + text,
             L"Content-Type: application/x-www-form-urlencoded\r\n");
         const bool selection = std::string_view(key) == "beatriceSelection";
@@ -1448,6 +1526,10 @@ struct BackendClient::Connection {
         // Atomic slot + engine selection has no independent setting to echo.
         const bool confirmed = selection
             ? integer(slot, 0, 499) && std::to_string(slot.get<int>()) + ":" + label(field(pipeline, "backend")) == text
+            : window ? preference==text.substr(0,split) && integer(field(result,"serverReadChunkSize"),1,375)
+                    && integer(field(result,"extraConvertSize"),0,480000) && integer(field(result,"crossFadeOverlapSize"),0,48000)
+                    && text.substr(text.find(':',split+1))==":"+field(result,"serverReadChunkSize").dump()
+                        +":"+field(result,"extraConvertSize").dump()+":"+field(result,"crossFadeOverlapSize").dump()
             : runtime ? preference==text
             : modelRuntime ? integer(slot,0,499) && preference==text.substr(0,split)
                     && std::to_string(slot.get<int>())==text.substr(last+1)
@@ -1546,6 +1628,29 @@ ServerInfo BackendClient::probe() {
     return probeForWrite(false);
 }
 
+Preparation BackendClient::preparation(const std::string& instance,int generation) {
+    // The Host knows what the Worker is doing even before /info is available.
+    const auto host=connection_->request(L"/api/v1/status",65536,850);
+    const auto& worker=field(host,"worker");
+    if (field(host,"service_id")!="voice-changer-host" || field(host,"api_version")!=1 ||
+        (!instance.empty() && (field(host,"instance_id")!=instance || field(worker,"generation")!=generation)))
+        return {};
+    const bool starting=field(worker,"state")=="starting";
+    if (!starting && field(worker,"state")!="ready") return {};
+    const auto& step=field(worker,"preparation");
+    const auto phase=label(field(step,"phase")), stage=label(field(step,"stage"));
+    Preparation result;
+    for (auto name:{"runtime","load","stage","convert","cache","compile","transfer","warm","predict"})
+        if (phase==name) result.phase=phase;
+    if (result.phase.empty() && starting) result.phase="runtime";
+    if (stage=="vec" || stage=="f0" || stage=="rvc") result.stage=stage;
+    if (integer(field(step,"total"),1,3) && integer(field(step,"done"),0,field(step,"total").get<int>())) {
+        result.done=field(step,"done").get<int>();
+        result.total=field(step,"total").get<int>();
+    }
+    return result;
+}
+
 Json BackendClient::Connection::status() {
     using namespace std::chrono;
     const auto deadline = steady_clock::now() + seconds(4);
@@ -1557,7 +1662,10 @@ Json BackendClient::Connection::status() {
         require(field(host, "service_id") == "voice-changer-host" && field(host, "api_version") == 1
                 && !label(field(host, "instance_id")).empty(), "Incompatible VCC Host");
         const auto& worker = field(host, "worker");
-        require(field(worker, "state") == "ready" && integer(field(worker, "generation"), 1),
+        const auto state=label(field(worker,"state"));
+        require(state!="failed" && state!="error" && state!="crashed","VCC Worker failed");
+        require(state!="stopped" && state!="stopping" && state!="absent","VCC Worker stopped");
+        require(state=="ready" && integer(field(worker, "generation"), 1),
             "VCC Worker not ready");
         // Long inference can temporarily prevent the Worker from publishing telemetry.
         if (field(worker, "telemetry_fresh") == true) break;
@@ -1575,7 +1683,29 @@ ServerLoad BackendClient::serverLoad(const std::string& instance,int generation)
     return loadSnapshot(host);
 }
 
-ServerInfo BackendClient::selectProfile(const ServerInfo& expected,const std::string& profile,const std::string& runtime) {
+bool BackendClient::predict(const ServerInfo& h,const std::string& profile,const std::string& runtime,const Tuning& w) {
+    const auto& target=profile.empty()?h.inference.profile:profile;
+    if (!h.hybridPredict || !h.ready || !h.tuningAvailable || h.busy || h.shared || h.passthrough ||
+        h.sharedActive.value_or(0) || connection_->remote || connection_->shared ||
+        runtime!="auto" || h.inference.beatrice || h.backend!="hybrid" ||
+        (target!="cuda-all" && target!="cuda-all-e" && target!="cuda-all-d" && target!="cuda-all-f") ||
+        h.inference.selection(profile,false,runtime,findSlot(h,h.slot))!=Inference::Block::None ||
+        !validChunk(h.backend,w.chunk,h.hybridWideWindows) ||
+        !validHybridContext(w.extraFrames,w.crossfadeFrames,h.hybridLongContext,h.hybridWideWindows) ||
+        h.instance.empty() || h.instance.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-")!=std::string::npos ||
+        h.modelInstance.size()!=32 || h.modelInstance.find_first_not_of("0123456789abcdef")!=std::string::npos)
+        return false;
+    if (target==h.inference.profile && runtime==h.inference.runtimePreference && w.chunk==h.tuning.chunk &&
+        w.extraFrames==h.tuning.extraFrames && w.crossfadeFrames==h.tuning.crossfadeFrames) return false;
+    const auto hint=std::to_string(h.slot)+":"+h.modelInstance+":"+target+":"+std::to_string(w.chunk)+":"+
+        std::to_string(w.extraFrames)+":"+std::to_string(w.crossfadeFrames);
+    const auto headers=L"Content-Type: application/json\r\nX-VCC-Instance: "+std::wstring(h.instance.begin(),h.instance.end())+
+        L"\r\nX-VCC-Generation: "+std::to_wstring(h.generation)+L"\r\nX-VCC-Preset: "+std::wstring(hint.begin(),hint.end())+L"\r\n";
+    return field(connection_->request(L"/api/v1/hybrid/predict",4096,1200,"{}",headers.c_str()),"accepted")==true;
+}
+
+ServerInfo BackendClient::selectProfile(const ServerInfo& expected,const std::string& profile,const std::string& runtime,
+                                        const Tuning* window) {
     const auto preference=runtime.empty() && expected.inference.runtimeControls?std::string{"auto"}:runtime;
     const auto permitted=[&](const ServerInfo& h) {
         return h.inference.selection(profile,false,preference,findSlot(h,h.slot))==Inference::Block::None;
@@ -1587,14 +1717,26 @@ ServerInfo BackendClient::selectProfile(const ServerInfo& expected,const std::st
     checkSlot(expected,prior,prior.slot);
     require(prior.ready && permitted(prior),"shared_profile");
     const auto& target=profile.empty()?prior.inference.profile:profile;
-    if (target==prior.inference.profile && preference==prior.inference.runtimePreference &&
+    auto planned=prior.tuning;
+    if (window && prior.hybridWindow && prior.tuningAvailable && !prior.inference.beatrice &&
+        prior.inference.runtimeControls && !connection_->remote) {
+        planned.chunk=window->chunk;
+        planned.extraFrames=window->extraFrames;
+        planned.crossfadeFrames=window->crossfadeFrames;
+        validateSettings(prior,checkSlot(expected,prior,prior.slot),planned);
+    }
+    const bool reshape=!sameTuning(prior.tuning,planned);
+    if (!reshape && target==prior.inference.profile && preference==prior.inference.runtimePreference &&
         (profile.empty() || !prior.inference.autoQuality)) return prior;
-    if (profile.empty()) connection_->setting("hybridRuntime",preference);
+    if (reshape) connection_->setting("hybridWindow",preference+":"+profile+":"+std::to_string(planned.chunk)
+        +":"+std::to_string(planned.extraFrames)+":"+std::to_string(planned.crossfadeFrames));
+    else if (profile.empty()) connection_->setting("hybridRuntime",preference);
     else connection_->setting("hybridProfile",preference.empty()?profile:preference+":"+profile);
     auto actual=readback(*this,prior,prior.slot);
     require(actual.backend=="hybrid" && (profile.empty()?prior.inference.acceptsQuality(actual.inference):
         actual.inference.profile==target && !actual.inference.autoQuality)
-        && actual.inference.runtimePreference==preference && permitted(actual),"Hybrid profile readback failed");
+        && actual.inference.runtimePreference==preference && permitted(actual)
+        && (!reshape || (actual.tuningAvailable && sameTuning(actual.tuning,planned))),"Hybrid profile readback failed");
     return actual;
 }
 
@@ -1618,7 +1760,7 @@ ServerInfo BackendClient::acquireShared(std::optional<int> slot, const ServerInf
     if ((engine=="vcc" && backend=="legacy") ||
         ((engine=="vcc" || engine=="rvc-official") && backend=="official")) {
         require(profile.empty() && runtime.empty(),"shared_profile");
-        require(c.authorization.empty(), "Shared RVC requires a local Host");
+        require(!c.remote, "Shared RVC requires a local Host");
         require(device.size() > 5 && device.rfind("cuda:", 0) == 0
                 && device.find_first_not_of("0123456789", 5) == std::string::npos,
             "Shared RVC requires CUDA");
@@ -1665,9 +1807,9 @@ ServerInfo BackendClient::probeForWrite(bool reserve) {
     if (info.inference.runtimeControls && !connection_->shared)
         info.inference.defaultProfile=info.inference.profile;
     // A local status response can also describe a separate LAN listener.
-    info.remoteHost = !connection_->authorization.empty();
+    info.remoteHost = connection_->remote;
     const auto& session = field(host, "audio_session");
-    info.binaryPcm = connection_->authorization.empty() && field(session, "binary_pcm") == true;
+    info.binaryPcm = !connection_->remote && field(session, "binary_pcm") == true;
     const auto& capacity = field(session, "shared_capacity");
     const auto& active = field(session, "shared_active");
     if (integer(capacity, 0)) info.sharedCapacity = capacity.get<int>();
@@ -1727,9 +1869,10 @@ ServerInfo BackendClient::probeForWrite(bool reserve) {
         const auto& value = field(metrics, key);
         if (value.is_number() && value >= 0) info.sessionMetrics.emplace(key, value.get<double>());
     }
-    if(!connection_->authorization.empty()) {
+    if(connection_->remote) {
         info.modelManagement=false;
-        if(field(field(host,"lan"),"server_device_control")!=true) info.serverDevice.available=false;
+        if(!connection_->pairedLan || field(field(host,"lan"),"server_device_control")!=true)
+            info.serverDevice.available=false;
     }
     connection_->observed = info;
     return info;
@@ -2119,14 +2262,19 @@ ServerInfo BackendClient::applySettings(const ServerInfo& expected, const Tuning
             permitted.speaker = desired.speaker;
             permitted.rmsMixRate = desired.rmsMixRate;
             permitted.volumeMode = desired.volumeMode;
+            permitted.indexScope = desired.indexScope;
             permitted.rmvpeThreshold = desired.rmvpeThreshold;
             if (current.hybridContext) permitted.crossfadeFrames = desired.crossfadeFrames;
         }
         require(sameTuning(desired, permitted), "Unsupported shared tuning change");
     }
-    require(connection_->authorization.empty() || current.shared || desired.rmsMixRate == current.tuning.rmsMixRate,
-        "RMS mix unavailable on LAN");
+    require(!connection_->remote || current.shared || desired.rmsMixRate == current.tuning.rmsMixRate,
+        "RMS mix unavailable on remote Host");
     validateSettings(current, checkSlot(expected, current, current.slot), desired);
+    if (current.hybridWindow && current.inference.runtimeControls && !current.inference.beatrice &&
+        !connection_->shared && !connection_->remote && current.tuning.chunk!=desired.chunk &&
+        current.tuning.extraFrames!=desired.extraFrames)
+        current=selectProfile(current,{},current.inference.runtimePreference,&desired);
 
     // Validate the whole edit before any write. Each readback is also the
     // precondition for the next change. The Worker has no revision or rollback.
@@ -2143,6 +2291,7 @@ ServerInfo BackendClient::applySettings(const ServerInfo& expected, const Tuning
     apply("f0Detector", &Tuning::f0Detector);
     apply("tran", &Tuning::tran);
     apply("dstId", &Tuning::speaker);
+    apply("indexScope", &Tuning::indexScope);
     apply("indexRatio", &Tuning::indexRatio);
     apply("protect", &Tuning::protect);
     apply("volumeMode", &Tuning::volumeMode);

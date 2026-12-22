@@ -104,7 +104,8 @@ class Handler(BaseHTTPRequestHandler):
                 api_version=1,
                 audio_session=None if mode == "lease_old" else dict(version=1),
                 instance_id="new" if mode == "changed_instance" and second else "fixture",
-                worker=dict(state="starting" if mode == "offline" else "ready",
+                worker=dict(state={"offline": "starting", "worker_failed": "failed", "worker_absent": "absent",
+                                   "worker_off": "stopped"}.get(mode, "ready"),
                             generation=2 if mode == "changed_worker" and second else 1,
                             telemetry_fresh=not stale),
                 model=dict(ready=None) if stale else dict(slot=0 if mode == "mismatch" else 7, **pipeline),
@@ -444,6 +445,8 @@ class Handler(BaseHTTPRequestHandler):
                                               version="v1" if mode == "hybrid_version" else
                                                   "v2.2" if mode == "hybrid_session" else "v2.1",
                                               parameters=["pitch", "index", "protect", "rms_mix", "speaker"]))
+                if mode == "hybrid_session" and "indexScope" in state:
+                    active["descriptor"]["parameters"].append("index_scope")
                 other.update(revision="1"*64, speakers={"0": "A"},
                              descriptor=dict(family="RVC", format="onnx", backends=["hybrid"],
                                              version="v2", parameters=["pitch", "rms_mix"]))
@@ -647,6 +650,7 @@ def cases():
     for mode, error in {
         "redirect": "HTTP 307", "oversize": "too large", "malformed": "Invalid VCC JSON",
         "wrong_host": "Incompatible VCC Host", "offline": "Worker not ready",
+        "worker_failed": "Worker failed", "worker_absent": "Worker stopped", "worker_off": "Worker stopped",
         "lease_busy": "session_busy", "lease_bad": "Invalid Host session token",
         "lease_old": "Host session support required",
     }.items():

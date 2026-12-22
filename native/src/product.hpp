@@ -57,8 +57,9 @@ inline Release appRelease(const std::filesystem::path& bin,const char* app) {
     if (label.empty()) return {};
     return {label,localDate(doc["publishedAt"])};
 }
-inline std::string engineName(const std::string& id) {
-    if (id=="vcc") return "VCC Legacy";
+inline std::string engineName(const std::string& id,const std::string& installed={}) {
+    if (id=="vcc") return installed.rfind("3.",0)==0?"VCC v3":
+        installed.rfind("1.",0)==0?"VCC Legacy":"VCC";
     if (id=="rvc-official") return "RVC Official";
     if (id=="rvc-hybrid") return "Hybrid";
     return {};
@@ -94,25 +95,34 @@ inline std::string publicVersion(const std::string& label) {
 }
 
 inline std::string engineLabel(const vc::ServerInfo& h) {
-    auto name=engineName(h.engineId);
+    auto name=engineName(h.engineId,h.engineVersion);
     if (!name.empty()) return name;
     return h.backend=="hybrid"?"Hybrid":h.backend=="official"?"RVC Official":
         h.backend=="legacy"?"VCC Legacy":vc::isBeatriceBackend(h.backend)?"Beatrice":"unknown";
+}
+
+inline std::string computeLabel(const vc::ServerInfo& h) {
+    const auto hardware=device(h.device);
+    if (h.backend=="legacy" && h.vccProvider=="DirectML")
+        return hardware.rfind("CUDA ",0)==0?"DirectML "+hardware.substr(5):"DirectML";
+    return hardware;
 }
 
 inline std::string diagnostics(const std::string& release,const vc::ServerInfo& h,
                                bool shared,bool failed,bool overloaded,bool monitorOffline) {
     const bool connected=!h.instance.empty();
     std::string report="Voice Changer Client "+(release.empty()?"dev":publicVersion(release))+
-        "\nWindows x64 / WASAPI\nConnection: "+(!connected?"offline":h.remoteHost?"LAN":"local")+
+        "\nWindows x64 / WASAPI\nConnection: "+(!connected?"offline":h.remoteHost?"remote":"local")+
         "\nSession: "+(shared?"shared":"exclusive")+"\nError: "+(failed?"yes":"no");
     if (connected) {
         const auto& runtime=h.inference.runtime;
-        const auto compute=device(h.device);
+        auto compute=computeLabel(h);
+        if (compute.rfind("CUDA ",0)==0 || compute.rfind("DirectML ",0)==0)
+            compute.resize(compute.find(' '));
         report+="\nHost API v1 / Server "+publicVersion(h.serverVersion)+
             "\nEngine: "+engineLabel(h)+" "+publicVersion(h.engineVersion)+
-            "\nRuntime: "+(vc::validRuntime(runtime)?runtime:"unknown")+
-            "\nCompute: "+(compute.rfind("CUDA ",0)==0?"CUDA":compute)+
+            "\nRuntime: "+(h.inference.tensorRtx?"TensorRT-RTX":vc::validRuntime(runtime)?runtime:"unknown")+
+            "\nCompute: "+compute+
             "\nModel ready: "+(h.ready?"yes":"no");
     }
     report+=std::string("\nOverload: ")+(overloaded?"yes":"no")+

@@ -33,6 +33,7 @@ struct Options {
     bool autoClear = true;
     int bufferLimitMs = 600;
     // Optional desktop preset or per-file CLI tuning, applied before warm-up.
+    std::function<Tuning(const ServerInfo&)> recallWindow;
     std::function<ServerInfo(BackendClient&,const ServerInfo&)> restore;
     Processing processing;
     Effects effects;

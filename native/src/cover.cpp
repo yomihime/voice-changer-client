@@ -34,16 +34,15 @@ std::wstring resource(const ModelSlot& model) {
 Pixels fetch(unsigned short port,const std::wstring& path,const LanTarget& target) {
     std::wstring address=L"127.0.0.1",header;
     if (target.remote()) {
-        LanTarget::parse(target.address+":"+std::to_string(port)+" "+target.token,port);
+        header=target.authorization();
         address.assign(target.address.begin(),target.address.end());
-        header=L"Authorization: Bearer "+std::wstring(target.token.begin(),target.token.end())+L"\r\n";
     }
     Internet session(WinHttpOpen(L"VCNative/1",WINHTTP_ACCESS_TYPE_NO_PROXY,nullptr,nullptr,0),WinHttpCloseHandle);
     if (!session || !WinHttpSetTimeouts(session.get(),500,500,800,1000)) return {};
     Internet server(WinHttpConnect(session.get(),address.c_str(),port,0),WinHttpCloseHandle);
     if (!server) return {};
     Internet get(WinHttpOpenRequest(server.get(),L"GET",path.c_str(),nullptr,nullptr,nullptr,
-                                    WINHTTP_FLAG_ESCAPE_DISABLE|(target.remote()?WINHTTP_FLAG_SECURE:0)),WinHttpCloseHandle);
+                                    WINHTTP_FLAG_ESCAPE_DISABLE|(target.secure()?WINHTTP_FLAG_SECURE:0)),WinHttpCloseHandle);
     DWORD flags=WINHTTP_DISABLE_REDIRECTS|WINHTTP_DISABLE_AUTHENTICATION|WINHTTP_DISABLE_COOKIES;
     DWORD status=0,size=sizeof status;
     if (!get || !WinHttpSetOption(get.get(),WINHTTP_OPTION_DISABLE_FEATURE,&flags,sizeof flags)

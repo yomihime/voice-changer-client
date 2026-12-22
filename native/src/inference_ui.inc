@@ -234,7 +234,7 @@ std::string runtimeLabel(const std::string& id) {
 }
 
 std::string activeProfile(const vc::Inference& plan) {
-    return (plan.runtimeControls?runtimeLabel(plan.runtime)+" · ":"")+presetLabel(plan.profile);
+    return (plan.tensorRtx?"TensorRT-RTX · ":plan.runtimeControls?runtimeLabel(plan.runtime)+" · ":"")+presetLabel(plan.profile);
 }
 
 void inferenceButton(Layout& l,float x,float y,float w,const View& v) {
@@ -482,6 +482,7 @@ void inferencePanel(Layout& l,float w) {
         client.desktop.hybridProfile=overlay.profile;
         if (plan.runtimeControls) client.desktop.hybridRuntime=overlay.runtime;
         client.captureSettings();
+        { std::lock_guard lock(client.mutex); client.queuePrediction(); }
         overlay.dismiss();
     },!v.running && blocked==Block::None,Style::Primary);
 }
@@ -507,7 +508,8 @@ void inferenceStrip(Layout& l,float w,const View& v) {
     const float split=w-(loadVisible?516:330);
     l.text("voice.name",74,7,split-84,29,h.slot<0?tr("暂无可选模型"):h.modelName.empty()?"#"+std::to_string(h.slot):h.modelName,17,palette.ink,650);
     const auto base=h.inference.followProfile();
-    const auto current=!hybrid?(vc::isBeatriceBackend(h.backend)?"Beatrice V2":h.backend=="official"?"Official":"Legacy")+std::string("   ·   ")+h.device:
+    const auto current=!hybrid?(vc::isBeatriceBackend(h.backend)?"Beatrice V2":h.backend=="official"?"Official":
+        h.vccProvider.empty()?"VCC Legacy":"VCC v3")+std::string("   ·   ")+product::computeLabel(h):
         h.inference.beatrice?"Beatrice  ·  "+beatriceDevice(h.inference,v.running?h.inference.profile:saved.empty()?base:saved):
         v.running && p.phase!="connecting"?activeProfile(h.inference):
         saved.empty()?tr("跟随服务端")+"  ·  "+presetLabel(base.empty()?h.inference.profile:base):

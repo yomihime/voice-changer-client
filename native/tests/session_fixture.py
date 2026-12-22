@@ -122,14 +122,18 @@ def main(exe):
 
             server.scenario = "hybrid_session"
             server.settings = hybrid_settings()
+            server.settings["indexScope"] = "auto"
             for chunk in (45, 75):
                 server.blocks = [[], []]
                 server.requests.clear()
+                scope = "short" if chunk == 45 else "full"
                 result = command("tune", "--pitch", "-5", "--speaker", "1", "--index-rate", "0.4",
+                                 "--index-scope", scope,
                                  "--protect", "0.25", "--rms-mix", "0.35", "--chunk", str(chunk))
                 assert result["ready"] and result["backend"] == "hybrid" and result["device"] == "cuda:0"
                 assert result["version"] == "v2.2"
                 assert result["speaker"] == 1 and result["pitch"] == -5 and result["indexRatio"] == 0.4
+                assert result["indexScope"] == scope and server.settings["indexScope"] == scope
                 assert result["protect"] == 0.25 and result["rmsMixRate"] == 0.35
                 assert result["blockFrames"] == chunk * 128
                 assert run(cmd, 0)["phase"] == "complete"

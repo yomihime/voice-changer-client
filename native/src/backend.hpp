@@ -35,6 +35,7 @@ struct Inference {
     std::map<int,std::string> openvinoDevices;
     bool stageControls=false, beatrice=false;
     bool runtimeControls=false, autoQuality=false;
+    bool tensorRtx=false;
     std::string runtime, runtimePreference;
     std::vector<std::string> runtimes, sharedRuntimes, cudaRuntimes;
     std::string followProfile() const { return defaultProfile.empty()?profile:defaultProfile; }
@@ -132,6 +133,10 @@ struct Tuning {
     double rmsMixRate = 0;
     double rmvpeThreshold = .03;
     std::string volumeMode = "rms";
+    std::string indexScope = "auto";
+    static bool validIndexScope(const std::string& scope) {
+        return scope=="auto" || scope=="full" || scope=="recent" || scope=="short";
+    }
     static bool validVolumeMode(const std::string& mode) {
         return mode=="rms" || mode=="sqrt" || mode=="off";
     }
@@ -177,6 +182,8 @@ struct ServerInfo {
     int generation = 0;
     bool tuningAvailable = false;
     bool hybridContext = false, hybridLongContext = false, hybridWideWindows = false, hybridRvcV2 = false;
+    bool hybridWindow = false;
+    bool hybridPredict = false;
     bool hybridMultiBlockFade = false;
     std::string modelInstance; // Optional Worker runtime UUID, changes even on a same-slot reload.
     bool modelManagement = false;
@@ -200,7 +207,7 @@ struct ServerInfo {
     std::map<std::string, double> stageMs; // Last successful Hybrid block, when available.
     Inference inference;
     ServerLoad load;
-    std::string serverVersion, engineVersion, engineId;
+    std::string serverVersion, engineVersion, engineId, vccProvider;
     bool remoteHost=false;
 };
 
@@ -213,11 +220,23 @@ struct ServerMetrics {
     float processing = -1, workerQueue = -1, hostQueue = -1, rtf = -1;
 };
 
-// LAN credentials live only for the selected connection, never in client.json.
+// Remote credentials live only for the selected connection, never in client.json.
 struct LanTarget {
     std::string address, token;
+    bool https=true;
+    static constexpr std::size_t maxLine=384;
     bool remote() const { return !address.empty(); }
+    bool secure() const { return remote() && https; }
+    bool pairedLan() const;
+    std::wstring authorization() const;
     static LanTarget parse(std::string line, unsigned short& port);
+private:
+    void validate(bool legacy=false) const;
+};
+
+struct Preparation {
+    std::string phase, stage;
+    int done=0,total=0;
 };
 
 // One synchronous connection per worker. Only begin() resets the stream.
@@ -229,8 +248,11 @@ public:
     BackendClient& operator=(const BackendClient&) = delete;
 
     ServerInfo probe();
+    Preparation preparation(const std::string& instance,int generation);
     ServerLoad serverLoad(const std::string& instance,int generation);
-    ServerInfo selectProfile(const ServerInfo& expected,const std::string& profile,const std::string& runtime={});
+    bool predict(const ServerInfo&,const std::string& profile,const std::string& runtime,const Tuning&);
+    ServerInfo selectProfile(const ServerInfo& expected,const std::string& profile,const std::string& runtime={},
+                             const Tuning* window=nullptr);
     // A desktop preview pins the intended catalog entry across leases.
     ServerInfo acquireShared(std::optional<int> slot = {}, const ServerInfo* preview = nullptr,
                              const std::string& profile = {},const std::string& runtime = {});
