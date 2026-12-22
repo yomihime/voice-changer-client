@@ -100,7 +100,7 @@ Hybrid 1.9、VCC 1.2、Official 1.2 以降では、同じサーバーで RVC v2 
 <a id="rtx"></a>
 **対応する CUDA 環境では「高品質 E」が初期設定です。** 普段は E を使い、負荷が高ければ「バランス D」、さらに軽くするなら「高速 F」を選びます。保存した選択は維持されます。
 
-Hybrid 1.19.0-rc.1 で TensorRT-RTX を使うには、Server に TensorRT-RTX と PyTorch CUDA を導入し、Client で「自動」と A・E・D・F のいずれかを選びます。標準の埋め込みモデルを使う 48 kHz・F0 ありの RVC v2 PTH が対象です。初回はコンパイルが終わるまで接続を維持してください。次回からはキャッシュを再利用します。元の PTH を直接使う場合は PyTorch CUDA を指定します。
+Hybrid 1.19.0-rc.2 で TensorRT-RTX を使うには、Server に TensorRT-RTX と PyTorch CUDA を導入し、Client で「自動」と A・E・D・F・G のいずれかを選びます。標準の埋め込みモデルを使う 48 kHz・F0 ありの RVC v2 PTH が対象です。初回はコンパイルが終わるまで接続を維持してください。次回からはキャッシュを再利用します。元の PTH を直接使う場合は PyTorch CUDA を指定します。
 
 サーバーで品質の自動選択が有効な場合（`inference.autoQuality` が `true`）、モデルを読み込んだ時点で A または E に決まります。品質を明示した場合はその設定を使い、指定した品質で読み込めない場合は切替を中止します。
 
