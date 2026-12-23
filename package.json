@@ -2,6 +2,12 @@
   "name": "@voice-changer/frontend",
   "version": "2.1.4-alpha.1",
   "private": true,
+  "description": "Voice Changer Client web interface and optional Tauri preview, adapted from VCClient.",
+  "author": "如月怜 (https://github.com/yomihime)",
+  "contributors": ["Wataru Okada (https://github.com/w-okada)"],
+  "license": "MIT",
+  "repository": "github:yomihime/voice-changer-client",
+  "bugs": "https://github.com/yomihime/voice-changer/issues",
   "type": "module",
   "scripts": {
     "build": "node build.cjs",

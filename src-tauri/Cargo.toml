@@ -1,7 +1,10 @@
 [package]
 name = "voice-changer-client"
 version = "2.1.4-alpha.2"
-description = "Standalone Voice Changer Client"
+description = "Voice Changer Client (Tauri preview)"
+authors = ["如月怜 (yomihime)"]
+repository = "https://github.com/yomihime/voice-changer-client"
+license = "MIT"
 edition = "2021"
 rust-version = "1.94"
 

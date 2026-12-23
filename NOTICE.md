@@ -4,7 +4,9 @@
 
 ## Windows Client
 
-VCClient を基に yomihime が独自に保守するクライアントです。Windows 版は C++ と EUI-NEO を使用します。「製品情報」のライセンス画面と、配布 ZIP の `licenses/VoiceChangerNative/` で、プロジェクトと同梱ライブラリのライセンスを確認できます。
+Windows 用のネイティブクライアントは [如月怜 (yomihime)](https://github.com/yomihime) が開発・保守しています。Windows 版は C++ と EUI-NEO を使用します。「製品情報」のライセンス画面と、配布 ZIP の `licenses/VoiceChangerNative/` で、プロジェクトと同梱ライブラリのライセンスを確認できます。
+
+The native Windows client is developed and maintained by 如月怜 (yomihime) and contributors. Upstream VCClient code retains its original authors and licenses.
 
 The Windows ZIP includes the project license and `THIRD-PARTY-NOTICES.txt`.
 The latter covers EUI-NEO, GLFW, miniaudio, nlohmann/json and supporting
@@ -21,7 +23,9 @@ Windows 版的 MIT 许可和第三方声明随 ZIP 提供，也可以在客户�
 
 ## Web UI の出典 / Web UI provenance
 
-本仓库基于 w-okada/voice-changer 的 `vcclient_win_cuda_2.1.4-alpha.zip`，
+原生 C++ 客户端由如月怜（yomihime）及贡献者开发。下面的恢复说明仅适用于 Web 界面。
+
+Web 界面基于 w-okada/voice-changer 的 `vcclient_win_cuda_2.1.4-alpha.zip`，
 实际页面入口为 `dist/main/web_front/index.html`。
 发布包 SHA-256：`58ced135e0768a9f382461fab13a8967520fde2d307d39c0ab4b830040f9c70f`。
 

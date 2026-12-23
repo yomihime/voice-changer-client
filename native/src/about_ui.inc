@@ -96,7 +96,7 @@ void aboutPanel(Layout& l,float w) {
         row(0,"Server",link+(connected && !server.empty()?"   ·   "+server:""));
         row(1,tr("推理引擎"),backend);
         row(2,tr("推理设备"),device);
-        l.text("info.credit",26,328,w-52,30,"yomihime   ·   Based on VCClient by w-okada",14,palette.muted,500);
+        l.text("info.credit",26,328,w-52,30,"如月怜 (yomihime)   ·   Based on VCClient by w-okada",14,palette.muted,500);
         const std::string titles[]={"GitHub","Client","Hybrid",tr("使用指南"),tr("反馈问题")};
         const float edges[]={24,130,234,342,494,658};
         for(int i=0;i<5;++i)

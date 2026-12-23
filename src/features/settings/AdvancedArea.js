@@ -65,7 +65,7 @@ const AdvancedArea = () => {
       children: t("common.advanced_area.key_settings")
     }), jsxRuntime.jsx(Button, {
       size: "small",
-      onClick: () => openExternalUrl("https://github.com/w-okada/voice-changer"),
+      onClick: () => openExternalUrl("https://github.com/yomihime/voice-changer-client"),
       children: t("common.advanced_area.github_repo")
     }), jsxRuntime.jsx(Button, {
       size: "small",
