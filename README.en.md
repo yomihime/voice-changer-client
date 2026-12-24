@@ -36,7 +36,9 @@ For microphone noise, open **Audio → NVIDIA AFX**. Click **Download & open** t
 
 Stop conversion to change modes. Standard is the default and lets you adjust strength live. Soft voice helps preserve whispers and breaths while slightly reducing keyboard and mouse clicks as you speak. It works on input only. Strong uses 100% suppression and may attenuate quiet words.
 
-[Choose a runtime](https://github.com/yomihime/voice-changer/blob/master/docs/hybrid.en.md#runtime) · [Hybrid engine](https://github.com/yomihime/voice-changer-hybrid/blob/main/README.en.md) · [Native guide in Japanese](native/README.md) · [Build](BUILD.md) · [Credits and licenses](NOTICE.md)
+[Choose a runtime](https://github.com/yomihime/voice-changer/blob/master/docs/hybrid.en.md#runtime) · [Hybrid engine](https://github.com/yomihime/voice-changer-hybrid/blob/main/README.en.md) · [Native guide in Japanese](native/README.md) · [Build](BUILD.md)
+
+The native Windows client is written in C++ and maintained by [如月怜 (yomihime)](https://github.com/yomihime). This repository also preserves the web interface adapted from w-okada’s [VCClient](https://github.com/w-okada/voice-changer) and the Tauri preview. See [credits and licenses](NOTICE.md).
 
 [Troubleshooting](https://github.com/yomihime/voice-changer/blob/master/docs/faq.en.md) · [Choose a package](https://github.com/yomihime/voice-changer/blob/master/docs/desktop-updates.en.md)
 

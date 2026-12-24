@@ -18,7 +18,8 @@
     "useLocalToolsDir": true,
     "targets": ["nsis"],
     "icon": ["../public/favicon.ico"],
-    "publisher": "yomihime",
+    "publisher": "如月怜 (yomihime)",
+    "copyright": "Copyright (c) 2026 如月怜 (yomihime) and Voice Changer contributors",
     "shortDescription": "Voice Changer Client (Tauri preview)",
     "windows": {
       "webviewInstallMode": { "type": "downloadBootstrapper", "silent": true },

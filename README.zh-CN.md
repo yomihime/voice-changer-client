@@ -36,7 +36,9 @@ Hybrid 的 RVC 用 40 或 80 ms 分块时，也可以保留 85 ms 交叉淡化�
 
 停止变声后可以选择降噪模式。默认「标准」支持实时调整强度。「轻声保护」适合耳语和气声，也会稍微减轻说话时的键盘和鼠标点击声，请选择「仅输入」。「强力降噪」使用 100% 强度，也可能削弱轻声。
 
-[怎么选运行时](https://github.com/yomihime/voice-changer/blob/master/docs/hybrid.zh-CN.md#runtime) · [Hybrid 引擎](https://github.com/yomihime/voice-changer-hybrid/blob/main/README.zh-CN.md) · [原生客户端指南（日文）](native/README.md) · [构建](BUILD.md) · [来源和许可](NOTICE.md)
+[怎么选运行时](https://github.com/yomihime/voice-changer/blob/master/docs/hybrid.zh-CN.md#runtime) · [Hybrid 引擎](https://github.com/yomihime/voice-changer-hybrid/blob/main/README.zh-CN.md) · [原生客户端指南（日文）](native/README.md) · [构建](BUILD.md)
+
+Windows 原生 C++ 客户端由 [如月怜 (yomihime)](https://github.com/yomihime) 开发和维护。仓库还保留了基于 w-okada 的 [VCClient](https://github.com/w-okada/voice-changer) 改编的 Web 界面和 Tauri 版本，详见[来源与许可](NOTICE.md)。
 
 [常见问题](https://github.com/yomihime/voice-changer/blob/master/docs/faq.zh-CN.md) · [安装包选择](https://github.com/yomihime/voice-changer/blob/master/docs/desktop-updates.zh-CN.md)
 

@@ -42,7 +42,7 @@ Hybrid の RVC では、40 ms や 80 ms のブロックでもクロスフェー�
 
 ## 出典とライセンス
 
-Web UI は w-okada 氏の VCClient 2.1.4-alpha 配布物から復元・変更したコードです。原作者の TypeScript / TSX ソースとは異なります。出典、変更と第三者ライセンスは [NOTICE](NOTICE.md)、C++ 版の依存関係は [ビルドガイド](native/reference.md#ビルドと検証) を確認してください。
+Windows 用の C++ クライアントは [如月怜 (yomihime)](https://github.com/yomihime) が開発・保守しています。w-okada 氏の [VCClient](https://github.com/w-okada/voice-changer) に由来する Web UI と Tauri 版の出典は [NOTICE](NOTICE.md) にまとめました。 復元した Web UI は上流の TypeScript / TSX ソースとは異なります。C++ 版の依存関係は [ビルドガイド](native/reference.md#ビルドと検証) をご覧ください。
 
 [困ったとき](https://github.com/yomihime/voice-changer/blob/master/docs/faq.md) · [配布物の選び方](https://github.com/yomihime/voice-changer/blob/master/docs/desktop-updates.md)
 
