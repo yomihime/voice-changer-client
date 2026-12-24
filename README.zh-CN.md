@@ -6,7 +6,7 @@
 
 在 Windows 上用麦克风实时变声，可以边说边监听、录音，也可以拿一小段 WAV 试听。先在本机启动 [Voice Changer Server](https://github.com/yomihime/voice-changer)，或连接局域网里的服务器。
 
-[下载 Windows x64 版 · RC 4](https://github.com/yomihime/voice-changer/releases/tag/v1.0.0-rc.4)
+[下载 Windows x64 版 · 1.0.0](https://github.com/yomihime/voice-changer/releases/tag/v1.0.0)
 
 ![Client 实时变声界面，显示输入输出设备、推理耗时和缓冲曲线](docs/images/live-zh-CN.png)
 

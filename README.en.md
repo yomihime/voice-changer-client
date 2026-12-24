@@ -6,7 +6,7 @@ Your usual “Hey, can you hear me?” might sound a little different today.
 
 Change your voice live on Windows, record a take or try a WAV clip first. Run [Voice Changer Server](https://github.com/yomihime/voice-changer) on your PC or connect to one on your LAN.
 
-[Download for Windows x64 · RC 4](https://github.com/yomihime/voice-changer/releases/tag/v1.0.0-rc.4)
+[Download for Windows x64 · 1.0.0](https://github.com/yomihime/voice-changer/releases/tag/v1.0.0)
 
 ![Live view showing audio devices, inference time and buffer history](docs/images/live-en.png)
 

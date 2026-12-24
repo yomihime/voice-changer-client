@@ -8,7 +8,7 @@
 
 Windows でマイクの声を変えたり、WAV を変換して聴き比べたりできます。[Voice Changer Server](https://github.com/yomihime/voice-changer) は、手元の PC でも同じ LAN の別の PC でも大丈夫です。
 
-[Windows x64 版をダウンロード · RC 4](https://github.com/yomihime/voice-changer/releases/tag/v1.0.0-rc.4)
+[Windows x64 版をダウンロード · 1.0.0](https://github.com/yomihime/voice-changer/releases/tag/v1.0.0)
 
 ![Client で音声機器、推論時間、バッファーの推移を確認](docs/images/live-ja.png)
 
