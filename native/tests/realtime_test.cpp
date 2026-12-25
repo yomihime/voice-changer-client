@@ -49,10 +49,6 @@ struct LiveTest {
         cfg.liveGains = [](float& input, float& main, float& monitor) {
             if (stage.load()) input = main = monitor = .5f;
         };
-        cfg.recordOutput = [](const float* data, std::size_t frames) {
-            for (std::size_t i=0; i<frames; ++i) recording.energy += double(data[i])*data[i];
-            recording.count += frames;
-        };
         if (preset) cfg.restore = [](vc::BackendClient& client, const vc::ServerInfo& h) {
             if (!vc::isBeatriceBackend(h.backend)) return h;
             auto t = h.tuning;
@@ -169,6 +165,11 @@ int wmain(int argc,wchar_t** argv) try {
         throw std::runtime_error("Use realtime_test PORT FILE.wav SECONDS (--exclusive | --shared [--slot N]) [--profile ID] [--reset] [--limit-ms N] [--no-auto] [--live-slot N [--live-backend ID] [--second-backend ID]] on a dedicated test Host");
     vc::Options cfg;
     cfg.shared=std::wstring(argv[4])==L"--shared";
+    // All telemetry runs compare the main sink with the recorder, even without a live switch.
+    cfg.recordOutput = [](const float* data, std::size_t frames) {
+        for (std::size_t i=0; i<frames; ++i) recording.energy += double(data[i])*data[i];
+        recording.count += frames;
+    };
     LiveTest live;
     bool reset=false,idleSwitch=false;
     for (int i=5;i<argc;++i) {

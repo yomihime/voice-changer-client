@@ -2367,6 +2367,7 @@ std::string taskLabel(const vc::Preparation& p) {
         p.phase=="runtime"?tr("正在准备引擎"):tr("正在加载模型");
     if (!p.stage.empty()) label+="  ·  "+std::string(p.stage=="vec"?"HuBERT":p.stage=="f0"?"RMVPE":"RVC");
     if (p.total>0) label+="   "+std::to_string(p.done)+"/"+std::to_string(p.total);
+    if (p.phase=="compile") label+="  ·  ~10–30 s";
     return tr("服务端")+"  ·  "+label;
 }
 
@@ -2418,7 +2419,7 @@ void footer(Layout& l,float w,const View& v) {
         // Completed model stages and the moving, un-timed part of the current step.
         const float bar=w-2;
         const auto& p=v.preparation;
-        const float done=serverTask && p.total && p.done<p.total?bar*p.done/p.total:0.f;
+        const float done=serverTask && p.total?bar*0.9f*p.done/p.total:0.f;
         l.box("work.track",1,-16,bar,4,palette.line,2);
         if (done>0) l.box("work.done",1,-16,done,4,palette.accent,2);
         l.waiting("work.pulse",1+done,-16,bar-done,palette.accent);
