@@ -107,7 +107,7 @@ void help() {
   vc-native probe [--port 18888]
   vc-native import --model voice.zip --target 23 --exclusive [--port 18888]
   vc-native quantize --source 7 --target 23 --calibration speech.wav --exclusive [--port 18888]
-  vc-native select --slot 23 [--backend ENGINE] [--runtime auto|torch|ort|ov] [--profile ID] --exclusive [--port 18888]
+  vc-native select --slot 23 [--backend ENGINE] [--runtime auto|rtx|torch|ort|ov] [--profile ID] --exclusive [--port 18888]
 Beatrice V2: beatrice-open (experimental PyTorch CPU). See probe for available engines.
   vc-native tune [--pitch -12] [--speaker 0] [--chunk 75] [--extra-ms 3000] [--fade-ms 85] --exclusive [--port 18888]
 Hybrid also accepts [--index-rate 0.4] [--index-scope auto|full|recent|short] [--protect 0.25] [--volume-mode rms|sqrt|off] [--rms-mix 0.5] [--rmvpe-threshold 0.03] where available.
@@ -130,7 +130,7 @@ Tuning applies to this conversion only. Speaker and RMS mix require Hybrid.
                  [--seconds 60] [--port 18888] [--limit-ms 600] [--no-auto]
 For live, replace --exclusive with --shared [--slot N] and optional shared tuning.
 Hybrid live and convert: [--profile ID] from probe inference.profiles or sharedProfiles.
-Hybrid RVC: [--runtime auto|torch|ort|ov] if advertised. A manual choice must match the device.
+Hybrid RVC: [--runtime auto|rtx|torch|ort|ov] if advertised. A manual choice must match the device.
 All CUDA (quality to speed): cuda-all, cuda-all-e, cuda-all-d, cuda-all-f, cuda-all-g.
 For custom stages use mix-<vec>-<f0>-<rvc> with values from inference.stageOptions.
 If inference.qualityTiers is present, append -q<tier> for RVC, e.g. mix-o-o-o-qe.

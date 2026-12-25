@@ -656,7 +656,8 @@ ServerInfo describe(const Json& host, const Json& info) {
                 plan.cudaRuntimes=field(caps,"cudaRuntimes").is_array()?labels(caps.at("cudaRuntimes")):plan.runtimes;
                 if (field(pipeline,"ready")==true)
                     require(validRuntime(plan.runtimePreference) &&
-                        (plan.runtimePreference=="auto" || plan.runtimePreference==plan.runtime),
+                        (plan.runtimePreference=="auto" || (plan.runtimePreference==plan.runtime &&
+                            (plan.runtimePreference=="rtx")==plan.tensorRtx)),
                         "Hybrid runtime readback failed");
             }
             // An empty library has no loaded pipeline to report yet. The
@@ -676,6 +677,7 @@ ServerInfo describe(const Json& host, const Json& info) {
             const auto& cards=field(caps,"cudaDevices");
             if (cards.is_array()) for (const auto& card:cards) {
                 const auto& id=field(card,"id");
+                if (integer(id,0,15) && field(card,"rtx")==true) plan.rtxDevices.push_back(id.get<int>());
                 if (integer(id,0,15)) plan.cudaDevices.emplace(id.get<int>(),label(field(card,"name")));
             }
             const auto& ovCard=field(caps,"openvinoDevices");
@@ -1132,6 +1134,22 @@ Inference::Block Inference::selection(const std::string& id,bool shared,const st
     const int card=cudaIndex(route.front());
     const bool torch=card>=0 && allowed("torch") && contains(cudaRuntimes,"torch") &&
         std::all_of(route.begin(),route.end(),[&](const auto& t){return cudaIndex(t)==card;});
+    const bool standalone=contains(cudaRuntimes,"rtx") && !contains(cudaRuntimes,"torch") &&
+        !contains(cudaRuntimes,"ort");
+    if (preference=="rtx" || (standalone && (preference.empty() || preference=="auto"))) {
+        if ((!torch && !standalone) || !allowed("rtx") || !contains(cudaRuntimes,"rtx") ||
+            std::find(rtxDevices.begin(),rtxDevices.end(),card)==rtxDevices.end()) return Block::Runtime;
+        // Match the worker's single-card RTX presets, including secondary cards.
+        if (card<0 || !std::all_of(route.begin(),route.end(),[&](const auto& t){return cudaIndex(t)==card;}))
+            return Block::Runtime;
+        auto canonical=route;
+        for (auto& stage:canonical) stage=std::string("g0")+stage.back();
+        const auto preset=profileId(canonical);
+        const char tier=profileTier(target);
+        if (preset.rfind("cuda-all",0)!=0 || (tier && tier!=(preset=="cuda-all"?'a':preset.back())) ||
+            (!tier && card==0 && target.rfind("mix-",0)==0)) return Block::Runtime;
+        return Block::None;
+    }
     if (preference=="torch") return torch?Block::None:Block::Runtime;
     // The automatic policy may combine providers. A forced provider must
     // cover every stage, even if its CPU and CUDA paths share one library.
@@ -1695,7 +1713,8 @@ bool BackendClient::predict(const ServerInfo& h,const std::string& profile,const
     if (profileId(canonical).rfind("cuda-all",0)!=0) return false;
     if (!h.hybridPredict || !h.ready || !h.tuningAvailable || h.busy || h.shared || h.passthrough ||
         h.sharedActive.value_or(0) || connection_->remote || connection_->shared ||
-        runtime!="auto" || h.inference.beatrice || h.backend!="hybrid" ||
+        (runtime!="auto" && !(runtime=="rtx" && h.inference.cudaRuntimes==std::vector<std::string>{"rtx"})) ||
+        h.inference.beatrice || h.backend!="hybrid" ||
         h.inference.selection(profile,false,runtime,findSlot(h,h.slot))!=Inference::Block::None ||
         !validChunk(h.backend,w.chunk,h.hybridWideWindows) ||
         !validHybridContext(w.extraFrames,w.crossfadeFrames,h.hybridLongContext,h.hybridWideWindows) ||

@@ -157,6 +157,27 @@ int main() {
             CHECK(plan.selection(id,true,"ort",&model)==B::None);
             CHECK(plan.selection(id,false,"ov",&model)==B::Runtime);
         }
+        CHECK(plan.selection("cuda-all-e",false,"rtx",&model)==B::Runtime);
+        plan.runtimes.push_back("rtx");
+        plan.cudaRuntimes.push_back("rtx");
+        plan.rtxDevices={0};
+        CHECK(plan.selection("cuda-all-e",false,"rtx",&model)==B::Runtime);
+        model.runtimes=plan.runtimes;
+        for (auto id:{"cuda-all","cuda-all-e","cuda-all-d","cuda-all-f","cuda-all-g"}) {
+            CHECK(plan.selection(id,false,"rtx",&model)==B::None);
+            CHECK(plan.selection(id,true,"rtx",&model)==B::Runtime);
+        }
+        auto standalone=plan;
+        standalone.runtimes=standalone.cudaRuntimes=standalone.sharedRuntimes={"rtx"};
+        auto voice=model;
+        voice.runtimes=standalone.runtimes;
+        for (auto id:{"cuda-all","cuda-all-e","cuda-all-d","cuda-all-f","cuda-all-g"}) {
+            CHECK(standalone.selection(id,false,"auto",&voice)==B::None);
+            CHECK(standalone.selection(id,true,"rtx",&voice)==B::None);
+            CHECK(standalone.selection(id,false,"torch",&voice)==B::Runtime);
+        }
+        CHECK(standalone.selection("cpu",false,"auto",&voice)==B::Runtime);
+        CHECK(plan.selection("cpu",false,"rtx",&model)==B::Runtime);
         CHECK(plan.selection("cpu",false,"ov",&model)==B::None);
         CHECK(plan.selection("cpu",false,"ort",&model)==B::Runtime);
         CHECK(plan.selection("cpu-compact",false,"auto",&model)==B::None);

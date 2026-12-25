@@ -109,13 +109,16 @@ class Shared(Handler):
             payload["modelSlotIndex"] = slot
             active = payload["modelSlots"][2]
             if host.mode.startswith("plan-runtime"):
-                active["runtimes"] = ["torch", "ort", "ov"]
+                active["runtimes"] = ["torch", "rtx", "ort", "ov"]
                 pref = state["runtime"] if state else host.preference
                 effective = ("ov" if profile == "cpu" else "ort" if slot == 12 else "torch") if pref == "auto" else pref
+                if effective == "rtx":
+                    pipeline["accelerator"] = "tensorrt-rtx"
                 if host.mode == "plan-runtime-ignored":
                     effective = "ort"
                 pipeline["inference"].update(runtimes=active["runtimes"], sharedRuntimes=["ort", "ov"],
-                    cudaRuntimes=["torch", "ort"], runtimePreference=pref, runtime=effective,
+                    cudaDevices=[dict(id=0, name="RTX", rtx=True)],
+                    cudaRuntimes=["torch", "rtx", "ort"], runtimePreference=pref, runtime=effective,
                     autoQuality=host.auto_quality)
                 if slot == -1:
                     pipeline.update(ready=False, profile="")
@@ -495,6 +498,8 @@ def main(cli, realtime):
             host.auto_quality, host.return_profile = False, None
             for number, (runtime, profile, expected) in enumerate((
                     ("torch", "cuda-all-e", "key=hybridProfile&val=torch:cuda-all-e"),
+                    ("rtx", "", "key=hybridRuntime&val=rtx"),
+                    ("torch", "", "key=hybridRuntime&val=torch"),
                     ("ort", "", "key=hybridRuntime&val=ort"),
                     ("auto", "", "key=hybridRuntime&val=auto"),
                     ("ov", "cpu", "key=hybridProfile&val=ov:cpu"))):
@@ -505,7 +510,7 @@ def main(cli, realtime):
                              "--exclusive", "--runtime", runtime, *args, code=0)["server"]
                 assert result["inference"]["runtimePreference"] == runtime
                 assert result["inference"]["runtime"] == ("torch" if runtime == "auto" else runtime)
-                assert result["runtimes"] == ["torch", "ort", "ov"]
+                assert result["runtimes"] == ["torch", "rtx", "ort", "ov"]
                 assert [req for req, _ in host.requests if req in (UPDATE, RESET)] == [UPDATE, RESET, RESET]
             host.requests.clear()
             assert "shared_profile" in run("convert", *files, "--exclusive", "--runtime", "torch")["error"]

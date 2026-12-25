@@ -22,7 +22,7 @@ int cudaIndex(const std::string& option);
 int ovIndex(const std::string& option);
 bool validOption(int stage,const std::string& option);
 inline bool validRuntime(const std::string& id) {
-    return id=="auto" || id=="torch" || id=="ort" || id=="ov";
+    return id=="auto" || id=="rtx" || id=="torch" || id=="ort" || id=="ov";
 }
 
 struct ModelSlot;
@@ -32,6 +32,7 @@ struct Inference {
     std::vector<std::string> profiles, sharedProfiles, warmProfiles, qualityTiers;
     std::array<std::vector<std::string>,3> stageOptions;
     std::map<int,std::string> cudaDevices;
+    std::vector<int> rtxDevices;
     std::map<int,std::string> openvinoDevices;
     bool stageControls=false, beatrice=false;
     bool runtimeControls=false, autoQuality=false;

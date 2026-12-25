@@ -1141,9 +1141,10 @@ void compose(eui::Ui& ui,const eui::Screen& screen) try {
         plan.sharedProfiles=plan.profiles={"cuda-all","cuda-all-e","cuda-all-d","cuda-all-f","cuda-all-g","cpu","ort"};
         plan.runtime="ort";
         plan.runtimePreference="auto";
-        plan.runtimes={"torch","ort","ov"};
+        plan.runtimes={"torch","rtx","ort","ov"};
+        plan.rtxDevices={0};
         plan.sharedRuntimes={"ort","ov"};
-        plan.cudaRuntimes={"torch","ort"};
+        plan.cudaRuntimes={"torch","rtx","ort"};
         plan.stageOptions={{{"c","o","g0e"},{"c","o","g0a"},{"c","o","g0a"}}};
         client.desktop.hybridProfile.clear();
         client.desktop.hybridRuntime="auto";
@@ -1683,7 +1684,14 @@ void compose(eui::Ui& ui,const eui::Screen& screen) try {
         if (plan.blocked("mix-r-r-r",true)!=vc::Inference::Block::Shared) throw std::runtime_error("Shared ROCm");
         overlay.begin(Panel::Inference);
     }
-    if (frame==553) click("inference.rocm");
+    if (frame==553) {
+        click("inference.cpu");
+        if (overlay.profile!="mix-c-c-c-qg") throw std::runtime_error("Missing CPU default");
+        chooseRoute(overlay.stages,'d');
+        chooseRoute(Route{"o","o","o"});
+        if (overlay.profile!="mix-o-o-o-qd") throw std::runtime_error("Lost manual CPU tier");
+        click("inference.rocm");
+    }
     if (frame==556) {
         click("preset.mix-r-r-r");
         if (!overlay.advanced) click("inference.advanced");
@@ -1697,8 +1705,12 @@ void compose(eui::Ui& ui,const eui::Screen& screen) try {
     if (frame==562) snapshot("experimental-rocm-zh");
     if (frame==579) {
         snapshot("runtime-zh");
-        if (!ui.find("runtime.ov") || ui.find("runtime.ov")->onClick || overlay.stages[0]!="g0e")
-            throw std::runtime_error("Incompatible runtime enabled or incorrect device");
+        if (ui.find("runtime.ov") || overlay.stages[0]!="g0e" || !ui.find("runtime.rtx")
+                || !ui.find("runtime.rtx")->onClick || ui.find("runtime.rtx")->y>=ui.find("preset.cuda-all-e")->y)
+            throw std::runtime_error("Incorrect GPU runtime controls");
+        click("runtime.rtx");
+        if (overlay.runtime!="rtx" || client.desktop.hybridRuntime!="auto")
+            throw std::runtime_error("TensorRT draft leaked");
         click("runtime.torch");
         click("preset.cuda-all-f");
         click("inference.advanced");
