@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cctype>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
@@ -650,7 +651,30 @@ ServerInfo describe(const Json& host, const Json& info) {
                 plan.autoQuality=field(caps,"autoQuality")==true;
                 plan.runtime=label(field(caps,"runtime"));
                 plan.tensorRtx=field(pipeline,"accelerator")=="tensorrt-rtx";
+                plan.liveProfiles=labels(field(caps,"liveProfiles"));
+                plan.liveWindow=field(caps,"liveWindow")==true;
+                plan.liveWeights=field(caps,"liveWeights")==true;
+                const auto& slots=field(caps,"liveSlots");
+                if (slots.is_array()) for (const auto& id:slots)
+                    if (integer(id,0,9999)) plan.liveSlots.push_back(id.get<int>());
                 plan.runtimePreference=label(field(caps,"runtimePreference"));
+                const auto& choices=field(caps,"weightOptions");
+                if (choices.is_object()) {
+                    plan.contentWeights=labels(field(choices,"vec"));
+                    plan.pitchWeights=labels(field(choices,"f0"));
+                    plan.defaultWeights=label(field(caps,"defaultWeights"));
+                    plan.weights=label(field(caps,"weights"));
+                    plan.effectiveWeights=label(field(caps,"effectiveWeights"));
+                    require(plan.offersWeights(plan.defaultWeights) && plan.offersWeights(plan.weights),
+                            "Hybrid weights unavailable");
+                    auto known=[](auto& ids,bool content) {
+                        ids.erase(std::remove_if(ids.begin(),ids.end(),[content](const auto& id) {
+                            return !validWeights(content?id+".full":"full."+id);
+                        }),ids.end());
+                    };
+                    known(plan.contentWeights,true);
+                    known(plan.pitchWeights,false);
+                }
                 plan.runtimes=labels(field(caps,"runtimes"));
                 plan.sharedRuntimes=labels(field(caps,"sharedRuntimes"));
                 plan.cudaRuntimes=field(caps,"cudaRuntimes").is_array()?labels(caps.at("cudaRuntimes")):plan.runtimes;
@@ -1110,6 +1134,61 @@ Inference::Block Inference::blocked(const std::string& id,bool shared) const {
     return Block::None;
 }
 
+bool ServerInfo::canSwitchWindow(const Tuning& desired) const {
+    const auto& p=inference;
+    if (!p.liveWindow || !tuningAvailable || !liveRoute(p.profile) ||
+        !validChunk(backend,desired.chunk,hybridWideWindows) ||
+        !validHybridContext(desired.extraFrames,desired.crossfadeFrames,hybridLongContext,hybridWideWindows))
+        return false;
+    auto planned=tuning;
+    planned.chunk=desired.chunk;
+    planned.extraFrames=desired.extraFrames;
+    planned.crossfadeFrames=desired.crossfadeFrames;
+    return !sameTuning(planned,tuning) && sameTuning(planned,desired);
+}
+
+bool ServerInfo::liveRoute(const std::string& target,int voice) const {
+    const auto& p=inference;
+    if (remoteHost || !ready || busy || passthrough || backend!="hybrid" || p.beatrice ||
+        !p.runtimeControls || !contains(p.liveProfiles,p.profile) || !contains(p.liveProfiles,target))
+        return false;
+    if (!p.tensorRtx && p.runtime!="torch" && p.runtime!="ov" && p.runtime!="ort" && p.runtime!="mixed")
+        return false;
+    const auto from=hybridRoute(p.profile), to=hybridRoute(target);
+    if (!from || !to) return false;
+    // A live tier may change precision but never move a stage to another
+    // adapter or backend, even if an incompatible server offers that ID.
+    for (int i=0;i<3;++i) {
+        const int card=cudaIndex((*from)[i]);
+        if (card>=0 ? card!=cudaIndex((*to)[i]) : (*from)[i]!=(*to)[i]) return false;
+        if ((*to)[i]=="n" || (*to)[i]=="r") return false;
+    }
+    const auto pin=p.tensorRtx?"rtx":p.runtime=="mixed"?"auto":p.runtime;
+    const auto* model=findSlot(*this,voice<0?slot:voice);
+    if (voice < -1) return false;
+    if (voice>=0 && (voice==slot || !model || !model->f0 || model->beatrice() || !model->supportsBackend("hybrid") ||
+        std::find(p.liveSlots.begin(),p.liveSlots.end(),voice)==p.liveSlots.end())) return false;
+    return p.selection(p.profile,shared,pin,findSlot(*this,slot))==Inference::Block::None &&
+           p.selection(target,shared,pin,model)==Inference::Block::None;
+}
+
+bool ServerInfo::canSwitchProfile(const std::string& target) const {
+    return target!=inference.profile && liveRoute(target);
+}
+
+bool ServerInfo::canSwitchLive(const std::string& target,const std::optional<Tuning>& window,
+                               int voice,const std::string& weights) const {
+    return (target!=inference.profile || voice>=0 || window || !weights.empty()) &&
+           liveRoute(target,voice) && (!window || canSwitchWindow(*window)) &&
+           (weights.empty() || (inference.liveWeights && weights!=inference.weights && inference.offersWeights(weights)));
+}
+
+bool Inference::offersWeights(const std::string& pair) const {
+    if (!validWeights(pair)) return false;
+    const auto split=pair.find('.');
+    return contains(contentWeights,pair.substr(0,split)) && contains(pitchWeights,pair.substr(split+1));
+}
+
 bool Inference::acceptsQuality(const Inference& next) const {
     // Only the server's automatic policy may pick E or A after inspecting a
     // model. A manually pinned tier, device, or card must never change.
@@ -1329,6 +1408,8 @@ struct BackendClient::Connection {
     Transfer* channel = nullptr; // Owned by the WebSocket handle until HANDLE_CLOSING.
     std::string epoch;
     std::string lease;
+    const unsigned short port;
+    bool borrowed=false;
     bool shared = false;
     std::uint32_t revision = 0;
     std::uint64_t sequence = 0;
@@ -1339,7 +1420,7 @@ struct BackendClient::Connection {
     const bool remote, secure, pairedLan;
     std::wstring authorization;
     Connection(unsigned short port, std::function<bool()> cancelled, const LanTarget& target)
-        : stop(std::move(cancelled)), remote(target.remote()), secure(target.secure()), pairedLan(target.pairedLan()) {
+        : port(port), stop(std::move(cancelled)), remote(target.remote()), secure(target.secure()), pairedLan(target.pairedLan()) {
         check(session != nullptr);
         require(port != 0, "Invalid Host port");
         std::wstring address=L"127.0.0.1";
@@ -1353,7 +1434,7 @@ struct BackendClient::Connection {
 
     ~Connection() {
         disconnect();
-        if (lease.empty()) return;
+        if (lease.empty() || borrowed) return;
         // Stopping the stream cancels /test, not the bounded release. A
         // lost release is harmless: the Host expires an idle reservation.
         stop = {};
@@ -1365,7 +1446,7 @@ struct BackendClient::Connection {
     Json status();
 
     void reserve(const Json& status, bool requestShared = false, std::optional<int> slot = {},
-                 const std::string& profile = {}, const std::string& runtime = {}) {
+                 const std::string& profile = {}, const std::string& runtime = {}, const std::string& weights = {}) {
         require(field(field(status, "audio_session"), "version") == 1, "Host session support required");
         if (!lease.empty()) return;
         const auto instance = label(field(status, "instance_id"));
@@ -1380,6 +1461,10 @@ struct BackendClient::Connection {
                 require(validRuntime(runtime),"Invalid Hybrid runtime");
                 headers+=L"X-VCC-Runtime: "+std::wstring(runtime.begin(),runtime.end())+L"\r\n";
             }
+            if (!weights.empty()) {
+                require(validWeights(weights),"Hybrid weights unavailable");
+                headers+=L"X-VCC-Weights: "+std::wstring(weights.begin(),weights.end())+L"\r\n";
+            }
             if (slot) headers += L"X-VCC-Slot: " + std::to_wstring(*slot) + L"\r\n";
             if (!profile.empty()) {
                 require(hybridRoute(profile).has_value(),"Invalid Hybrid profile");
@@ -1389,7 +1474,7 @@ struct BackendClient::Connection {
         // Even the current slot can queue behind another shared client's cold load.
         // Explicit profile loads use the Host's 300s model timeout. Allow for
         // IPC and the reply while retaining the normal 25ms cancellation poll.
-        const int timeoutMs=!profile.empty() || !runtime.empty()?310000:requestShared?65000:3000;
+        const int timeoutMs=!profile.empty() || !runtime.empty() || !weights.empty()?310000:requestShared?65000:3000;
         const auto reply = request(L"/api/v1/session/acquire", 4096, timeoutMs, "{}", headers.c_str());
         const auto token = label(field(reply, "token"));
         require(token.size() == 64 && token.find_first_not_of("0123456789abcdef") == std::string::npos,
@@ -1525,7 +1610,7 @@ struct BackendClient::Connection {
 
     // Only fixed keys, bounded numbers and allowlisted ASCII detector and engine names
     // reach this form. The response omits the GET-only clientCapabilities.
-    void setting(const char* key, const Json& value, const Inference* restoreQuality=nullptr) {
+    void setting(const char* key, const Json& value, const Inference* restoreQuality=nullptr, const std::string& weights={}) {
         const auto text = value.is_string() ? value.get<std::string>() : value.dump();
         const bool profile=std::string_view(key)=="hybridProfile";
         const bool runtime=std::string_view(key)=="hybridRuntime";
@@ -1533,14 +1618,16 @@ struct BackendClient::Connection {
         const auto last=text.rfind(':');
         const bool modelRuntime=std::string_view(key)=="modelSlotIndex" && split!=std::string::npos;
         const bool window=std::string_view(key)=="hybridWindow";
+        require(weights.empty() || ((profile || runtime || window) && validWeights(weights)),"Hybrid weights unavailable");
         const auto result = request(L"/api/v1/session/update_settings", 4 * 1024 * 1024, profile || runtime || modelRuntime || window?310000:60000,
-            std::string("key=") + key + "&val=" + text,
+            std::string("key=") + key + "&val=" + text + (weights.empty()?"":"@"+weights),
             L"Content-Type: application/x-www-form-urlencoded\r\n");
         const bool selection = std::string_view(key) == "beatriceSelection";
         const auto& slot = field(result, "modelSlotIndex");
         const auto& pipeline = field(result, "pipelineInfo");
         const auto& inference=field(pipeline,"inference");
         const auto& preference=field(inference,"runtimePreference");
+        require(weights.empty() || field(inference,"weights")==weights,"Hybrid weight readback failed");
         // Atomic slot + engine selection has no independent setting to echo.
         const bool confirmed = selection
             ? integer(slot, 0, 499) && std::to_string(slot.get<int>()) + ":" + label(field(pipeline, "backend")) == text
@@ -1701,7 +1788,8 @@ ServerLoad BackendClient::serverLoad(const std::string& instance,int generation)
     return loadSnapshot(host);
 }
 
-bool BackendClient::predict(const ServerInfo& h,const std::string& profile,const std::string& runtime,const Tuning& w) {
+bool BackendClient::predict(const ServerInfo& h,const std::string& profile,const std::string& runtime,const Tuning& w,
+                            const std::string& weights) {
     const auto& target=profile.empty()?h.inference.profile:profile;
     // Secondary cards encode even standard CUDA presets as per-stage routes.
     const auto route=hybridRoute(target);
@@ -1721,17 +1809,19 @@ bool BackendClient::predict(const ServerInfo& h,const std::string& profile,const
         h.instance.empty() || h.instance.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-")!=std::string::npos ||
         h.modelInstance.size()!=32 || h.modelInstance.find_first_not_of("0123456789abcdef")!=std::string::npos)
         return false;
-    if (target==h.inference.profile && runtime==h.inference.runtimePreference && w.chunk==h.tuning.chunk &&
+    const auto& pair=weights.empty()?h.inference.defaultWeights:weights;
+    if (!pair.empty() && !h.inference.offersWeights(pair)) return false;
+    if (pair==h.inference.weights && target==h.inference.profile && runtime==h.inference.runtimePreference && w.chunk==h.tuning.chunk &&
         w.extraFrames==h.tuning.extraFrames && w.crossfadeFrames==h.tuning.crossfadeFrames) return false;
     const auto hint=std::to_string(h.slot)+":"+h.modelInstance+":"+target+":"+std::to_string(w.chunk)+":"+
-        std::to_string(w.extraFrames)+":"+std::to_string(w.crossfadeFrames);
+        std::to_string(w.extraFrames)+":"+std::to_string(w.crossfadeFrames)+(pair.empty()?"":"@"+pair);
     const auto headers=L"Content-Type: application/json\r\nX-VCC-Instance: "+std::wstring(h.instance.begin(),h.instance.end())+
         L"\r\nX-VCC-Generation: "+std::to_wstring(h.generation)+L"\r\nX-VCC-Preset: "+std::wstring(hint.begin(),hint.end())+L"\r\n";
     return field(connection_->request(L"/api/v1/hybrid/predict",4096,1200,"{}",headers.c_str()),"accepted")==true;
 }
 
 ServerInfo BackendClient::selectProfile(const ServerInfo& expected,const std::string& profile,const std::string& runtime,
-                                        const Tuning* window) {
+                                        const Tuning* window,const std::string& weights) {
     const auto preference=runtime.empty() && expected.inference.runtimeControls?std::string{"auto"}:runtime;
     const auto permitted=[&](const ServerInfo& h) {
         return h.inference.selection(profile,false,preference,findSlot(h,h.slot))==Inference::Block::None;
@@ -1743,6 +1833,8 @@ ServerInfo BackendClient::selectProfile(const ServerInfo& expected,const std::st
     checkSlot(expected,prior,prior.slot);
     require(prior.ready && permitted(prior),"shared_profile");
     const auto& target=profile.empty()?prior.inference.profile:profile;
+    const auto& desired=weights.empty()?prior.inference.weights:weights;
+    require(desired.empty() || prior.inference.offersWeights(desired),"Hybrid weights unavailable");
     auto planned=prior.tuning;
     if (window && prior.hybridWindow && prior.tuningAvailable && !prior.inference.beatrice &&
         prior.inference.runtimeControls && !connection_->remote) {
@@ -1752,13 +1844,16 @@ ServerInfo BackendClient::selectProfile(const ServerInfo& expected,const std::st
         validateSettings(prior,checkSlot(expected,prior,prior.slot),planned);
     }
     const bool reshape=!sameTuning(prior.tuning,planned);
-    if (!reshape && target==prior.inference.profile && preference==prior.inference.runtimePreference &&
+    // Reaffirm a compact choice on each new lease even if the last writer used it too.
+    if (!reshape && desired==prior.inference.weights && (weights.empty() || weights==prior.inference.defaultWeights)
+        && target==prior.inference.profile && preference==prior.inference.runtimePreference &&
         (profile.empty() || !prior.inference.autoQuality)) return prior;
     if (reshape) connection_->setting("hybridWindow",preference+":"+profile+":"+std::to_string(planned.chunk)
-        +":"+std::to_string(planned.extraFrames)+":"+std::to_string(planned.crossfadeFrames));
-    else if (profile.empty()) connection_->setting("hybridRuntime",preference);
-    else connection_->setting("hybridProfile",preference.empty()?profile:preference+":"+profile);
+        +":"+std::to_string(planned.extraFrames)+":"+std::to_string(planned.crossfadeFrames),nullptr,desired);
+    else if (profile.empty()) connection_->setting("hybridRuntime",preference,nullptr,desired);
+    else connection_->setting("hybridProfile",preference.empty()?profile:preference+":"+profile,nullptr,desired);
     auto actual=readback(*this,prior,prior.slot);
+    require(actual.inference.weights==desired,"Hybrid weight readback failed");
     require(actual.backend=="hybrid" && (profile.empty()?prior.inference.acceptsQuality(actual.inference):
         actual.inference.profile==target && !actual.inference.autoQuality)
         && actual.inference.runtimePreference==preference && permitted(actual)
@@ -1767,7 +1862,7 @@ ServerInfo BackendClient::selectProfile(const ServerInfo& expected,const std::st
 }
 
 ServerInfo BackendClient::acquireShared(std::optional<int> slot, const ServerInfo* preview,
-                                        const std::string& profile,const std::string& runtime) {
+                                        const std::string& profile,const std::string& runtime,const std::string& weights) {
     auto& c = *connection_;
     require(c.lease.empty(), "Shared mode requires a new connection");
     require(!slot || (*slot >= 0 && *slot < 500), "Invalid shared slot");
@@ -1785,7 +1880,7 @@ ServerInfo BackendClient::acquireShared(std::optional<int> slot, const ServerInf
     const int current = field(model, "slot").get<int>();
     if ((engine=="vcc" && backend=="legacy") ||
         ((engine=="vcc" || engine=="rvc-official") && backend=="official")) {
-        require(profile.empty() && runtime.empty(),"shared_profile");
+        require(profile.empty() && runtime.empty() && weights.empty(),"shared_profile");
         require(!c.remote, "Shared RVC requires a local Host");
         require(device.size() > 5 && device.rfind("cuda:", 0) == 0
                 && device.find_first_not_of("0123456789", 5) == std::string::npos,
@@ -1803,7 +1898,9 @@ ServerInfo BackendClient::acquireShared(std::optional<int> slot, const ServerInf
                 && preview->generation == field(field(host, "worker"), "generation"), "Host or Worker changed");
     // Without a capability preview the CLI omits an unspecified preference.
     // New Workers default to auto. Old and fixed-policy Workers need no header.
-    c.reserve(host, true, slot,profile,runtime);
+    require(weights.empty() || (validWeights(weights) && (!preview || preview->inference.offersWeights(weights))),
+            "Hybrid weights unavailable");
+    c.reserve(host, true, slot,profile,runtime,weights);
     // Session metrics and tuning may differ from the default model's.
     auto info = probe();
     require(info.instance == field(host, "instance_id")
@@ -1812,6 +1909,7 @@ ServerInfo BackendClient::acquireShared(std::optional<int> slot, const ServerInf
             && info.slot == slot.value_or(current),
         "Shared model changed or unavailable");
     if (preview) checkSlot(*preview, info, info.slot);
+    require(info.inference.weights==(weights.empty()?info.inference.defaultWeights:weights),"Hybrid weight readback failed");
     if (!runtime.empty() || info.inference.runtimeControls)
         require(info.inference.runtimeControls && info.inference.runtimePreference==(runtime.empty()?"auto":runtime)
             && info.inference.selection(info.inference.profile,true,runtime,findSlot(info,info.slot))==Inference::Block::None,
@@ -2261,6 +2359,115 @@ ServerInfo BackendClient::selectModel(const ServerInfo& expected, int slot, cons
         (profileMatches(now.inference) && now.inference.runtimePreference==preference),
         "Hybrid profile readback failed");
     return now;
+}
+
+std::future<ServerInfo> BackendClient::switchProfile(const std::string& target, std::function<bool()> stop,
+                                                     std::function<void(Preparation)> progress,
+                                                     std::optional<Tuning> window, int voice, std::string weights) {
+    const auto& c=*connection_;
+    const auto& h=c.observed;
+    require(!c.remote && !c.epoch.empty() && !c.lease.empty() && h.canSwitchLive(target,window,voice,weights),
+        "Invalid live profile");
+    return std::async(std::launch::async,[port=c.port,lease=c.lease,shared=c.shared,epoch=c.epoch,
+            previous=h.inference.profile,prior=h.tuning,target,window,voice,weights=std::move(weights),resize=window && window->chunk!=h.tuning.chunk,
+            stop=std::move(stop),progress=std::move(progress)] {
+        BackendClient observer(port,stop);
+        auto& side=*observer.connection_;
+        side.borrowed=true;
+        side.lease=lease;
+        side.shared=shared;
+        std::random_device random;
+        std::string id;
+        for (int i=0;i<32;++i) id+="0123456789abcdef"[random()&15];
+        Json request{{"stream_epoch",epoch},{"profile",target},{"request_id",id}};
+        if (voice>=0) request["slot"]=voice;
+        if (!weights.empty()) request["weights"]=weights;
+        if (window) request["window"]={{"chunk",window->chunk},{"extra",window->extraFrames},{"fade",window->crossfadeFrames}};
+        const auto body=request.dump();
+        const auto deadline=Connection::Clock::now()+std::chrono::seconds(310);
+        // The Host identifies repeated polls by ID. Never start a second
+        // operation when the first acknowledgement was lost.
+        int retries=0;
+        for (;;) {
+            Json reply;
+            try {
+                reply=side.request(L"/api/v1/session/live_profile",4096,4000,body);
+                retries=0;
+            } catch (const std::exception& error) {
+                if (++retries>2 || std::string_view(error.what()).find("WinHTTP")!=0) throw;
+                side.checkStop();
+                continue;
+            }
+            const auto state=label(field(reply,"state"));
+            const auto& active=state=="ok"?target:previous;
+            require(field(reply,"request_id")==id && field(reply,"profile")==target &&
+                    field(reply,"activeProfile")==active && (!window || field(reply,"window")==request["window"]) &&
+                    (voice<0 || field(reply,"slot")==voice) && (weights.empty() || field(reply,"weights")==weights),
+                    "Unexpected live profile reply");
+            if (state=="ok" || state=="failed") {
+                auto actual=observer.probe();
+                // The worker publishes the new slot on commit. The Host
+                // refreshes its model telemetry independently. Poll reads on
+                // the observer only, without delaying the audio transport.
+                const auto until=Connection::Clock::now()+std::chrono::seconds(4);
+                while (state=="ok" && voice>=0 && actual.slot==voice && !actual.ready &&
+                       Connection::Clock::now()<until) {
+                    side.checkStop();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    actual=observer.probe();
+                }
+                require(actual.inference.profile==active &&
+                        (voice>=0 || !window || sameTuning(actual.tuning,state=="ok"?*window:prior)),
+                        "Live profile not confirmed");
+                return actual;
+            }
+            require((state=="preparing" || state=="ready") && Connection::Clock::now()<deadline,
+                    "Live profile not confirmed");
+            Preparation step;
+            step.phase=state=="ready"?(resize?"resize":"switch"):label(field(reply,"stage"));
+            if (integer(field(reply,"total"),1,100) && integer(field(reply,"done"),0,field(reply,"total").get<int>())) {
+                step.total=field(reply,"total").get<int>();
+                step.done=field(reply,"done").get<int>();
+            }
+            progress(std::move(step));
+            // For a new packet length the callback returns as soon as the
+            // audio worker has sent the first block. Confirm without a poll delay.
+            if (resize && state=="ready") continue;
+            for (int i=0;i<8;++i) {
+                side.checkStop();
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+        }
+    });
+}
+
+ServerInfo BackendClient::confirmProfile(const std::string& target, const ServerInfo* result,
+                                         const std::optional<Tuning>& window, int voice, const std::string& weights) {
+    auto expected=connection_->observed;
+    // A backlog reset can race the boundary where the server adopts a tier.
+    // No conversion is in flight here. Check which tier survived before begin().
+    auto actual=result?*result:probe();
+    auto planned=window.value_or(expected.tuning);
+    if (voice>=0) {
+        planned.speaker=0;
+        planned.indexRatio=0.;
+        planned.protect=.5;
+    }
+    if (actual.inference.profile==target && actual.slot==(voice<0?expected.slot:voice) &&
+        (weights.empty() || actual.inference.weights==weights) && sameTuning(actual.tuning,planned)) {
+        if (expected.inference.profile!=target) expected.inference.autoQuality=false;
+        expected.inference.profile=target;
+        if (!weights.empty()) expected.inference.weights=weights;
+        if (voice>=0) expected.slot=voice;
+        expected.tuning=planned;
+        if (window) expected.blockFrames=window->chunk*128u;
+    }
+    checkBaseline(expected,actual);
+    checkSlot(expected,actual,expected.slot);
+    require(actual.ready && actual.shared==expected.shared && actual.blockFrames==expected.blockFrames &&
+            actual.inference.tensorRtx==expected.inference.tensorRtx,"Live profile readback failed");
+    connection_->observed=actual;
+    return actual;
 }
 
 ServerInfo BackendClient::confirmSharedSwitch(const ServerInfo& previous, const ServerInfo& candidate) {

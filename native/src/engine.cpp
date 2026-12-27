@@ -21,6 +21,9 @@ static_assert(std::atomic<double>::is_always_lock_free);
 constexpr size_t sampleRate = 48000;
 constexpr size_t jitter = sampleRate / 50; // 20 ms, independent of network block size
 constexpr size_t maxJitter = 5 * jitter;
+constexpr size_t hostSwitchReserve = 7 * jitter;
+constexpr size_t maxSwitchReserve = sampleRate / 4;
+constexpr size_t switchScratch = 2 * sampleRate + maxSwitchReserve;
 constexpr size_t quietWindow = sampleRate / 20; // 50 ms, not a zero crossing
 constexpr size_t inputPause = sampleRate * 3 / 10; // 300 ms past the last spoken sample
 constexpr float quietPeak = .001f; // -60 dBFS
@@ -183,11 +186,85 @@ public:
     }
 };
 
+// Change the playout lead without resampling the voice or dropping capture.
+// Only the inference thread touches this scratch space. Preserve the two
+// edges of every block. Join the most similar neighbouring periods with a
+// short raised-cosine overlap. Exact silence can absorb a whole pause.
+size_t retime(const float* input, size_t frames, float* out, int& remaining, int& slew) noexcept {
+    if (std::all_of(input, input+frames, [](float x){return x==0.f;})) {
+        const int change = std::max(-static_cast<int>(frames/2), remaining);
+        const auto length = size_t(static_cast<int>(frames) + change);
+        std::fill_n(out, length, 0.f);
+        remaining -= change;
+        slew = 0;
+        return length;
+    }
+    size_t written = 0;
+    while (remaining && frames >= 1920) {
+        // Average 10% or less. Even a 40 ms packet can contain a low
+        // voice with a 12 ms period. Borrow one period, then skip splices
+        // until the budget recovers rather than crossfading out of phase.
+        const size_t n = frames < 6720 ? frames : 4800;
+        const int quota = static_cast<int>(n/10);
+        slew = std::min(slew+quota, 600);
+        if (slew < quota/2) {
+            std::copy_n(input, n, out+written);
+            written += n;
+            frames -= n;
+            input += n;
+            continue;
+        }
+        const size_t maxShift = std::min(size_t(600), size_t(std::abs(remaining)));
+        const size_t desired = std::min(maxShift, size_t(slew));
+        const size_t width = std::min(n/4, size_t(480));
+        size_t shift = maxShift, start = (n-width-maxShift)/2;
+        double best = -2;
+        for (size_t center : {n/3, n/2, 2*n/3}) {
+            const auto left = center - (width+maxShift)/2;
+            for (size_t offset = desired-desired/3; offset <= maxShift; ++offset) {
+                double cross = 0, energy = 1e-15;
+                for (size_t j=0; j<width; j+=4) {
+                    const float a = input[left+j], b = input[left+j+offset];
+                    cross += a*b;
+                    energy += a*a + b*b;
+                }
+                const auto score = 2*cross/energy - .08*std::abs(double(offset)-desired)/desired;
+                if (score > best) {
+                    best = score;
+                    shift = offset;
+                    start = left;
+                }
+            }
+        }
+        const size_t before = start + (remaining > 0 ? shift : 0);
+        const size_t after = start + (remaining < 0 ? shift : 0);
+        std::copy_n(input, before, out+written);
+        for (size_t j=0; j<width; ++j) {
+            const auto t = .5f - .5f*std::cos(3.14159265f*float(j)/float(width-1));
+            out[written+before+j] = input[before+j]*(1-t) + input[after+j]*t;
+        }
+        std::copy(input+after+width, input+n, out+written+before+width);
+        written += n + before - after;
+        slew -= int(shift);
+        remaining += remaining > 0 ? -int(shift) : int(shift);
+        frames -= n;
+        input += n;
+    }
+    std::copy_n(input, frames, out+written);
+    return written + frames;
+}
+
 class Output {
     // Wet writes arrive in blocks. Dry writes follow the capture device
     // period, approximated by the playback period for the target depth.
-    const size_t batch_;
-    const size_t limit_;
+    // Publish all three values in one snapshot. The block is at most one
+    // second and the temporary handover lead is under half a second.
+    static_assert(sampleRate <= UINT16_MAX && maxSwitchReserve + sampleRate/5 <= UINT16_MAX);
+    static uint64_t layout(size_t block, size_t limit, size_t lead = 0) noexcept {
+        return (uint64_t(limit)<<32) | (uint64_t(lead)<<16) | block;
+    }
+    std::atomic<uint64_t> layout_;
+    size_t batch_, limit_;
     const bool recover_;
     const size_t initial_;
     const bool shortLocal_;
@@ -208,7 +285,7 @@ public:
     std::atomic<float> gain{1};
 
     explicit Output(size_t batch, size_t limit, PlaybackPolicy policy)
-        : batch_(batch), limit_(limit), recover_(batch && limit && policy.autoClear),
+        : layout_(layout(batch, limit)), batch_(batch), limit_(limit), recover_(batch && limit && policy.autoClear),
           // CPU replies can vary by 90 ms. Only a dedicated local CUDA
           // stream gets the shorter startup reserve. Dry stays at 20 ms.
           initial_(batch && policy.profile == PlaybackPolicy::cpu ? maxJitter :
@@ -222,6 +299,11 @@ public:
 
     double ppm() const noexcept { return drift_.ppm(); }
 
+    void resize(size_t block, size_t limit, size_t lead) noexcept {
+        firstPacket_ = false;
+        layout_.store(layout(block, limit, lead));
+    }
+
     void publish(const float* samples, size_t frames, double roundtripMs) noexcept {
         if (shortLocal_ && firstPacket_ && frames) {
             firstPacket_ = false;
@@ -229,8 +311,8 @@ public:
             // next packet. Fast silent replies must keep the full cushion.
             // Retain at least 15 ms on 40 ms blocks: one 10 ms callback
             // alone has no slack for clock drift or a late capture period.
-            if (roundtripMs > 0 && roundtripMs < batch_ / 96.) {
-                const auto cap = std::min(jitter / 2, batch_ / 8);
+            if (roundtripMs > 0 && roundtripMs < frames / 96.) {
+                const auto cap = std::min(jitter / 2, frames / 8);
                 credit_.store(std::min(cap, static_cast<size_t>(roundtripMs * 48)));
             }
         }
@@ -312,6 +394,16 @@ private:
     }
 
     void read(float* out, size_t frames) noexcept {
+        const auto bounds = layout_.load();
+        const size_t batchSize = uint16_t(bounds);
+        const size_t handover = uint16_t(bounds >> 16);
+        limit_ = size_t(bounds >> 32);
+        if (batchSize != batch_) {
+            batch_ = batchSize;
+            // A partial measurement may already exceed the new block.
+            drift_.reset();
+            stable_ = measured_ = late_ = 0;
+        }
         const auto through = trimThrough_.exchange(0);
         auto view = queue.view();
         if (through > view.start) {
@@ -332,7 +424,10 @@ private:
                 size_t blank = 0;
                 if (quiet_.load() >= quietWindow)
                     while (blank < skip && std::abs(view[blank]) <= quietPeak / maxGain) ++blank;
-                skip = blank;
+                // A long-block handover can settle a few samples beyond
+                // the nominal limit. Keep sub-callback pauses and the drift
+                // estimate intact instead of trimming right up to a consonant.
+                skip = blank >= jitter / 2 ? blank : 0;
             }
             if (skip) {
                 queue.dropped.fetch_add(skip, std::memory_order_relaxed);
@@ -366,8 +461,10 @@ private:
         }
         if (recover_) recoverSilence(view, reserve);
         size_t written;
+        // During a long compile, treating extra playout lead as clock drift
+        // makes both sinks speed up and starves the faster device first.
         const auto consumed = drift_.read(view, out, frames, gain.load(std::memory_order_relaxed),
-                                          batch_ ? batch_ : frames, reserve, written, fx_);
+                                          batch_ ? batch_ : frames, reserve + handover, written, fx_);
         queue.consume(view, consumed);
         if (written < frames) {
             std::fill(out + written, out + frames, 0.f);
@@ -393,8 +490,18 @@ private:
 } // namespace
 
 struct AudioEngine::State {
-    const size_t block;
-    const size_t limit;
+    size_t block, limit, target;
+    int remaining = 0, protection = 0, advance = 0, slew = 0;
+    bool hostCompute = false, lastBlockSilent = false;
+    size_t settling = 0;
+    std::vector<float> adjusted;
+    void publishLayout() noexcept {
+        // Do not let silence cleanup reclaim the same latency twice.
+        const auto threshold = (remaining || protection) ? 3*sampleRate : limit;
+        const size_t lead = static_cast<size_t>(protection + advance);
+        main.resize(target, threshold, lead);
+        if (monitorEnabled && !dry) monitor.resize(target, threshold, lead);
+    }
     const bool monitorEnabled;
     const bool dry;
     const bool passthrough;
@@ -404,7 +511,7 @@ struct AudioEngine::State {
     std::atomic<float> inputGain{1};
     State(size_t frames, bool enabled, bool dryMonitor, size_t threshold = 0, bool pass = false,
           PlaybackPolicy playback = {})
-        : block(frames), limit(threshold), monitorEnabled(enabled), dry(enabled && dryMonitor), passthrough(pass),
+        : block(frames), limit(threshold), target(frames), monitorEnabled(enabled), dry(enabled && dryMonitor), passthrough(pass),
           policy(playback), input(limit ? 3 * sampleRate + maxJitter : std::max(3 * frames, 3 * jitter)),
           main(pass ? 0 : frames, limit, policy),
           monitor(dry || !enabled ? 0 : frames, limit, policy) {}
@@ -442,19 +549,82 @@ void AudioEngine::capture(const float* input, size_t frames) noexcept {
     if (control_) control_->leave();
 }
 
-bool AudioEngine::take(float* block) noexcept {
+void AudioEngine::reserveSwitch(bool active, size_t nextFrames, bool hostCompute, double load) {
+    auto& s = *state_;
+    if (!control_ || !s.limit || s.passthrough) return;
+    if (s.adjusted.empty()) s.adjusted.resize(switchScratch);
+    // Keep two extra callback periods plus a local round trip while a new
+    // graph is being loaded. Repay only the part that was actually inserted.
+    // OpenVINO and CPU providers share memory bandwidth with the builder.
+    // Keep additional headroom only while a handover is outstanding.
+    if (active) s.hostCompute=hostCompute;
+    // A near-saturated split CPU/GPU route can spend most of another
+    // packet waiting for a warmup kernel. Leave fast routes and short
+    // packets alone, and use the same bounded repayment after the switch.
+    const auto longest = std::max(s.block, nextFrames);
+    const auto cpuReserve = std::clamp(load >= .8 ? longest*2/3 : longest/4,
+                                       hostSwitchReserve, maxSwitchReserve);
+    const int protection = active ? int(hostCompute ? cpuReserve : (s.block < 4800 ? 4 : 2)*jitter) : 0;
+    // Retiring the previous CPU graphs can take three further packets.
+    // Protect that tail as well, then let the normal overlap repay the lead.
+    s.settling = !active && s.hostCompute && s.protection ? std::min(3*s.block, sampleRate) : 0;
+    // Build up to 200 ms of a longer packet while compilation is under
+    // way. Count that lead once on success and unwind it on rejection.
+    const int advance = active && nextFrames>s.block ?
+        int(std::min(nextFrames-s.block, sampleRate/5)) : 0;
+    s.remaining += protection - s.protection + advance - s.advance;
+    s.advance = advance;
+    s.protection = protection;
+    if (!s.remaining) s.slew=0;
+    s.publishLayout();
+    // A switch can be requested immediately after the last idle packet.
+    // Put the temporary lead in that exact silence, before the first slow
+    // onset packet arrives. Never extend a breath or an unvoiced consonant.
+    if (active && hostCompute && s.lastBlockSilent && s.remaining > 0 &&
+        !control_->pending() && !captureOnly_.load()) {
+        const int pad = std::min(s.remaining, protection);
+        const auto limit = 3 * sampleRate - size_t(pad);
+        if (s.main.queue.view().count <= limit &&
+            (!s.monitorEnabled || s.dry || s.monitor.queue.view().count <= limit)) {
+            std::fill_n(s.adjusted.data(), pad, 0.f);
+            publishWet(s.adjusted.data(), size_t(pad), 0.);
+            s.remaining -= pad;
+            if (!s.remaining) s.slew=0;
+        }
+    }
+}
+
+bool AudioEngine::resizeLive(size_t frames, size_t limit) {
+    validateLayout(frames, limit);
+    auto& s = *state_;
+    if (!control_ || !s.limit || !limit || s.passthrough)
+        throw std::logic_error("A running wet stream is required");
+    if (s.target != frames || s.limit != limit) {
+        if (s.adjusted.empty()) s.adjusted.resize(switchScratch);
+        s.remaining += static_cast<int>(frames) - static_cast<int>(s.target) - s.advance;
+        s.advance = 0;
+        s.target = frames;
+        s.limit = limit;
+        s.publishLayout();
+    }
+    if (s.remaining > 0) return false;
+    s.block = frames;
+    return true;
+}
+
+bool AudioEngine::take(float* block, size_t prefix) noexcept {
     auto& s = *state_;
     if (control_ && control_->pending()) return false;
     auto view = s.input.view();
-    if (view.count < s.block) return false;
+    if (prefix > s.block || view.count < s.block - prefix) return false;
     // The live scheduler advances the epoch before discarding stale input.
     if (!s.limit && view.count > std::max(2 * s.block, 2 * jitter)) {
         const auto skip = (view.count / s.block - 1) * s.block;
         s.input.dropped.fetch_add(skip, std::memory_order_relaxed);
         view.start += skip;
     }
-    for (size_t i = 0; i < s.block; ++i) block[i] = view[i];
-    s.input.consume(view, s.block);
+    for (size_t i = prefix; i < s.block; ++i) block[i] = view[i-prefix];
+    s.input.consume(view, s.block-prefix);
     return true;
 }
 
@@ -462,6 +632,36 @@ void AudioEngine::publish(const float* converted, size_t frames, double roundtri
     auto& s = *state_;
     if (control_ && control_->pending()) return;
     if (captureOnly_.load()) captureOnly_.store(false);
+    s.lastBlockSilent = frames == s.block &&
+        std::all_of(converted, converted+frames, [](float x){return x==0.f;});
+    if (s.settling && s.remaining < 0) {
+        s.settling -= std::min(s.settling, frames);
+    } else if (s.remaining && frames == s.block) {
+        if (s.remaining < 0) {
+            // Playback clocks can differ by several callbacks. Don't repay
+            // a loan that a late packet already used up on either wet sink.
+            size_t lead = s.main.queue.view().count;
+            if (s.monitorEnabled && !s.dry) lead = std::min(lead, s.monitor.queue.view().count);
+            lead += s.input.view().count;
+            // If a slower tier consumed part of the lead, paying it all
+            // back would starve the next callback. Keep a small jitter margin.
+            const size_t reserve = std::max(jitter, std::min(s.block/2, s.hostCompute ? 3*jitter : 3*jitter/2));
+            s.remaining = std::max(s.remaining, -int(lead>reserve ? lead-reserve : 0));
+        }
+        if (s.remaining) {
+            frames = retime(converted, frames, s.adjusted.data(), s.remaining, s.slew);
+            converted = s.adjusted.data();
+        }
+        if (!s.remaining) {
+            s.slew=0;
+            s.publishLayout();
+        }
+    }
+    publishWet(converted, frames, roundtripMs);
+}
+
+void AudioEngine::publishWet(const float* converted, size_t frames, double roundtripMs) noexcept {
+    auto& s = *state_;
     if (!s.passthrough) s.main.publish(converted, frames, roundtripMs);
     if (s.monitorEnabled && !s.dry) {
         if (monitorWriters_.enter()) s.monitor.publish(converted, frames, roundtripMs);
@@ -532,6 +732,7 @@ EngineStats AudioEngine::stats() const noexcept {
 }
 
 void AudioEngine::reset() noexcept {
+    state_->lastBlockSilent = false;
     state_->input.reset(true);
     state_->main.reset(true);
     state_->monitor.reset(true);
@@ -548,6 +749,13 @@ void AudioEngine::flush() {
             throw std::runtime_error("Audio callback stalled during reset");
         std::this_thread::yield();
     }
+    if (s.remaining || s.protection || s.target != s.block) {
+        s.remaining = s.protection = s.advance = s.slew = 0;
+        s.settling = 0;
+        s.target = s.block;
+        s.publishLayout();
+    }
+    s.lastBlockSilent = false;
     s.input.reset(false);
     s.main.reset(false);
     s.monitor.reset(false);

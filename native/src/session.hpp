@@ -15,6 +15,8 @@ struct LiveCommand {
     std::string backend;
     std::optional<Tuning> tuning;
     std::optional<bool> passthrough;
+    std::string profile; // Nonempty requests an atomic handover in the existing stream.
+    std::string weights;
 };
 
 struct Options {
@@ -29,6 +31,7 @@ struct Options {
     std::optional<ServerInfo> sharedPreview;
     std::string profile; // Empty follows the current Worker. Chosen before the first reset.
     std::string runtime;
+    std::string weights; // Hybrid RVC only. Never written to the server model or profile.
     int seconds = 0;
     bool autoClear = true;
     int bufferLimitMs = 600;
@@ -72,6 +75,8 @@ struct Progress {
     bool passthrough = false; // Local main output only. Host passThrough is always forbidden.
     std::uint64_t commandCount = 0;
     std::string commandError;
+    Preparation profileStep;
+    std::string profileResult; // ok, failed (previous tier confirmed), or unconfirmed
 };
 using Notify = std::function<void(const Progress&)>;
 using Stop = std::function<bool()>;

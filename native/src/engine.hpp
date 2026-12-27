@@ -66,7 +66,15 @@ public:
     AudioEngine& operator=(const AudioEngine&) = delete;
 
     void capture(const float* input, std::size_t frames) noexcept;
-    bool take(float* block) noexcept; // Exactly blockFrames, or false with block untouched.
+    // Inference thread only. A prefix may already have passed through the
+    // input DSP if the Worker explicitly declined a provisional packet.
+    bool take(float* block, std::size_t prefix = 0) noexcept;
+    // Call between packets until true. Grow the wet lead before changing
+    // capture size, or pay it back gradually after switching to shorter blocks.
+    bool resizeLive(std::size_t blockFrames, std::size_t limitFrames);
+    // Temporary protection during graph transfer/confirmation. The load is
+    // the previous request's round trip divided by its audio duration.
+    void reserveSwitch(bool active, std::size_t nextFrames = 0, bool hostCompute = false, double load = 0.);
     void publish(const float* converted, std::size_t frames, double roundtripMs = 0) noexcept;
     void render(bool monitor, float* output, std::size_t frames) noexcept;
     // After closing the monitor, suspend its producer until the next render
@@ -92,6 +100,7 @@ public:
 
 private:
     struct State;
+    void publishWet(const float* converted, std::size_t frames, double roundtripMs) noexcept;
     // Register callback entry before dereferencing state_, even on a muted callback.
     StreamControl* control_ = nullptr;
     std::atomic<bool> captureOnly_{false};

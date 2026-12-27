@@ -41,8 +41,7 @@ std::string durationLabel(int frames) {
     std::snprintf(value,sizeof(value),"%.2f s",frames/48000.);
     return value;
 }
-void contextLength(bool extra) {
-    auto v=client.read();
+std::vector<int> contextChoices(const View& v,bool extra) {
     std::vector<int> ms=extra?std::vector<int>{0,80,160,340,680,1360,2730,3000,4000,5000,6000,7000,8000,9000,10000}
                               :std::vector<int>{5,10,15,20,25,30,40,50,60,70,80,90,100,120,150,200};
     if(v.connection.hybridContext) {
@@ -58,6 +57,11 @@ void contextLength(bool extra) {
     if(!extra&&!v.connection.hybridMultiBlockFade) ms.erase(std::remove_if(ms.begin(),ms.end(),[&](int t){
         return t*48>v.draft.chunk*128;
     }),ms.end());
+    return ms;
+}
+void contextLength(bool extra) {
+    const auto v=client.read();
+    const auto ms=contextChoices(v,extra);
     int current=extra?v.draft.extraFrames:v.connection.hybridMultiBlockFade?v.draft.crossfadeFrames:
         std::min(v.draft.crossfadeFrames,v.draft.chunk*128);
     std::vector<std::string> labels;
@@ -112,7 +116,7 @@ void processingPanel(Layout& l,float w,const View& v) {
         auto view=client.read();
         edit([&](auto& d){d=view.preset.value_or(view.connection.tuning);});
     },ready&&v.differs(v.preset.value_or(h.tuning)),Style::Soft);
-    row("context.block",x,66,tr("音频分块"),blockLabel(t.chunk),[]{selectSetting(3);},ready&&!client.options.shared);
+    row("context.block",x,66,tr("音频分块"),blockLabel(t.chunk),[]{selectSetting(3);},ready&&(!client.options.shared||v.canChangeWindow()));
     if(v.model()&&v.model()->beatrice()) {
         l.text("context.beatrice",x+20,131,side-40,35,
             v.targetBackend()=="hybrid"?"Beatrice  ·  FP32  ·  "+beatriceDevice(h.inference,h.inference.profile):v.targetBackend()=="beatrice-open"?beatriceLabel(v.targetBackend())+" / CPU":tr("Beatrice V2 在 CPU 上进行流式推理。"),15,palette.ink,550);
@@ -120,7 +124,7 @@ void processingPanel(Layout& l,float w,const View& v) {
         return;
     }
     const bool hybrid=h.backend=="hybrid";
-    row("context.extra",x,hybrid?116:125,tr("额外推理"),durationLabel(t.extraFrames),[]{contextLength(true);},ready&&(!hybrid||(h.hybridContext&&!client.options.shared))&&t.extraFrames>=0);
+    row("context.extra",x,hybrid?116:125,tr("额外推理"),durationLabel(t.extraFrames),[]{contextLength(true);},ready&&(!hybrid||(h.hybridContext&&(!client.options.shared||v.canChangeWindow())))&&t.extraFrames>=0);
     const int overlap=h.hybridMultiBlockFade?t.crossfadeFrames:std::min(t.crossfadeFrames,t.chunk*128);
     row("context.fade",x,hybrid?166:184,tr("交叉淡化"),durationLabel(overlap),[]{contextLength(false);},ready&&(!hybrid||h.hybridContext)&&t.crossfadeFrames>=0);
     if(hybrid) {
@@ -170,7 +174,8 @@ void processingPanel(Layout& l,float w,const View& v) {
         }
         l.text("context.device",x+20,368,side-40,32,!h.hybridContext?tr("更新 Hybrid 至 1.7 后可调整衔接"):
                h.device=="CPU"&&t.extraFrames>=48000?tr("CPU 负载过高时，请缩短额外推理"):
-               client.options.shared?tr("共享模式沿用服务端的额外推理长度"):tr("历史越长，推理负载通常越高。"),14,palette.muted,550);
+               client.options.shared&&!v.canChangeWindow()?tr("共享模式沿用服务端的额外推理长度"):
+                   tr("历史越长，推理负载通常越高。"),14,palette.muted,550);
         return;
     }
     l.box("context.info",x+20,250,side-40,103,palette.subtle,12);

@@ -357,6 +357,13 @@ void hybrid(vc::BackendClient& client, const std::string& scenario, const std::s
         return;
     }
     if (scenario=="hybrid_wide") {
+        vc::Inference plan;
+        plan.contentWeights={"full","v384"};
+        plan.pitchWeights={"full","w256"};
+        expect(plan.offersWeights("v384.w256") && plan.offersWeights("full.w256") &&
+               !plan.offersWeights("v384.core32") && !plan.offersWeights("v384.w256@full.full") &&
+               !plan.offersWeights("v384.w256\r\nX-Extra: 1") && !plan.offersWeights("full.../file.pth"),
+               "Only the installed, known weight choices can be requested");
         expect(info.hybridWideWindows && info.hybridMultiBlockFade && !vc::validChunk("hybrid",60) &&
                vc::validChunk("hybrid",15,true) && !vc::validChunk("hybrid",16,true),"Window negotiation");
         auto desired=info.tuning;

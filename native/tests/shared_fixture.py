@@ -120,6 +120,12 @@ class Shared(Handler):
                     cudaDevices=[dict(id=0, name="RTX", rtx=True)],
                     cudaRuntimes=["torch", "rtx", "ort"], runtimePreference=pref, runtime=effective,
                     autoQuality=host.auto_quality)
+                if getattr(host, "tier_result", None):
+                    pipeline["inference"].update(sharedRuntimes=["torch","rtx"], liveProfiles=TIERS)
+                    if host.window_case:
+                        pipeline["inference"]["liveWindow"] = True
+                        payload["clientCapabilities"].update(hybridContext=True, hybridLongContext=True,
+                                                             hybridWideWindows=True, hybridMultiBlockFade=True)
                 if slot == -1:
                     pipeline.update(ready=False, profile="")
                     pipeline["inference"].update(defaultProfile=profile, runtime="", profiles=["cuda-all","cpu"])
@@ -141,6 +147,9 @@ class Shared(Handler):
                 if host.mode == "onnx":
                     active.update(modelFile="voice.onnx", isONNX=True)
                     active["descriptor"]["format"] = "onnx"
+            # Exclusive reads of /info do not carry the shared-session header.
+            if not state and host.mode == "plan-runtime-exclusive" and getattr(host, "window_case", 0) and host.leases:
+                payload.update(next(iter(host.leases.values()))["settings"])
             if state:
                 payload.update(state["settings"])
                 epoch = "model-" + self.token[-4:]
@@ -230,10 +239,38 @@ class Shared(Handler):
             seq = 0
             while (packet := read_message(self.rfile, 2)) is not None:
                 seq += 1
-                assert packet[:48] == struct.pack("<4s32sIII", b"VCP1", epoch.encode(), 1, seq, 9600)
-                self.wfile.write(frame(2, packet[:48] + struct.pack("<4f", 50, 1, 2, .25) + self.audio(state)))
+                count = (len(packet) - 64) // 2
+                assert packet[:48] == struct.pack("<4s32sIII", b"VCP1", epoch.encode(), 1, seq, count)
+                self.wfile.write(frame(2, packet[:48] + struct.pack("<4f", 50, 1, 2, .25) + self.audio(state, count)))
             return
         body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == PREFIX + "live_profile":
+            payload = json.loads(body)
+            assert payload["stream_epoch"] == state["epoch"] and state["resets"] == 2
+            assert payload["profile"] == "cuda-all-f" and len(payload["request_id"]) == 32
+            assert payload == state.setdefault("submitted", payload)
+            step = host.polls
+            host.polls += 1
+            if not step:
+                time.sleep(.5)  # an inline request would stall two 200 ms audio blocks
+                assert host.progress >= 1
+            phase = "preparing" if step == 0 else "ready" if step == 1 else host.tier_result
+            if host.window_case:
+                assert payload["window"] == dict(chunk=host.window_case, extra=15360, fade=2880)
+                if step == 2 and host.window_case != 75:
+                    assert state["provisional"] == 1
+                if phase == "ok":
+                    state["settings"].update(serverReadChunkSize=host.window_case,
+                                              extraConvertSize=15360, crossFadeOverlapSize=2880)
+            if phase == "ok":
+                state["profile"] = payload["profile"]
+                if host.mode == "plan-runtime-exclusive":
+                    host.base = state["profile"]
+            if phase == "stale":
+                payload["request_id"] = "0" * 32
+                phase = "failed"
+            return self.reply(dict(payload, state=phase, activeProfile=state["profile"],
+                                   stage="warm" if not step else "switch", done=1, total=2))
         if self.path == PREFIX + "release":
             del host.leases[self.token]
             return self.reply({"released": True})
@@ -298,14 +335,24 @@ class Shared(Handler):
         assert request == TEST
         payload = json.loads(body)
         assert payload["stream_epoch"] == state["epoch"]
-        del payload["buffer"]
+        count = len(base64.b64decode(payload.pop("buffer"))) // 2
         if host.mode.startswith("plan"):
             payload.update(processing_ms=40.5, worker_queue_ms=3, server_rtf=.2025)
-        self.reply(dict(payload, changedVoiceBase64=base64.b64encode(self.audio(state)).decode()))
+        self.reply(dict(payload, changedVoiceBase64=base64.b64encode(self.audio(state, count)).decode()))
 
     do_POST = do_GET
 
-    def audio(self, state):
+    def audio(self, state, count):
+        host = self.server
+        if getattr(host, "window_case", 0) and host.polls == 2 and count != 9600:
+            assert count == host.window_case * 128
+            state["provisional"] = state.get("provisional", 0) + 1
+            if host.tier_result == "failed":
+                return bytes(count * 2)
+        else:
+            assert count == state["settings"].get("serverReadChunkSize", 75) * 128
+        if getattr(self.server, "polls", 0) == 1:
+            self.server.progress += 1
         if self.server.mode.startswith("live"):
             if state.setdefault("switch", "") == "pending":
                 if self.server.mode == "live_fail":
@@ -313,7 +360,7 @@ class Shared(Handler):
                     return bytes(19200)
                 state["switch"] = "ok"
             return struct.pack("<h", state["slot"] * 1024) * 9600
-        return struct.pack("<h", state["settings"].get("tran", 1) * 1024) * 9600
+        return struct.pack("<h", state["settings"].get("tran", 1) * 1024) * count
 
 
 def main(cli, realtime):
@@ -496,6 +543,40 @@ def main(cli, realtime):
                 assert writes == ([RESET, RESET] if number == 1 else [UPDATE, RESET, RESET]), writes
             host.mode, host.preference, host.active_slot = "plan-runtime-exclusive", "auto", 7
             host.auto_quality, host.return_profile = False, None
+            host.preference = host.expected_runtime = "rtx"
+            for shared, transport, host.tier_result, host.window_case in (
+                    (False, "", "ok", 0), (True, "http", "ok", 0),
+                    (True, "", "failed", 0), (False, "http", "stale", 0),
+                    (True, "", "ok", 45), (False, "http", "ok", 90),
+                    (False, "", "failed", 45), (True, "http", "failed", 90),
+                    (False, "", "ok", 75)):
+                host.mode = "plan-runtime-shared" if shared else "plan-runtime-exclusive"
+                host.base, host.polls, host.progress = "cuda-all-e", 0, 0
+                host.requests.clear()
+                change = (["--live-window", "cuda-all-f", str(host.window_case), "320", "60"]
+                          if host.window_case else ["--live-profile", "cuda-all-f"])
+                result = subprocess.run([realtime, str(host.server_port), src, "8", "--shared" if shared else "--exclusive",
+                                         "--runtime", "rtx", "--profile", host.base, *change],
+                                        env=dict(os.environ, VCC_AUDIO_TRANSPORT=transport), capture_output=True, timeout=12)
+                assert result.returncode == 0, (result.stdout[-1200:], result.stderr)
+                *samples, summary = map(json.loads, result.stdout.splitlines())
+                assert host.polls == 3 and host.progress and not host.leases, samples[-1]
+                assert [r for r, _ in host.requests if r in (UPDATE, RESET)] == [RESET, RESET]
+                assert not summary["whileMutedFrames"] and not summary["resetCount"] and summary["recordMatch"]
+                assert any(p["profileStage"] == "warm" and p["profileDone"] == 1 and p["profile"] == "cuda-all-e"
+                           for p in samples)
+                assert any(p["profileStage"] in ("switch", "resize") for p in samples)
+                final = samples[-1]
+                assert final["transport"] == (transport or "pcm-v1") and final["commandCount"] == 1
+                assert final["profileResult"] == ("unconfirmed" if host.tier_result == "stale" else host.tier_result), final
+                assert final["profile"] == ("cuda-all-f" if host.tier_result == "ok" else "cuda-all-e")
+                assert host.base == ("cuda-all-f" if not shared and host.tier_result == "ok" else "cuda-all-e")
+                if host.window_case:
+                    expected = (host.window_case, 15360, 2880) if host.tier_result == "ok" else (75, 7680, 2400)
+                    assert (final["chunk"], final["extraFrames"], final["fadeFrames"]) == expected
+                    assert final["inputFrames"] == final["outputFrames"] and not summary["dropped"]
+            host.tier_result, host.window_case = None, 0
+            host.mode, host.preference, host.base = "plan-runtime-exclusive", "auto", "cpu"
             for number, (runtime, profile, expected) in enumerate((
                     ("torch", "cuda-all-e", "key=hybridProfile&val=torch:cuda-all-e"),
                     ("rtx", "", "key=hybridRuntime&val=rtx"),

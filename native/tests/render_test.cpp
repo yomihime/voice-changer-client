@@ -71,6 +71,308 @@ void snapshot(const std::string& name) {
 }
 void compose(eui::Ui& ui,const eui::Screen& screen) try {
     static unsigned frame=GetEnvironmentVariableW(L"VC_RENDER_SHARED_ONLY",nullptr,0)?382:0;
+    if(GetEnvironmentVariableW(L"VC_RENDER_WEIGHTS",nullptr,0)) {
+        ++frame;
+        auto& h=client.view.connection;
+        auto& plan=h.inference;
+        if(frame==1) {
+            motionEnabled=false;
+            h.ready=true;
+            h.slot=client.view.selected=1;
+            h.backend="hybrid";
+            h.device="cuda:0";
+            h.modelName="Voice 01";
+            h.blockFrames=9600;
+            plan.profile=plan.defaultProfile="cuda-all-e";
+            plan.cuda=plan.runtimeControls=true;
+            plan.policy="333";
+            plan.profiles=plan.sharedProfiles={"cuda-all","cuda-all-e","cuda-all-d","cuda-all-f","cuda-all-g","cpu","ort"};
+            plan.runtime="rtx";
+            plan.runtimePreference="auto";
+            plan.rtxDevices={0};
+            plan.runtimes=plan.sharedRuntimes={"torch","rtx","ort","ov"};
+            plan.cudaRuntimes={"torch","rtx","ort"};
+            plan.contentWeights={"full","v384"};
+            plan.pitchWeights={"full","w256","core32"};
+            plan.weights=plan.defaultWeights="full.full";
+            plan.stageOptions={{{"c","o","g0e"},{"c","o","g0a"},{"c","o","g0a"}}};
+            client.options.shared=false;
+            client.desktop.hybridWeights.clear();
+            setLanguage(client.desktop.language=0);
+            client.desktop.theme=vc::ThemeMode::Light;
+            overlay.begin(Panel::Inference);
+        }
+        composeClient(ui,screen);
+        auto click=[&](const char* key){
+            auto* b=ui.find(key);
+            if (!b || !b->onClick) throw std::runtime_error(key);
+            b->onClick();
+        };
+        if(frame==5) {
+            snapshot("weights-zh");
+            click("weights.vec");
+            if (overlay.menu.items.size()!=2) throw std::runtime_error("Content weight choices");
+            overlay.choose(1);
+        }
+        if(frame==8) click("weights.f0");
+        if(frame==12) {
+            snapshot("weights-menu");
+            if (overlay.menu.items.size()!=3) throw std::runtime_error("Pitch weight choices");
+            overlay.choose(2);
+            click("preset.cuda-all-f");
+            setLanguage(client.desktop.language=1);
+        }
+        if(frame==16) {
+            if (overlay.weights!="v384.core32" || !client.desktop.hybridWeights.empty() || plan.weights!="full.full")
+                throw std::runtime_error("Tier changed draft or leaked selection");
+            snapshot("weights-ja");
+            click("inference.advanced");
+            setLanguage(client.desktop.language=2);
+            client.desktop.theme=vc::ThemeMode::Dark;
+        }
+        if(frame==21) {
+            snapshot("weights-en");
+            const auto* b=ui.find("modal.surface");
+            if (!b || b->y<0 || b->y+b->height.value>screen.height+.1f) throw std::runtime_error("Weights panel clipped");
+            click("inference.save");
+            if (client.desktop.hybridWeights!="v384.core32" || plan.weights!="full.full")
+                throw std::runtime_error("Bad saved weight preference");
+            plan.pitchWeights={"full"};
+            overlay.begin(Panel::Inference);
+        }
+        if(frame==25) {
+            if(ui.find("inference.save")->onClick) throw std::runtime_error("Missing weights accepted");
+            click("weights.f0");
+            overlay.choose(0);
+        }
+        if(frame==28) {
+            click("inference.save");
+            if (client.desktop.hybridWeights!="v384.full") throw std::runtime_error("Weights not restored");
+            setLanguage(client.desktop.language=0);
+            plan.weights="v384.core32";
+            plan.effectiveWeights="v384.full";
+            plan.pitchWeights={"full","w256","core32"};
+            plan.liveProfiles=plan.profiles;
+            client.view.running=true;
+            overlay.begin(Panel::Inference);
+        }
+        if(frame==32) {
+            if (!overlay.liveProfile || ui.find("weights.f0") || activeWeights(plan).find(tr("完整版"))==std::string::npos)
+                throw std::runtime_error("Live tier panel should show resolved weights only");
+            snapshot("weights-live");
+            glfwSetWindowShouldClose(glfwGetCurrentContext(),1);
+        }
+        requestUpdate();
+        return;
+    }
+    if(GetEnvironmentVariableW(L"VC_RENDER_LIVE_PROFILE",nullptr,0)) {
+        ++frame;
+        auto& v=client.view;
+        auto& h=v.connection;
+        auto& p=h.inference;
+        if(frame==1) {
+            motionEnabled=false;
+            setLanguage(1);
+            client.live=v.running=v.streaming=h.ready=true;
+            client.control=std::make_unique<vc::StreamControl>();
+            client.cancel=false;
+            h.instance="fixture";
+            h.slot=v.selected=7;
+            h.modelName="Voice 07";
+            h.backend="hybrid";
+            h.device="CUDA";
+            h.blockFrames=9600;
+            p.profile="cuda-all-e";
+            p.cuda=p.runtimeControls=p.tensorRtx=p.liveWindow=true;
+            h.tuningAvailable=h.hybridContext=h.hybridLongContext=h.hybridWideWindows=h.hybridMultiBlockFade=true;
+            h.tuning.chunk=75;
+            h.tuning.extraFrames=144000;
+            h.tuning.crossfadeFrames=4080;
+            v.draft=h.tuning;
+            p.profiles=p.sharedProfiles=p.liveProfiles={"cuda-all","cuda-all-e","cuda-all-d","cuda-all-f","cuda-all-g"};
+            p.runtime="rtx";
+            p.runtimePreference="auto";
+            p.runtimes=p.sharedRuntimes=p.cudaRuntimes={"rtx"};
+            p.rtxDevices={0};
+            p.policy="333";
+            p.liveWeights=true;
+            p.contentWeights={"full","v384"};
+            p.pitchWeights={"full","w256","core32"};
+            p.weights=p.effectiveWeights=p.defaultWeights="full.full";
+            v.progress.phase="running";
+            v.progress.host=h;
+        }
+        composeClient(ui,screen);
+        auto press=[&](const char* id){
+            auto* item=ui.find(id);
+            if (!item || !item->onClick) throw std::runtime_error(id);
+            item->onClick();
+        };
+        if(frame==4) press("inference.open");
+        if(frame==8) {
+            if (ui.find("runtime.rtx") || ui.find("inference.advanced") || ui.find("inference.save")->onClick)
+                throw std::runtime_error("Unsafe live options");
+            snapshot("tier-ja");
+            if (!ui.find("live.chunk.caption") || !ui.find("live.extra.caption") || !ui.find("live.fade.caption"))
+                throw std::runtime_error("Missing window labels");
+            press("preset.cuda-all-f");
+            press("live.chunk");
+            if (overlay.menu.items.size()!=25) throw std::runtime_error("Missing live block sizes");
+            overlay.choose(3);
+            press("live.extra");
+            overlay.choose(int(overlay.menu.items.size())-1);
+            press("live.fade");
+            overlay.choose(2);
+            setLanguage(2);
+            client.desktop.theme=vc::ThemeMode::Dark;
+        }
+        if(frame==12) {
+            snapshot("tier-en");
+            press("inference.save");
+            if (!client.command || client.command->profile!="cuda-all-f" || client.control->pending() ||
+                !client.command->tuning || client.command->tuning->chunk!=60 ||
+                client.command->tuning->extraFrames!=480000 || client.command->tuning->crossfadeFrames!=1440 ||
+                h.tuning.chunk!=75 || v.draft.chunk!=75 ||
+                v.commandPending || v.adjustable() || p.profile!="cuda-all-e" || !client.desktop.hybridProfile.empty())
+                throw std::runtime_error("Tier submission muted stream or changed active profile");
+            v.progress.profileStep={"compile","",1,3};
+        }
+        if(frame==16) {
+            snapshot("tier-progress");
+            if (!ui.find("work.done") || !ui.find("work.pulse") || ui.find("inference.open")->onClick || ui.find("flush")->onClick ||
+                !ui.find("stop")->onClick) throw std::runtime_error("Incorrect tier progress");
+            auto result=v.progress;
+            result.profileStep={};
+            result.host.inference.profile="cuda-all-f";
+            result.host.tuning=*client.command->tuning;
+            result.host.blockFrames=7680;
+            result.profileResult="ok";
+            ++result.commandCount;
+            client.acknowledge(v,result,18888);
+            v.progress=result;
+            client.command.reset();
+            client.desktop.theme=vc::ThemeMode::Light;
+            setLanguage(0);
+        }
+        if(frame==20) {
+            if (!v.adjustable() || ui.find("work.pulse") || p.profile!="cuda-all-f" ||
+                v.draft.chunk!=60 || h.tuning.chunk!=60 || v.draft.crossfadeFrames!=1440 || v.windowPending)
+                throw std::runtime_error("Stale tier after switch");
+            snapshot("tier-confirmed");
+            h.shared=true;
+            if (!v.canChangeProfile()) throw std::runtime_error("Shared RTX picker unavailable");
+            v.draft.chunk=45;
+            client.submit({-1, {}, v.draft});
+            if (!client.command || client.command->profile!=p.profile || !v.windowPending ||
+                client.control->pending() || v.commandPending) throw std::runtime_error("Direct window reset");
+            auto failed=v.progress;
+            failed.host=h;
+            failed.profileResult="failed";
+            ++failed.commandCount;
+            client.acknowledge(v,failed,18888);
+            v.progress=failed;
+            client.command.reset();
+            if (!v.adjustable() || v.windowPending || v.draft.chunk!=45 || h.tuning.chunk!=60)
+                throw std::runtime_error("Lost live settings on rejection");
+            h.remoteHost=true;
+            if (v.canChangeProfile()) throw std::runtime_error("Remote tier accepted");
+            h.remoteHost=false;
+            v.progress.passthrough=true;
+            if (v.canChangeProfile()) throw std::runtime_error("Bypass tier accepted");
+            v.progress.passthrough=false;
+            v.progress.profileResult.clear();
+            press("inference.open");
+        }
+        if(frame==22) press("preset.cuda-all-d");
+        if(frame==24) {
+            snapshot("live-zh");
+            press("live.chunk");
+        }
+        if(frame==28) {
+            snapshot("live-menu");
+            overlay.choose(4);
+            overlay.dismiss();
+            p.liveProfiles.clear();
+        }
+        if(frame==32) {
+            if (ui.find("inference.open")->onClick) throw std::runtime_error("Old server accepted a live preset");
+            h.shared=false;
+            h.device="CPU";
+            v.draft=h.tuning;
+            p.tensorRtx=p.cuda=false;
+            p.profile="mix-c-c-c-qg";
+            p.runtime=p.runtimePreference="ov";
+            p.runtimes={"ov"};
+            p.defaultProfile="cpu";
+            p.liveProfiles={"mix-c-c-c-qa","mix-c-c-c-qe","mix-c-c-c-qd","mix-c-c-c-qf",p.profile,"ort"};
+            p.qualityTiers={"a","e","d","f","g"};
+            p.profiles={"cpu","ort"};
+            p.stageControls=true;
+            for(auto& stage:p.stageOptions) stage={"c","o"};
+            if (!v.canChangeProfile() || h.canSwitchProfile("ort"))
+                throw std::runtime_error("Incorrect OpenVINO tier policy");
+        }
+        if(frame==34) press("inference.open");
+        if(frame==38) {
+            snapshot("live-cpu");
+            press("weights.vec");
+            overlay.choose(1);
+            press("weights.f0");
+            overlay.choose(1);
+            press("preset.cuda-all-f");
+        }
+        if(frame==40) {
+            press("inference.save");
+            if (!client.command || client.command->profile!="mix-c-c-c-qf" || client.command->weights!="v384.w256" ||
+                client.control->pending() || p.weights!="full.full" || !client.desktop.hybridWeights.empty())
+                throw std::runtime_error("Live weights changed the saved profile");
+            client.command.reset();
+            v.profilePending.clear();
+            v.progress.profileResult.clear();
+            client.options.shared=false;
+            client.studio=true;
+            auto catalog=std::make_shared<vc::Catalog>();
+            for (int number:{7,12,17}) {
+                vc::ModelSlot m;
+                m.slot=number;
+                m.name="Voice "+std::to_string(number);
+                m.f0=true;
+                m.samplingRate=48000;
+                m.descriptor={"RVC","pth",number==17?"v1":"v2","fp16",{"hybrid"},{"pitch"}};
+                catalog->models.push_back(m);
+            }
+            h.catalog=catalog;
+            p.liveSlots={7,12,17};
+            v.selected=12;
+            if (!h.liveRoute(p.profile,12) || h.liveRoute(p.profile,17) || h.liveRoute(p.profile,-2))
+                throw std::runtime_error("Invalid smooth voice admission");
+        }
+        if (frame==43) {
+            snapshot("live-model");
+            client.run(Job::Apply);
+            if (!client.command || client.command->profile!=p.profile || client.command->slot!=12 ||
+                client.control->pending() || v.handoverLabel!="Voice 12" || h.slot!=7)
+                throw std::runtime_error("F6 muted a supported voice switch");
+            client.command.reset();
+            auto rejected=v.progress;
+            rejected.host=h;
+            rejected.profileResult="failed";
+            ++rejected.commandCount;
+            client.acknowledge(v,rejected,18888);
+            v.progress=rejected;
+            if (v.selected!=7 || v.switching() || !v.handoverLabel.empty() || !v.adjustable() ||
+                !v.model() || v.model()->name!="Voice 7")
+                throw std::runtime_error("Rejected voice kept the wrong cover or blocked playback");
+            vc::LiveCommand next;
+            next.slot=12;
+            client.submit(std::move(next));
+            if (!client.command || v.handoverLabel!="Voice 12" || client.control->pending())
+                throw std::runtime_error("Incorrect live hotkey target");
+            glfwSetWindowShouldClose(glfwGetCurrentContext(),1);
+        }
+        requestUpdate();
+        return;
+    }
     if(GetEnvironmentVariableW(L"VC_RENDER_PREPARATION",nullptr,0)) {
         ++frame;
         if(frame==1) {

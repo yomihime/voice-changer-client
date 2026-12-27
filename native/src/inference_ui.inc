@@ -1,4 +1,4 @@
-// Drafts stay local. No control in this panel writes to a running Worker.
+// Startup preferences stay local. A live handover affects only the running stream.
 std::string routeReason(vc::Inference::Block reason) {
     using B=vc::Inference::Block;
     switch(reason) {
@@ -17,6 +17,17 @@ using Block=vc::Inference::Block;
 constexpr std::array<const char*,5> cudaPresets{"cuda-all","cuda-all-e","cuda-all-d","cuda-all-f","cuda-all-g"};
 constexpr std::array<const char*,3> cpuPresets{"cpu","cpu-compact","ort"};
 constexpr std::string_view tierCodes="aedfg";
+
+std::string liveTierId(const std::string& id) {
+    if (const auto tier=vc::profileTier(id)) return cudaPresets[tierCodes.find(tier)];
+    if (auto route=vc::hybridRoute(id); route && vc::cudaIndex(route->front())>=0 &&
+        std::all_of(route->begin(),route->end(),[&](const auto& t){
+            return vc::cudaIndex(t)==vc::cudaIndex(route->front());})) {
+        for (auto& token:*route) token=std::string("g0")+token.back();
+        return vc::profileId(*route);
+    }
+    return id;
+}
 
 std::string tierLabel(const std::string& id) {
     if (id=="cuda-all") return tr("超级质量");
@@ -247,7 +258,9 @@ std::string runtimeLabel(const std::string& id) {
 }
 
 std::string activeProfile(const vc::Inference& plan) {
-    return (plan.tensorRtx?"TensorRT-RTX · ":plan.runtimeControls?runtimeLabel(plan.runtime)+" · ":"")+presetLabel(plan.profile);
+    const auto label=presetLabel(plan.profile);
+    const std::string runtime=plan.tensorRtx?"TensorRT-RTX":plan.runtimeControls?runtimeLabel(plan.runtime):"";
+    return runtime.empty() || label.rfind(runtime,0)==0?label:runtime+" · "+label;
 }
 
 void inferenceButton(Layout& l,float x,float y,float w,const View& v) {
@@ -258,20 +271,142 @@ void inferenceButton(Layout& l,float x,float y,float w,const View& v) {
     const auto& pin=client.desktop.hybridRuntime;
     const auto display=!v.running && plan.runtimeControls && !plan.beatrice && (pin=="rtx" || pin=="torch")
         ?runtimeLabel(pin)+" · "+name:name;
-    l.button("inference.open",x,y,w,35,"",[]{overlay.begin(Panel::Inference);},!v.running,
-        v.running?Style::Outline:Style::Soft,tr("推理设置")+" · "+display);
+    const bool enabled=!v.running || v.canChangeProfile();
+    l.button("inference.open",x,y,w,35,"",[]{overlay.begin(Panel::Inference);},enabled,
+        enabled?Style::Soft:Style::Outline,tr("推理设置")+" · "+display);
     l.text("inference.open.name",x+12,y,w-38,35,tr("推理设置")+"   ·   "+display,14,
-        v.running?palette.muted:palette.accent,600);
-    if (!v.running) l.icon("inference.arrow",x+w-25,y+10,15,"M9 5l7 7-7 7",palette.accent);
+        enabled?palette.accent:palette.muted,600);
+    if (enabled) l.icon("inference.arrow",x+w-25,y+10,15,"M9 5l7 7-7 7",palette.accent);
 }
 
-float inferenceHeight() {return (overlay.advanced?620.f:440.f)+(overlay.runtime.empty()?0.f:46.f);}
+float inferenceHeight() {
+    const float base=overlay.liveProfile?(overlay.liveWindow?382.f:292.f):
+        (overlay.advanced?620.f:440.f)+(overlay.runtime.empty()?0.f:46.f);
+    return base+(overlay.weights.empty()?0.f:84.f);
+}
+
+std::string weightLabel(const std::string& id) {
+    if (id=="full") return tr("完整版");
+    if (id=="core32") return tr("32 帧核心");
+    if (id=="v384" || id=="w256") return tr("精简版")+(id=="v384"?" 384":" 256");
+    return tr("未安装");
+}
+
+std::string activeWeights(const vc::Inference& plan) {
+    const auto& pair=plan.effectiveWeights;
+    const auto split=pair.find('.');
+    if (split==std::string::npos) return {};
+    const bool override=pair.substr(0,split)=="override";
+    const auto pitch=pair.substr(split+1);
+    if (!vc::validWeights(override?"full."+pitch:pair)) return {};
+    const auto vec=override?tr("嵌入器覆盖"):"ContentVec "+weightLabel(pair.substr(0,split));
+    return tr("当前权重")+"   "+vec+"   /   RMVPE "+weightLabel(pitch);
+}
+
+void weightControls(Layout& l,float w,float y,const vc::Inference& plan,const vc::ModelSlot* model) {
+    const auto split=overlay.weights.find('.');
+    const auto width=(w-64)/2;
+    for (bool content:{true,false}) {
+        const auto& ids=content?plan.contentWeights:plan.pitchWeights;
+        const auto id=content?overlay.weights.substr(0,split):overlay.weights.substr(split+1);
+        const auto it=std::find(ids.begin(),ids.end(),id);
+        const int index=it==ids.end()?-1:int(it-ids.begin());
+        const std::string title=content?"ContentVec":"RMVPE";
+        Choices labels;
+        for (const auto& name:ids) labels.push_back(title+"  ·  "+weightLabel(name));
+        inferencePicker(l,content?"weights.vec":"weights.f0",content?26:38+width,y,width,title,
+            index<0?title+"  ·  "+tr("未安装"):labels.at(index),labels,index,[ids,content](int i) {
+                const auto point=overlay.weights.find('.');
+                if (content) overlay.weights=ids.at(i)+overlay.weights.substr(point);
+                else overlay.weights=overlay.weights.substr(0,point+1)+ids.at(i);
+            });
+    }
+    const auto hint=!plan.offersWeights(overlay.weights)?tr("所选权重不可用，请在推理设置中重新选择"):
+        model && !model->overrideEmbedder.empty()?tr("嵌入器覆盖优先"):
+        overlay.weights.substr(split+1)=="core32"?tr("32 帧以外的窗口使用完整版 RMVPE"):
+        plan.contentWeights.size()+plan.pitchWeights.size()==2 && plan.defaultWeights=="full.full"?
+        tr("可在 Server 的「管理权重」中添加精简版"):tr("切换档位会保留权重选择");
+    l.text("weights.hint",26,y+40,w-52,32,hint,13,plan.offersWeights(overlay.weights)?palette.muted:palette.red,500,2);
+}
+
+void presetButton(Layout& l,const std::string& key,float x,float y,float cell,const std::string& caption,
+                  const std::string& note,bool chosen,bool enabled,Action choose) {
+    l.button(key,x,y,cell,59,"",choose,enabled,
+        chosen&&enabled?Style::Soft:Style::Outline,caption+" "+note,chosen&&enabled);
+    const auto color=!enabled?palette.muted:chosen?palette.accent:palette.ink;
+    l.text(key+".name",x+3,y+1,cell-6,note.empty()?56:32,caption,14,color,650,1);
+    if (!note.empty()) l.text(key+".status",x+4,y+29,cell-8,25,note,12,enabled?palette.accent:palette.muted,500,1);
+    if (chosen && enabled) l.box(key+".selected",x+14,y+56,cell-28,3,palette.accent,1.5f);
+}
 
 void inferencePanel(Layout& l,float w) {
     const auto v=client.read();
     const auto& plan=v.connection.inference;
     const bool shared=client.options.shared;
     const auto& selected=overlay.profile;
+    if (overlay.liveProfile) {
+        const bool valid=v.canChangeProfile();
+        l.text("inference.current",200,18,w-277,40,tr("已确认")+"   "+activeProfile(plan),14,palette.green,600,2);
+        l.text("inference.tiers",26,75,188,32,tr("质量预设"),16,palette.ink,650);
+        const auto actual=activeWeights(plan);
+        const auto hint=overlay.liveWindow?tr("保持当前模型和设备"):tr("保持当前模型、设备和分块");
+        l.text("inference.status",212,75,w-238,32,actual.empty()?hint:actual,13,palette.muted,500,2);
+        const float cell=(w-84)/5;
+        for (int i=0;i<5;++i) {
+            const std::string key=cudaPresets[i];
+            const bool current=liveTierId(plan.profile)==key;
+            const auto option=std::find_if(plan.liveProfiles.begin(),plan.liveProfiles.end(),
+                [&](const auto& id){return liveTierId(id)==key;});
+            const std::string id=current?plan.profile:option==plan.liveProfiles.end()?"":*option;
+            const bool enabled=valid && (current || v.connection.canSwitchProfile(id));
+            const auto note=current?tr("已确认"):!enabled?tr("方案不可用"):tierCaution(key);
+            presetButton(l,"preset."+key,26+(cell+8)*i,115,cell,tierLabel(key),note,!id.empty()&&selected==id,enabled,
+                         [id]{overlay.profile=id;});
+        }
+        const bool window=overlay.liveWindow && v.connection.canSwitchWindow(*overlay.liveWindow);
+        if (overlay.liveWindow) {
+            const float width=(w-76)/3;
+            const auto picker=[&](int col,const std::string& key,const std::string& label,
+                                   std::vector<int> options,int vc::Tuning::* field) {
+                const float x=26+(width+12)*col;
+                const int current=(*overlay.liveWindow).*field;
+                Choices labels;
+                int index=-1;
+                for (auto& value:options) {
+                    if (col) value*=48;
+                    if (current==value) index=int(labels.size());
+                    labels.emplace_back(col?durationLabel(value):blockLabel(value));
+                }
+                l.text(key+".caption",x,188,width,28,label,14,palette.muted,550);
+                inferencePicker(l,key,x,222,width,label,index<0?"—":labels[index],labels,index,
+                    [options,field](int i){
+                        if (overlay.liveWindow) (*overlay.liveWindow).*field=options.at(i);
+                    });
+            };
+            picker(0,"live.chunk",tr("音频分块"),blockChoices(v),&vc::Tuning::chunk);
+            picker(1,"live.extra",tr("额外推理"),contextChoices(v,true),&vc::Tuning::extraFrames);
+            picker(2,"live.fade",tr("交叉淡化"),contextChoices(v,false),&vc::Tuning::crossfadeFrames);
+        }
+        float shift=overlay.liveWindow?90.f:0.f;
+        const bool weights=!overlay.weights.empty() && overlay.weights!=plan.weights;
+        if (!overlay.weights.empty()) {
+            weightControls(l,w,197+shift,plan,v.model());
+            shift+=84.f;
+        }
+        l.box("inference.rule",26,197+shift,w-52,1,palette.line);
+        l.text("inference.selected",26,204+shift,w-199,32,tr("所选方案")+"   "+tierLabel(liveTierId(selected)),15,palette.accent,600);
+        l.text("inference.scope",26,238+shift,w-199,32,tr("准备期间继续变声，请保持连接"),13,palette.muted);
+        l.button("inference.save",w-164,215+shift,138,45,window || weights?tr("平滑切换"):tr("切换档位"),[window,weights]{
+            vc::LiveCommand command;
+            command.profile=overlay.profile;
+            if (window) command.tuning=overlay.liveWindow;
+            if (weights) command.weights=overlay.weights;
+            client.submit(std::move(command));
+            overlay.dismiss();
+        },valid && (!weights || plan.offersWeights(overlay.weights)) &&
+          (((window || weights) && selected==plan.profile) || v.connection.canSwitchProfile(selected)),Style::Primary);
+        return;
+    }
     if (plan.beatrice) {
         const auto& id=selected.empty()?plan.defaultProfile:selected;
         const bool valid=plan.blocked(id,shared)==Block::None;
@@ -448,11 +583,12 @@ void inferencePanel(Layout& l,float w) {
     }
     const float shift=overlay.runtime.empty()?0.f:46.f;
     const auto effective=follow?base:selected;
-    const bool warm=(!plan.runtimeControls || (effective==plan.profile &&
+    const bool warm=(overlay.weights.empty() || overlay.weights==plan.weights) && (!plan.runtimeControls || (effective==plan.profile &&
         (overlay.runtime==plan.runtime || overlay.runtime==plan.runtimePreference))) &&
         std::find(plan.warmProfiles.begin(),plan.warmProfiles.end(),effective)!=plan.warmProfiles.end();
     const auto status=blocked!=Block::None?routeReason(blocked):warm?tr("已加载"):
-        shared && !follow?tr("尚未预热，可能需要等待服务端空闲"):"";
+        shared && (!follow || (!overlay.weights.empty() && overlay.weights!=plan.weights))?
+            tr("尚未预热，可能需要等待服务端空闲"):"";
     const auto group=rocm?tr("ROCm · 实验性"):npu?tr("NPU · 实验性"):cpu?tr("CPU 模式"):ov<0&&gpu<0&&preferred>=0?gpuLabel(preferred)+" · "+tr("质量预设"):tr("质量预设");
     l.text("inference.tiers",26,176+shift,202,32,group,16,palette.ink,650);
     l.text("inference.status",224,176+shift,w-250,32,status,13,blocked!=Block::None?palette.red:warm?palette.green:palette.muted,500,2);
@@ -471,12 +607,7 @@ void inferencePanel(Layout& l,float w) {
         const auto note=!enabled?routeReason(why==Block::Runtime?Block::Missing:why):
             !caution.empty()?caution:chosen?(follow?tr("服务端默认"):tr("已选择")):
             (id=="cuda-all-e" || id=="ov-balanced" || (id=="ov-cpu-f32" && !allowed(ovRoute(ov,"ov-balanced"))))?tr("推荐"):"";
-        l.button(key,x,214+shift,cell,59,"",[route]{chooseRoute(route);},enabled,
-            chosen&&enabled?Style::Soft:Style::Outline,caption+" "+note,chosen&&enabled);
-        const auto color=!enabled?palette.muted:chosen?palette.accent:palette.ink;
-        l.text(key+".name",x+3,215+shift,cell-6,note.empty()?56:32,caption,14,color,650,1);
-        if (!note.empty()) l.text(key+".status",x+4,243+shift,cell-8,25,note,12,enabled?palette.accent:palette.muted,500,1);
-        if (chosen && enabled) l.box(key+".selected",x+14,270+shift,cell-28,3,palette.accent,1.5f);
+        presetButton(l,key,x,214+shift,cell,caption,note,chosen,enabled,[route]{chooseRoute(route);});
     }
     const bool showQuality=gpu<0 && !plan.qualityTiers.empty();
     l.button("inference.advanced",26,287+shift,showQuality?195:w-52,42,"",[]{overlay.advanced=!overlay.advanced;},true,
@@ -502,6 +633,7 @@ void inferencePanel(Layout& l,float w) {
         inferencePicker(l,"inference.quality",w-221,288+shift,195,tr("质量预设"),
             current,labels,index,[codes](int i){chooseRoute(overlay.stages,codes.at(i));});
     } else if (!overlay.advanced) l.text("advanced.summary",238,287+shift,w-278,42,tr("分别选择每个阶段的设备和精度"),14,palette.muted,500,2);
+    if (!overlay.weights.empty()) weightControls(l,w,foot-77,plan,v.model());
     l.box("inference.rule",26,foot+6,w-52,1,palette.line);
     const bool readOnly=client.prefs && client.prefs->status()==vc::Preferences::Status::ReadOnly;
     l.text("inference.selected",26,foot+15,w-199,30,(follow?tr("跟随服务端"):tr("所选方案"))+"   "+presetLabel(effective),
@@ -512,13 +644,15 @@ void inferencePanel(Layout& l,float w) {
         const auto now=client.read();
         const auto& plan=now.connection.inference;
         if (now.running || plan.beatrice || (plan.runtimeControls && overlay.runtime.empty()) ||
+            (!overlay.weights.empty() && !plan.offersWeights(overlay.weights)) ||
             plan.selection(overlay.profile,client.options.shared,overlay.runtime,now.model())!=Block::None) return;
         client.desktop.hybridProfile=overlay.profile;
         if (plan.runtimeControls) client.desktop.hybridRuntime=overlay.runtime;
+        if (!overlay.weights.empty()) client.desktop.hybridWeights=overlay.weights;
         client.captureSettings();
         { std::lock_guard lock(client.mutex); client.queuePrediction(); }
         overlay.dismiss();
-    },!v.running && blocked==Block::None,Style::Primary);
+    },!v.running && blocked==Block::None && (overlay.weights.empty() || plan.offersWeights(overlay.weights)),Style::Primary);
 }
 
 std::string rtfText(double ratio);
@@ -568,5 +702,5 @@ void inferenceStrip(Layout& l,float w,const View& v) {
     l.button("voice.settings",w-108,hybrid?3:14,98,hybrid?30:40,tr("模型设置"),[]{client.settings();},
         !v.running || v.streaming,Style::Soft);
     if (hybrid) l.button("inference.open",w-108,36,98,30,tr("推理设置"),[]{overlay.begin(Panel::Inference);},
-                         !v.running,Style::Outline);
+                         !v.running || v.canChangeProfile(),Style::Outline);
 }

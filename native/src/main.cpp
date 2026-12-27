@@ -34,6 +34,12 @@ Json describe(const vc::ServerInfo& i, int created = -1) {
             caps["cudaRuntimes"]=plan.cudaRuntimes;
             caps["runtime"]=plan.runtime;
             caps["runtimePreference"]=plan.runtimePreference;
+            if (!plan.weights.empty()) {
+                caps["weightOptions"]={{"vec",plan.contentWeights},{"f0",plan.pitchWeights}};
+                caps["defaultWeights"]=plan.defaultWeights;
+                caps["weights"]=plan.weights;
+                caps["effectiveWeights"]=plan.effectiveWeights;
+            }
             caps["autoQuality"]=plan.autoQuality;
         }
         if (plan.stageControls || plan.beatrice) {
@@ -130,6 +136,7 @@ Tuning applies to this conversion only. Speaker and RMS mix require Hybrid.
                  [--seconds 60] [--port 18888] [--limit-ms 600] [--no-auto]
 For live, replace --exclusive with --shared [--slot N] and optional shared tuning.
 Hybrid live and convert: [--profile ID] from probe inference.profiles or sharedProfiles.
+Hybrid live and convert: [--weights VEC.F0] from inference.weightOptions, e.g. full.full or v384.w256.
 Hybrid RVC: [--runtime auto|rtx|torch|ort|ov] if advertised. A manual choice must match the device.
 All CUDA (quality to speed): cuda-all, cuda-all-e, cuda-all-d, cuda-all-f, cuda-all-g.
 For custom stages use mix-<vec>-<f0>-<rvc> with values from inference.stageOptions.
@@ -164,7 +171,7 @@ int wmain(int argc, wchar_t** argv) try {
     else if (mode != "devices") throw std::invalid_argument("Unknown mode. See --help");
     if (mode=="convert" || mode=="live" || mode=="tune")
         allowed.insert({"--pitch","--speaker","--index-rate","--index-scope","--protect","--rms-mix","--volume-mode","--rmvpe-threshold"});
-    if(mode=="live" || mode=="convert") allowed.insert({"--gate","--high-pass","--low-pass","--denoise","--profile","--runtime"});
+    if(mode=="live" || mode=="convert") allowed.insert({"--gate","--high-pass","--low-pass","--denoise","--profile","--runtime","--weights"});
     std::map<std::string, std::string> args;
     for (int i=2; i<argc; ++i) {
         auto key = arg(i);
@@ -202,6 +209,10 @@ int wmain(int argc, wchar_t** argv) try {
     if (args.count("--runtime")) {
         o.runtime=args.at("--runtime");
         if (!vc::validRuntime(o.runtime)) throw std::invalid_argument("Invalid Hybrid runtime");
+    }
+    if (args.count("--weights")) {
+        o.weights=args.at("--weights");
+        if (!vc::validWeights(o.weights)) throw std::invalid_argument("Invalid Hybrid weights");
     }
     if (args.count("--profile")) {
         o.profile=args.at("--profile");

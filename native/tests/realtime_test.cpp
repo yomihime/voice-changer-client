@@ -32,7 +32,10 @@ std::array<std::vector<std::array<double,2>>,3> envelopes;
 
 struct LiveTest {
     int slot = -1;
-    std::string backend, second;
+    std::string backend, second, profile;
+    struct Window {std::string tier; int chunk, extra, fade; int voice=-1; std::string weights;};
+    std::vector<Window> windows;
+    std::uint64_t completedAt=0;
     std::vector<vc::LiveCommand> script;
     std::mutex mutex;
     std::optional<vc::LiveCommand> pending;
@@ -43,7 +46,7 @@ struct LiveTest {
     void configure(vc::Options& cfg) {
         cfg.nextCommand = [&]{
             std::lock_guard lock(mutex);
-            if (pending) ++stage;
+            if (pending && pending->profile.empty()) ++stage;
             return std::exchange(pending, std::nullopt);
         };
         cfg.liveGains = [](float& input, float& main, float& monitor) {
@@ -59,6 +62,30 @@ struct LiveTest {
     }
 
     void observe(const vc::Progress& p) {
+        if (!profile.empty() && p.phase=="running") {
+            if (issued != p.commandCount) return;
+            if (issued && !completedAt) completedAt=p.blocks;
+            if (p.blocks < completedAt+(issued?4:3)) return;
+            if (issued>=std::max<std::size_t>(windows.size(),1)) { done=true; return; }
+            std::lock_guard lock(mutex);
+            auto& cmd=pending.emplace();
+            cmd.profile=profile;
+            if (!windows.empty()) {
+                const auto& next=windows.at(issued);
+                cmd.profile=next.tier;
+                cmd.slot=next.voice;
+                cmd.weights=next.weights;
+                auto t=p.host.tuning;
+                t.chunk=next.chunk;
+                t.extraFrames=next.extra*48;
+                t.crossfadeFrames=next.fade*48;
+                if (t.chunk!=p.host.tuning.chunk || t.extraFrames!=p.host.tuning.extraFrames ||
+                    t.crossfadeFrames!=p.host.tuning.crossfadeFrames) cmd.tuning=t;
+            }
+            completedAt=0;
+            ++issued;
+            return;
+        }
         if (slot < 0 || p.phase != "running") return;
         if (script.empty()) {
             const auto& h = p.host;
@@ -162,7 +189,7 @@ void Devices::stop() noexcept {
 
 int wmain(int argc,wchar_t** argv) try {
     if (argc<5 || (std::wstring(argv[4])!=L"--exclusive" && std::wstring(argv[4])!=L"--shared"))
-        throw std::runtime_error("Use realtime_test PORT FILE.wav SECONDS (--exclusive | --shared [--slot N]) [--profile ID] [--reset] [--limit-ms N] [--no-auto] [--live-slot N [--live-backend ID] [--second-backend ID]] on a dedicated test Host");
+        throw std::runtime_error("Use realtime_test PORT FILE.wav SECONDS (--exclusive | --shared [--slot N]) [--profile ID] [--live-window PROFILE CHUNK EXTRA_MS FADE_MS] [--reset] [--limit-ms N] [--no-auto] [--live-slot N [--live-backend ID] [--second-backend ID]] on a dedicated test Host");
     vc::Options cfg;
     cfg.shared=std::wstring(argv[4])==L"--shared";
     // All telemetry runs compare the main sink with the recorder, even without a live switch.
@@ -177,6 +204,25 @@ int wmain(int argc,wchar_t** argv) try {
         if (arg==L"--reset") reset=true;
         else if (arg==L"--dry") cfg.dry=true;
         else if (arg==L"--envelopes") traceEnvelopes=true;
+        else if (arg==L"--live-profile" && i+1<argc) live.profile=std::filesystem::path(argv[++i]).u8string();
+        else if (arg==L"--live-window" && i+4<argc) {
+            live.profile=std::filesystem::path(argv[i+1]).u8string();
+            live.windows.push_back({live.profile,std::stoi(argv[i+2]),std::stoi(argv[i+3]),std::stoi(argv[i+4])});
+            i+=4;
+        }
+        else if (arg==L"--live-voice" && i+1<argc && !live.windows.empty()) {
+            live.windows.back().voice=std::stoi(argv[++i]);
+            if (live.windows.back().voice<0 || live.windows.back().voice>499)
+                throw std::invalid_argument("Invalid live voice");
+        }
+        else if (arg==L"--live-weights" && i+1<argc && !live.windows.empty()) {
+            live.windows.back().weights=std::filesystem::path(argv[++i]).u8string();
+            if (!vc::validWeights(live.windows.back().weights)) throw std::invalid_argument("Invalid live weights");
+        }
+        else if (arg==L"--runtime" && i+1<argc) {
+            cfg.runtime=std::filesystem::path(argv[++i]).u8string();
+            if (!vc::validRuntime(cfg.runtime)) throw std::invalid_argument("Invalid Hybrid runtime");
+        }
         else if (cfg.shared && arg==L"--slot" && i+1<argc) cfg.sharedSlot=std::stoi(argv[++i]);
         else if (arg==L"--profile" && i+1<argc) {
             cfg.profile=std::filesystem::path(argv[++i]).u8string();
@@ -200,7 +246,7 @@ int wmain(int argc,wchar_t** argv) try {
     }
     if (cfg.shared && (idleSwitch || live.preset || !live.backend.empty() || !live.second.empty()))
         throw std::invalid_argument("Shared sessions use Hybrid live settings only");
-    if (live.slot>=0) {
+    if (live.slot>=0 || !live.profile.empty()) {
         if (reset) throw std::invalid_argument("Choose one live test");
         live.configure(cfg);
     }
@@ -250,7 +296,12 @@ int wmain(int argc,wchar_t** argv) try {
             {"inputDropped",p.engine.inputDropped},{"mainDropped",p.engine.mainDropped},
             {"monitorDropped",p.engine.monitorDropped},{"peak",p.peak},
             {"commandCount",p.commandCount},{"commandError",p.commandError},{"passthrough",p.passthrough},
+            {"profileResult",p.profileResult},{"profileStage",p.profileStep.phase},
+            {"runtime",p.host.inference.runtime},{"tensorRtx",p.host.inference.tensorRtx},
+            {"weights",p.host.inference.weights},{"activeWeights",p.host.inference.effectiveWeights},
+            {"profileDone",p.profileStep.done},{"profileTotal",p.profileStep.total},
             {"slot",p.host.slot},{"backend",p.host.backend},{"chunk",p.host.tuning.chunk},
+            {"extraFrames",p.host.tuning.extraFrames},{"inputFrames",p.inputFrames},{"outputFrames",p.outputFrames},
             {"fadeFrames",p.host.tuning.crossfadeFrames},{"multiBlockFade",p.host.hybridMultiBlockFade},
             {"shared",p.host.shared},{"switchState",p.host.switchState},{"profile",p.host.inference.profile},
             {"pitch",p.host.tuning.tran},{"speaker",p.host.tuning.speaker},
@@ -281,7 +332,7 @@ int wmain(int argc,wchar_t** argv) try {
         {"inputDropped",e.inputDropped},{"mainDropped",e.mainDropped},{"monitorDropped",e.monitorDropped},
         {"dropped",e.inputDropped+e.mainDropped+e.monitorDropped},{"frames",mainSink.count}} << '\n';
     return last.blocks>=2 && mainSink.energy>0 && monitorSink.energy>0 &&
-           last.phase=="stopped" && (!reset || resetOk) && (live.slot<0 || live.done.load()) ? 0 : 1;
+           last.phase=="stopped" && (!reset || resetOk) && ((live.slot<0 && live.profile.empty()) || live.done.load()) ? 0 : 1;
 } catch (const std::exception& ex) {
     std::cout << nlohmann::json{{"muted",control.pending()},
         {"whileMutedPeak",std::max(mainSink.mutedPeak,monitorSink.mutedPeak)}} << '\n';
