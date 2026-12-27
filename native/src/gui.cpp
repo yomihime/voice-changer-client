@@ -106,8 +106,22 @@ struct View {
     LibraryForm form;
     std::string result;
     bool running=false, streaming=false, testing=false, commandPending=false;
+    std::string profilePending, handoverLabel;
+    std::optional<vc::Tuning> windowPending;
+    bool canChangeWindow() const {
+        const auto& p=connection.inference;
+        return adjustable() && !switching() && !progress.passthrough && connection.tuningAvailable &&
+            !connection.remoteHost && connection.ready && !connection.busy && !connection.passthrough &&
+            p.liveWindow && connection.liveRoute(p.profile);
+    }
     bool adjustable() const {
-        return streaming && !commandPending && progress.phase=="running";
+        return streaming && !commandPending && profilePending.empty() &&
+            progress.phase=="running" && progress.profileResult!="unconfirmed";
+    }
+    bool canChangeProfile() const {
+        if (!adjustable() || progress.passthrough || switching()) return false;
+        const auto& choices=connection.inference.liveProfiles;
+        return canChangeWindow() || std::any_of(choices.begin(),choices.end(),[&](const auto& id){return connection.canSwitchProfile(id);});
     }
     QueueHistory history;
     vc::Tuning draft;
@@ -137,11 +151,12 @@ struct View {
         pictures.push_back({key,std::move(pixels)});
         return true;
     }
-    const vc::ModelSlot* model() const {
+    const vc::ModelSlot* modelAt(int slot) const {
         if (connection.catalog) for(const auto& entry:connection.catalog->models)
-            if (entry.slot==selected) return &entry;
+            if (entry.slot==slot) return &entry;
         return nullptr;
     }
+    const vc::ModelSlot* model() const {return modelAt(selected);}
     std::string targetBackend() const {
         if(!model()) return {};
         if(model()->beatrice()&&!requestedEngine.empty()) return requestedEngine;
@@ -261,6 +276,24 @@ struct Controller {
     void submit(vc::LiveCommand next) {
         update([&](View& v){
             if (!control || !v.adjustable() || cancel.load() || control->pending()) return;
+            if (next.tuning && next.slot<0 && !next.passthrough && next.profile.empty() &&
+                v.canChangeWindow() && v.connection.canSwitchWindow(*next.tuning))
+                next.profile=v.connection.inference.profile;
+            const auto& plan=v.connection.inference;
+            if (next.slot>=0 && !next.passthrough && !v.progress.passthrough && next.profile.empty() &&
+                (next.backend.empty() || next.backend=="hybrid") && v.connection.liveRoute(plan.profile,next.slot))
+                next.profile=plan.profile;
+            if (!next.profile.empty()) {
+                if (v.progress.passthrough || next.passthrough ||
+                    !v.connection.canSwitchLive(next.profile,next.tuning,next.slot,next.weights)) return;
+                v.profilePending=next.profile;
+                const auto* voice=next.slot>=0?v.modelAt(next.slot):nullptr;
+                v.handoverLabel=voice?voice->name:
+                    !next.weights.empty()?"ContentVec / RMVPE":"";
+                v.windowPending=next.tuning;
+                command=std::move(next);
+                return;
+            }
             changingModelOrTuning=next.slot>=0 || next.tuning.has_value();
             command=std::move(next);
             v.commandPending=true;
@@ -272,6 +305,35 @@ struct Controller {
     void acknowledge(View& v,const vc::Progress& p,unsigned short sessionPort) {
         const bool first=v.progress.phase=="warming" && p.phase=="running";
         if (!first && v.progress.commandCount==p.commandCount) return;
+        if (!v.profilePending.empty()) {
+            v.profilePending.clear();
+            const bool model=v.connection.slot!=p.host.slot;
+            v.connection=p.host;
+            if (model && p.profileResult=="ok") {
+                v.selected=p.host.slot;
+                v.requestedEngine.clear();
+                v.draft=p.host.tuning;
+                v.preset=v.draft;
+                resetForm(v);
+                if (prefs && !p.host.shared && !options.target.remote()) prefs->remember(sessionPort,p.host);
+            } else if (p.profileResult=="failed" && v.switching()) {
+                // A rejected preview must not leave its cover and name on the
+                // studio page while the confirmed voice keeps playing.
+                v.selected=p.host.slot;
+                v.requestedEngine.clear();
+                resetForm(v);
+            } else if (v.windowPending && p.profileResult=="ok") {
+                // Preserve unrelated draft edits and the saved startup tier.
+                v.draft.chunk=p.host.tuning.chunk;
+                v.draft.extraFrames=p.host.tuning.extraFrames;
+                v.draft.crossfadeFrames=p.host.tuning.crossfadeFrames;
+                v.preset=p.host.tuning;
+                if (prefs && !p.host.shared && !options.target.remote()) prefs->remember(sessionPort,p.host);
+            }
+            v.windowPending.reset();
+            v.handoverLabel.clear();
+            return;
+        }
         v.commandPending=false;
         if (!first && !changingModelOrTuning && p.commandError.empty()) return;
         const auto& h=p.host;
@@ -338,7 +400,7 @@ struct Controller {
         unsigned short port;
         vc::ServerInfo info;
         vc::Tuning window;
-        std::string profile, runtime;
+        std::string profile, runtime, weights;
     };
     std::optional<Prediction> pendingPrediction;
     // Called under mutex. A start or a different connection invalidates queued work.
@@ -347,7 +409,7 @@ struct Controller {
         if (!reader.joinable() || options.shared || options.target.remote() || !view.connection.hybridPredict ||
             view.running || view.switching() || managing || probing) return;
         pendingPrediction=Prediction{options.port,view.connection,view.preset.value_or(view.connection.tuning),
-                                     desktop.hybridProfile,desktop.hybridRuntime};
+                                     desktop.hybridProfile,desktop.hybridRuntime,desktop.hybridWeights};
         ++watchId;
         observe.notify_one();
         wake.notify_one();
@@ -420,7 +482,7 @@ struct Controller {
                 pendingPrediction.reset();
                 lock.unlock();
                 try {
-                    vc::BackendClient(p.port,[&]{return epoch.load()!=id;}).predict(p.info,p.profile,p.runtime,p.window);
+                    vc::BackendClient(p.port,[&]{return epoch.load()!=id;}).predict(p.info,p.profile,p.runtime,p.window,p.weights);
                 } catch (const std::exception&) {
                     // Advisory only. Start always validates the actual model and parameters.
                 }
@@ -621,6 +683,10 @@ struct Controller {
                 info.inference.profile=prior.inference.profile;
                 info.inference.runtime=prior.inference.runtime;
                 info.inference.runtimePreference=prior.inference.runtimePreference;
+                if (info.inference.offersWeights(prior.inference.weights)) {
+                    info.inference.weights=prior.inference.weights;
+                    info.inference.effectiveWeights=prior.inference.effectiveWeights;
+                }
             }
             info.inferenceFailures.reset();
             info.stageMs.clear();
@@ -785,6 +851,13 @@ struct Controller {
         options.profile=inference.beatrice?(desktop.beatriceProfile.empty()?inference.defaultProfile:desktop.beatriceProfile):
             initial.connection.backend=="hybrid" ? desktop.hybridProfile : "";
         options.runtime=inference.runtimeControls && !inference.beatrice?desktop.hybridRuntime:"";
+        options.weights=inference.defaultWeights.empty() || inference.beatrice?"":
+            desktop.hybridWeights.empty()?inference.defaultWeights:desktop.hybridWeights;
+        if ((mode==Job::Live || mode==Job::File || mode==Job::Benchmark || (mode==Job::Apply && options.shared))
+                && !options.weights.empty() && !inference.offersWeights(options.weights)) {
+            update([&](View& v){v.error=tr("所选权重不可用，请在推理设置中重新选择");});
+            return;
+        }
         if (mode==Job::Apply && initial.model() && initial.model()->beatrice()) options.runtime.clear();
         if (mode==Job::Live || mode==Job::File || ((mode==Job::Apply || mode==Job::Benchmark) && options.shared)) {
             const auto reason=inference.selection(options.profile,options.shared,options.runtime,initial.model());
@@ -802,6 +875,8 @@ struct Controller {
             v.streaming=mode==Job::Live;
             v.testing=mode==Job::Benchmark;
             v.commandPending=false;
+            v.profilePending.clear();
+            v.windowPending.reset();
             command.reset();
             v.result.clear();
             v.error.clear();
@@ -824,6 +899,8 @@ struct Controller {
                     if (mode==Job::Live) acknowledge(v,p,sessionPort);
                     const bool redraw=mode!=Job::Live || v.progress.commandCount!=p.commandCount || v.progress.phase!=p.phase ||
                         p.blocks!=v.progress.blocks || p.resets!=v.progress.resets ||
+                        p.profileStep.phase!=v.progress.profileStep.phase || p.profileStep.done!=v.progress.profileStep.done ||
+                        p.profileStep.total!=v.progress.profileStep.total ||
                         p.overloaded!=v.progress.overloaded || p.monitorOffline!=v.progress.monitorOffline ||
                         tick!=v.history.tick;
                     // Keep the pre-reset peaks so users can see when the queue drained.
@@ -874,7 +951,7 @@ struct Controller {
                         // Verify in a short-lived lease. Starting conversion
                         // reacquires this slot and applies this private draft.
                         auto before=read();
-                        info=backend.acquireShared(before.selected,&before.connection,config.profile,config.runtime);
+                        info=backend.acquireShared(before.selected,&before.connection,config.profile,config.runtime,config.weights);
                         if (!before.switching()) info=backend.applySettings(info,before.draft);
                     } else if (mode==Job::Apply) {
                         auto before=read();
@@ -946,8 +1023,10 @@ struct Controller {
             }
             update([&](View& v){
                 v.running=v.streaming=v.testing=false;
-                if(v.commandPending) v.connection={};
+                if(v.commandPending || !v.profilePending.empty() || v.progress.profileResult=="unconfirmed") v.connection={};
                 v.commandPending=false;
+                v.profilePending.clear();
+                v.windowPending.reset();
                 v.progress.passthrough=false;
                 command.reset();
             });
@@ -1015,9 +1094,12 @@ struct Overlay {
     std::string embedder;
     std::string profile;
     std::string runtime;
+    std::string weights;
     vc::HybridRoute stages;
     int preferredCard=-1;
     bool advanced=false;
+    bool liveProfile=false;
+    std::optional<vc::Tuning> liveWindow;
     Panel panel=Panel::None;
     Anchor anchor;
     ChoiceList menu;
@@ -1046,9 +1128,16 @@ struct Overlay {
         if(panel!=Panel::None) dismiss();
         panel=next;
         if(next==Panel::Inference) {
-            const auto plan=client.read().connection.inference;
-            profile=plan.beatrice?client.desktop.beatriceProfile:client.desktop.hybridProfile;
+            const auto v=client.read();
+            const auto& plan=v.connection.inference;
+            liveProfile=v.running;
+            liveWindow.reset();
+            if (liveProfile && v.canChangeWindow())
+                liveWindow=v.connection.canSwitchWindow(v.draft)?v.draft:v.connection.tuning;
+            profile=liveProfile?plan.profile:plan.beatrice?client.desktop.beatriceProfile:client.desktop.hybridProfile;
             runtime=plan.runtimeControls && !plan.beatrice?client.desktop.hybridRuntime:"";
+            weights=plan.defaultWeights.empty() || plan.beatrice || (liveProfile && !plan.liveWeights)?"":
+                liveProfile?plan.weights:client.desktop.hybridWeights.empty()?plan.defaultWeights:client.desktop.hybridWeights;
             advanced=false;
             const auto base=plan.followProfile();
             stages=vc::hybridRoute(profile.empty()?base:profile).value_or(vc::HybridRoute{"c","c","c"});
@@ -1456,6 +1545,7 @@ std::string userError(const std::string& error) {
     if (has("shared_overload")) return tr("服务端负载过高，请稍后重试");
     if (has("shared_memory")) return tr("服务端内存不足，请稍后重试");
     if (has("shared_vram")) return tr("服务端显存不足，请稍后重试");
+    if (has("Hybrid weight")) return tr("所选权重不可用，请在推理设置中重新选择");
     if (has("shared_cold")) return tr("请在服务端空闲时预热该模型");
     if (has("Hybrid inference failed") || has("inference_failed")) return tr("服务端推理失败，请检查模型和推理设备");
     if (has("shared_profile") || has("Hybrid profile") || has("shared_runtime") || has("Hybrid runtime"))
@@ -2141,7 +2231,7 @@ void studio(Layout& l,float w,const View& v) {
              canEdit&&!client.options.shared&&parameter("detector")&&!h.catalog->detectors.empty());
     }
     l.text("block",x+20,276,113,40,tr("音频分块"),16);
-    pick(3,x+133,276,rw-153,pending?"—":blockLabel(d.chunk),canEdit&&!client.options.shared&&!(beatrice&&m->isONNX));
+    pick(3,x+133,276,rw-153,pending?"—":blockLabel(d.chunk),canEdit&&(!client.options.shared||v.canChangeWindow())&&!(beatrice&&m->isONNX));
     const float width=hybrid&&!h.hybridWideWindows?(rw-48)/2:(rw-56)/3;
     int i=0;
     const auto presets=hybrid&&beatrice?std::array{30,60,75}:target=="beatrice-open"?std::array{30,60,120}:beatrice?std::array{15,30,75}:std::array{45,75,120};
@@ -2151,18 +2241,24 @@ void studio(Layout& l,float w,const View& v) {
         l.button("preset"+std::to_string(i),x+20+i*(width+8),331,width,36,
                  i==0?tr("低延迟"):i==1?tr("均衡"):tr("稳定"),
                  [chunk]{edit([chunk](auto& t){t.chunk=chunk;});},
-                 canEdit&&!client.options.shared&&!selected&&!(beatrice&&m->isONNX),selected?Style::Soft:Style::Outline,blockLabel(chunk));
+                 canEdit&&(!client.options.shared||v.canChangeWindow())&&!selected&&!(beatrice&&m->isONNX),selected?Style::Soft:Style::Outline,blockLabel(chunk));
         ++i;
     }
     const auto advice=m&&!compatible?tr("请选择兼容的模型"):
-        pending&&v.selected==h.slot?tr("切换引擎后可调整参数"):pending?tr("切换后再调整新模型参数"):
+        pending&&v.selected==h.slot?tr("切换引擎后可调整参数"):
+        pending&&v.adjustable()&&!v.progress.passthrough&&h.liveRoute(h.inference.profile,v.selected)?tr("可平滑切换，按 F6 应用"):
+        pending?tr("切换后再调整新模型参数"):
+        client.options.shared&&v.canChangeWindow()?tr("当前设置仅在本窗口生效"):
         client.options.shared?(h.sharedSwitch?tr("共享时分块固定，参数仅在本窗口生效"):tr("当前共享模式固定模型和分块")):
         d.indexRatio==0&&parameter("protect")?tr("启用索引混合后可调辅音保护"):tr("声音断续时，请尝试更长的分块");
     if(!client.options.shared && m && !beatrice && m->canOverride && !pending && (h.backend=="legacy" || h.backend=="hybrid")) {
         const auto title=tr("嵌入器覆盖");
         const bool fallback=m->overrideEmbedder!=m->activeOverride;
+        const auto& chosen=v.running || client.desktop.hybridWeights.empty()?
+            h.inference.effectiveWeights:client.desktop.hybridWeights;
+        const bool compact=hybrid && h.inference.offersWeights(chosen) && chosen.rfind("v384.",0)==0;
         const auto value=fallback?tr("覆盖不可用，使用默认"):m->activeOverride.empty()?
-            tr("默认")+" · "+m->embedder:embedderName(m->activeOverride);
+            tr("默认")+" · "+(compact?"ContentVec 384":m->embedder):embedderName(m->activeOverride);
         l.button("embedder",x+20,375,rw-40,36,"",[key=m->overrideEmbedder]{
             overlay.begin(Panel::Embedder);
             overlay.embedder=key;
@@ -2293,7 +2389,7 @@ void bufferPanel(Layout& l,float w,const View& v) {
     l.button("auto.limit",26+half,304,half,36,threshold,selectBufferLimit,
              !v.running&&o.autoClear,Style::Outline,tr("自动清理阈值 ")+threshold);
     if (!v.running&&o.autoClear) l.icon("auto.arrow",w-39,315,14,"M6 9l6 6 6-6",palette.muted);
-    const bool canClear=active&&!clearing&&!client.cancel.load();
+    const bool canClear=v.adjustable()&&!clearing&&!client.cancel.load();
     l.button("diagnose",18,348,half,36,tr("延迟分析"),[]{overlay.begin(Panel::Diagnostics);},true,Style::Soft);
     l.button("flush",26+half,348,half,36,clearing?tr("正在清理…"):tr("清理缓冲    F7"),[]{client.resetBuffer();},
              canClear,canClear?Style::Soft:Style::Outline);
@@ -2358,7 +2454,7 @@ void openSharedWindow() {
     client.update([](View& v){v.error=tr("无法打开新的共享窗口");});
 }
 
-std::string taskLabel(const vc::Preparation& p) {
+std::string taskLabel(const vc::Preparation& p,bool compact=false) {
     std::string label=p.phase=="compile"?tr("正在编译计算图"):
         p.phase=="transfer"?tr("正在将权重载入设备"):
         p.phase=="cache"?tr("正在读取编译缓存"):
@@ -2367,6 +2463,7 @@ std::string taskLabel(const vc::Preparation& p) {
         p.phase=="runtime"?tr("正在准备引擎"):tr("正在加载模型");
     if (!p.stage.empty()) label+="  ·  "+std::string(p.stage=="vec"?"HuBERT":p.stage=="f0"?"RMVPE":"RVC");
     if (p.total>0) label+="   "+std::to_string(p.done)+"/"+std::to_string(p.total);
+    if (compact) return label;
     if (p.phase=="compile") label+="  ·  ~10–30 s";
     return tr("服务端")+"  ·  "+label;
 }
@@ -2412,14 +2509,24 @@ void footer(Layout& l,float w,const View& v) {
         v.progress.phase=="warming" || v.progress.phase=="applying" || v.progress.phase=="connecting"));
     const bool serverTask=!v.preparation.phase.empty() && (v.error.empty() || pending) &&
                           (localWait || idle || client.probing);
-    const bool activity=serverTask || localWait || pending;
-    if (serverTask) status=taskLabel(v.preparation);
+    const bool switchingProfile=streaming && !v.profilePending.empty();
+    const bool activity=serverTask || localWait || pending || switchingProfile;
+    if (switchingProfile) {
+        const auto& step=v.progress.profileStep;
+        const auto label=v.windowPending && v.windowPending->chunk!=h.tuning.chunk?
+            blockLabel(h.tuning.chunk)+"  →  "+blockLabel(v.windowPending->chunk):
+            !v.handoverLabel.empty()?v.handoverLabel:
+            h.inference.profile==v.profilePending?tr("推理与衔接"):
+            tierLabel(liveTierId(h.inference.profile))+"  →  "+tierLabel(liveTierId(v.profilePending));
+        status=label+"   ·   "+(step.phase=="resize"?tr("正在衔接音频"):
+            step.phase=="switch"?tr("等待切换"):taskLabel(step,true));
+    } else if (serverTask) status=taskLabel(v.preparation);
     else if (pending) status=tr("正在准备引擎");
     if (activity) {
         // Completed model stages and the moving, un-timed part of the current step.
         const float bar=w-2;
-        const auto& p=v.preparation;
-        const float done=serverTask && p.total?bar*0.9f*p.done/p.total:0.f;
+        const auto& p=switchingProfile?v.progress.profileStep:v.preparation;
+        const float done=(serverTask || switchingProfile) && p.total?bar*0.9f*p.done/p.total:0.f;
         l.box("work.track",1,-16,bar,4,palette.line,2);
         if (done>0) l.box("work.done",1,-16,done,4,palette.accent,2);
         l.waiting("work.pulse",1+done,-16,bar-done,palette.accent);
@@ -2519,12 +2626,17 @@ void footer(Layout& l,float w,const View& v) {
     else if(saved==S::Recovered) next=tr("已从备份恢复配置");
     else if(saved==S::Pending) next=tr("正在自动保存设置…");
     else next=c.live?tr("设置已自动保存，开始后将开启麦克风"):tr("按 F5 核对当前设置和模型");
-    if (activity && !issue && v.progress.commandError.empty()) {
+    const bool profileError=streaming && !switchingProfile && !v.commandPending &&
+        (v.progress.profileResult=="failed" || v.progress.profileResult=="unconfirmed");
+    if (switchingProfile) next=tr("准备期间继续变声，请保持连接");
+    else if (profileError) next=v.progress.profileResult=="failed"?tr("切换失败，已保留原设置"):
+        tr("设置未确认，请停止变声后刷新");
+    else if (activity && !issue && v.progress.commandError.empty()) {
         if (v.commandPending) next=tr("切换期间静音，验证成功后恢复输出");
         else if (idle && usable && !pending && !client.probing) next=tr("后台准备中，可以继续操作");
         else next=tr("请保持连接，首次准备可能需要几十秒");
     }
-    l.text("action.hint",21,34,textWidth,30,next,15,(v.error.empty()||pending)&&!issue&&v.progress.commandError.empty()?palette.muted:palette.red);
+    l.text("action.hint",21,34,textWidth,30,next,15,(v.error.empty()||pending)&&!profileError&&!issue&&v.progress.commandError.empty()?palette.muted:palette.red);
     const bool liveEdit=v.streaming && c.studio;
     if(liveEdit) l.button("stop.live",w-119,6,119,52,tr("停止    Esc"),[]{client.cancel.store(true);},!c.cancel.load(),Style::Danger);
     if (!idle && !liveEdit) l.button("stop",w-201,6,201,52,c.cancel.load()?tr("正在停止"):tr("停止    Esc"),

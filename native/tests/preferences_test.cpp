@@ -198,11 +198,13 @@ int main() {
             auto d=prefs.load(o);
             if (std::string(choice)=="torch") CHECK(d.hybridRuntime=="auto");
             d.hybridRuntime=choice;
+            d.hybridWeights="v384.core32";
             d.hybridProfile="cuda-all-f";
             d.beatriceProfile="cpu";
             prefs.capture(d,o);
             prefs.close();
             auto saved=Preferences(isolated).load(o);
+            CHECK(saved.hybridWeights=="v384.core32");
             CHECK(saved.hybridRuntime==choice && saved.hybridProfile=="cuda-all-f" && saved.beatriceProfile=="cpu");
         }
         for (const char* id:{"cuda-all","cuda-all-e","cuda-all-d","cuda-all-f","cuda-all-g","mix-g1e-c-g0d","mix-o-g15f-g10d","mix-n-n-n","mix-n-c-c","mix-r-o-r-qe","mix-v15h-v15a-v15h-qd","mix-c-c-c-qa",""}) {

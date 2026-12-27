@@ -69,8 +69,8 @@ Progress prepare(BackendClient& client, const Stop& stop, const Notify& report, 
     report(progress);
     ensureRunning(stop);
     progress.host = options.shared ? client.acquireShared(options.sharedSlot,
-        options.sharedPreview ? &*options.sharedPreview : nullptr, options.profile, options.runtime) : client.probe();
-    if (!options.shared && (!options.profile.empty() || !options.runtime.empty() ||
+        options.sharedPreview ? &*options.sharedPreview : nullptr, options.profile, options.runtime, options.weights) : client.probe();
+    if (!options.shared && (!options.profile.empty() || !options.runtime.empty() || !options.weights.empty() ||
         (progress.host.inference.runtimeControls && !progress.host.inference.beatrice))) {
         std::optional<Tuning> window;
         if (progress.host.hybridWindow && progress.host.tuningAvailable && options.recallWindow)
@@ -78,7 +78,8 @@ Progress prepare(BackendClient& client, const Stop& stop, const Notify& report, 
         progress.phase="preparing";
         report(progress);
         ensureRunning(stop);
-        progress.host=client.selectProfile(progress.host,options.profile,options.runtime,window?&*window:nullptr);
+        progress.host=client.selectProfile(progress.host,options.profile,options.runtime,window?&*window:nullptr,
+            options.weights.empty()?progress.host.inference.defaultWeights:options.weights);
     }
     ensureRunning(stop);
     if (options.restore && progress.host.tuningAvailable)
@@ -97,6 +98,7 @@ Progress prepare(BackendClient& client, const Stop& stop, const Notify& report, 
 std::optional<ServerInfo> changeLive(BackendClient& client, const Stop& stop, const Options& o,
                                      const LiveCommand& command, Progress& p) {
     p.commandError.clear();
+    p.profileResult.clear();
     std::string profile;
     try {
         if (command.slot >= 0 && command.tuning)
@@ -252,7 +254,10 @@ void benchmark(const Options& o, const Stop& stop, const Notify& report) {
     Progress p;
     // Never select a model or persist a preset on the exclusive Worker.
     p.host = o.shared ? client.acquireShared(o.sharedSlot,
-        o.sharedPreview ? &*o.sharedPreview : nullptr,o.profile,o.runtime) : client.probe();
+        o.sharedPreview ? &*o.sharedPreview : nullptr,o.profile,o.runtime,o.weights) : client.probe();
+    if (!o.shared && (!o.weights.empty() || !p.host.inference.weights.empty()))
+        p.host=client.selectProfile(p.host,{},p.host.inference.runtimePreference,nullptr,
+            o.weights.empty()?p.host.inference.defaultWeights:o.weights);
     if (p.host.backend=="hybrid" && !p.host.inferenceFailures)
         throw std::runtime_error("Hybrid inference metrics unavailable");
     p.phase="warming";
@@ -371,11 +376,11 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
     StreamControl local;
     auto& gate = control ? *control : local;
     // Cancel an in-flight /test on mute but never cancel reset's own begin().
-    std::atomic<bool> converting{false};
+    std::atomic<bool> converting{false}, committingBlock{false};
     LiveBacklog backlog{gate};
     std::optional<ServerInfo> candidate;
     BackendClient client(o.port, [&]{ return done.load() || stop() ||
-        (converting.load() && !candidate && gate.pending()); }, o.target);
+        (converting.load() && !committingBlock.load() && !candidate && gate.pending()); }, o.target);
     // A suspend even during warm-up cancels the original request to start
     // capture. Keep the engine alive until the last device callback exits.
     std::optional<AudioEngine> audio;
@@ -400,6 +405,7 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
     // observes a partially updated response during the WinHTTP wait.
     std::mutex progressMutex;
     Progress latest = p;
+    Preparation profileStep;
     std::string currentDevices = p.devices;
     Clock::time_point flightStart{};
     const auto notify = [&](bool fromWorker) {
@@ -408,6 +414,7 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
         if (!fromWorker && (latest.phase == "resetting") != gate.pending()) return;
         if (fromWorker) latest = p;
         auto snapshot = latest;
+        snapshot.profileStep=profileStep;
         snapshot.devices = currentDevices;
         snapshot.monitorOffline = monitorOffline.load();
         snapshot.engine = engine.stats();
@@ -424,12 +431,108 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
         const Stop cancelled = [&]{ return done.load() || stop(); };
         auto nextPoll = Clock::now();
         bool interrupted = false;
+        struct ProfileJob {
+            std::atomic<bool> cancel{false}, ready{false}, sent{false};
+            std::string target, weights;
+            int voice=-1;
+            std::optional<Tuning> window;
+            std::future<ServerInfo> task;
+            ~ProfileJob() { cancel=true; } // cancel before the future joins on unwind
+        } profile;
+        std::vector<float> carry;
+        const auto finishProfile=[&](bool resetting) {
+            if (resetting) profile.cancel=true;
+            std::optional<ServerInfo> result;
+            try { result=profile.task.get(); } catch (const std::exception&) {}
+            p.profileResult="unconfirmed";
+            const bool resizing=profile.window && profile.window->chunk!=p.host.tuning.chunk;
+            if (resetting || result || profile.sent.load()) {
+                try {
+                    p.host=client.confirmProfile(profile.target,result?&*result:nullptr,profile.window,profile.voice,profile.weights);
+                    const auto& t=p.host.tuning;
+                    const bool applied=p.host.inference.profile==profile.target &&
+                        (profile.voice<0 || p.host.slot==profile.voice) &&
+                        (profile.weights.empty() || p.host.inference.weights==profile.weights) && (!profile.window ||
+                        (t.chunk==profile.window->chunk && t.extraFrames==profile.window->extraFrames &&
+                         t.crossfadeFrames==profile.window->crossfadeFrames));
+                    // A lost acknowledgement alone never authorizes replay.
+                    if (profile.sent && !applied && !result && !resetting)
+                        throw std::runtime_error("Live block not confirmed");
+                    p.profileResult=applied?"ok":"failed";
+                } catch (const std::exception&) {
+                    if (resetting || profile.sent) throw;
+                }
+            }
+            engine.reserveSwitch(false);
+            if (resizing) {
+                p.bufferLimitMs=bufferLimit(o,p.host);
+                backlog.limit=p.bufferLimitMs*48;
+                if (!engine.resizeLive(p.host.blockFrames,backlog.limit))
+                    throw std::runtime_error("Unconfirmed live block layout");
+                if (profile.sent && p.profileResult=="failed" && !resetting)
+                    carry=std::move(samples);
+                samples.resize(p.host.blockFrames);
+            }
+            profile.ready=false;
+            { std::lock_guard lock(progressMutex); profileStep={}; }
+            ++p.commandCount;
+            notify(true);
+        };
         while (!done.load()) {
             std::optional<LiveCommand> command;
             if (o.nextCommand && Clock::now() >= nextPoll) {
                 nextPoll = Clock::now() + 10ms;
-                command = o.nextCommand();
-                if (command) gate.requestReset();
+                if (profile.task.valid()) {
+                    if (profile.task.wait_for(0ms)==std::future_status::ready) finishProfile(false);
+                } else if (!candidate) command = o.nextCommand();
+                if (command && !command->profile.empty()) {
+                    // Live handovers keep the same audio epoch, sequence,
+                    // queues, DSP and output route while the server prepares.
+                    profile.target=command->profile;
+                    profile.voice=command->slot;
+                    profile.weights=command->weights;
+                    profile.window=command->tuning;
+                    profile.ready=false;
+                    profile.sent=false;
+                    command.reset();
+                    p.commandError.clear();
+                    p.profileResult.clear();
+                    profile.cancel=false;
+                    try {
+                        if (p.passthrough) throw std::invalid_argument("Bypass active");
+                        const auto& rt=p.host.inference.runtime;
+                        engine.reserveSwitch(true,profile.window?profile.window->chunk*128u:0,
+                                             rt=="ov" || rt=="ort" || rt=="mixed" ||
+                                             (p.host.inference.tensorRtx && !profile.weights.empty()),p.linkRtf);
+                        profile.task=client.switchProfile(profile.target,
+                            [&]{return profile.cancel.load() || cancelled();},
+                            [&](Preparation step){
+                                const bool resize=step.phase=="resize";
+                                bool changed;
+                                {
+                                    std::lock_guard lock(progressMutex);
+                                    changed=profileStep.phase!=step.phase || profileStep.done!=step.done ||
+                                            profileStep.total!=step.total;
+                                    profileStep=std::move(step);
+                                }
+                                // A ready resize may finish within a single UI tick.
+                                // Publish it before the audio worker can commit the block.
+                                if (changed) notify(false);
+                                if (resize) {
+                                    profile.ready=true;
+                                    // Only the observer waits. Both endpoints and the old
+                                    // inference loop keep flowing while we build playout lead.
+                                    while (!profile.sent && !profile.cancel && !cancelled())
+                                        std::this_thread::sleep_for(1ms);
+                                }
+                            },profile.window,profile.voice,profile.weights);
+                    } catch (const std::exception&) {
+                        engine.reserveSwitch(false);
+                        p.profileResult="failed";
+                        ++p.commandCount;
+                    }
+                    notify(true);
+                } else if (command) gate.requestReset();
             }
             if (backlog.expired()) {
                 // A GUI command can have muted us between the poll and this
@@ -442,6 +545,13 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
                 // The UI can enqueue and mute between the periodic poll and
                 // expired(). Do not resume the old route in that interval.
                 if (!automatic && !command && o.nextCommand) command=o.nextCommand();
+                if (profile.task.valid()) finishProfile(true);
+                carry.clear();
+                if (command && !command->profile.empty()) {
+                    command.reset();
+                    p.profileResult="failed";
+                    ++p.commandCount;
+                }
                 gate.takeCalibration();
                 dsp.reset();
                 if (afx) afx->flush();
@@ -496,24 +606,40 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
                 p.dsp = dsp.stats();
                 notify(true);
             }
-            if (!engine.take(samples.data())) {
+            if (profile.ready && profile.window && carry.empty() && !gate.pending()) {
+                const auto frames=profile.window->chunk*128u;
+                const auto limit=48u*(o.autoClear ? std::max(o.bufferLimitMs,int((frames+47)/48)+100) : 3000);
+                backlog.limit=std::max(backlog.limit,static_cast<std::size_t>(limit));
+                if (engine.resizeLive(frames,limit)) samples.resize(frames);
+            }
+            const auto prefix=std::min(carry.size(),samples.size());
+            if (!engine.take(samples.data(),prefix)) {
                 std::this_thread::sleep_for(1ms);
                 continue;
             }
-            p.inputFrames += samples.size();
-            if (afx) {
+            if (prefix) {
+                std::copy_n(carry.begin(),prefix,samples.begin());
+                carry.erase(carry.begin(),carry.begin()+prefix);
+            }
+            auto fresh=samples.data()+prefix;
+            const auto count=samples.size()-prefix;
+            p.inputFrames += count;
+            if (afx && count) {
                 const auto startFx = Clock::now();
-                afx->process(samples.data(), samples.size(), o.liveAfxStrength ? o.liveAfxStrength() : o.afx.strength);
+                afx->process(fresh, count, o.liveAfxStrength ? o.liveAfxStrength() : o.afx.strength);
                 p.afxBlockMs = std::chrono::duration<double, std::milli>(Clock::now()-startFx).count();
                 p.afxDelayMs = afx->delayMs();
             }
-            dsp.process(samples.data(), samples.size());
+            if (count) dsp.process(fresh, count);
             p.dsp = dsp.stats();
             std::vector<float> changed;
             {
                 std::lock_guard lock(progressMutex);
                 latest.dsp = p.dsp;
                 flightStart = Clock::now();
+                // A reset must observe which packet size the Worker actually
+                // accepted. A user stop always cancels, including this packet.
+                committingBlock=profile.ready && samples.size()!=p.host.blockFrames;
                 converting = true;
             }
             try {
@@ -521,6 +647,18 @@ void stream(const Options& o, const Stop& stop, const Notify& report, StreamCont
                 changed = send(client, samples, p, {-1, float(stats.mainQueued) / 48,
                     o.monitor.empty() || monitorOffline.load() ? -1.f : float(stats.monitorQueued) / 48,
                     float(stats.inputDropped)});
+                if (committingBlock) {
+                    // The packet length commits a ready candidate. Its first
+                    // output is provisional until the same lease confirms it.
+                    profile.sent=true;
+                    if (done.load() || stop()) break;
+                    finishProfile(false);
+                    if (p.profileResult=="failed") {
+                        converting=false;
+                        p.outputFrames-=changed.size();
+                        continue;
+                    }
+                }
                 if (candidate) {
                     // Keep both outputs empty until we know which graph survived.
                     // Do not abort this one packet for a local backlog reset.

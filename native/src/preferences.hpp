@@ -29,6 +29,7 @@ struct DesktopSettings {
     int accent=0;
     std::string beatriceProfile;
     std::string hybridRuntime="auto";
+    std::string hybridWeights; // Local selection, independent of quality tiers.
     bool firstRun=false; // Derived at load time. Never written to client.json.
 };
 

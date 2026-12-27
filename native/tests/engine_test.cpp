@@ -484,7 +484,7 @@ void overload() {
     CHECK(engine.stats().mainUnderruns > 20);
 }
 
-void drift(vc::PlaybackPolicy::Profile profile, int jitterFrames) {
+void drift(vc::PlaybackPolicy::Profile profile, int jitterFrames, bool switching = false) {
     // Ten simulated minutes, +220/-160 ppm source-to-device mismatch.
     vc::StreamControl control;
     AudioEngine engine(9600, true, false, control, 48000, {}, {profile});
@@ -496,6 +496,9 @@ void drift(vc::PlaybackPolicy::Profile profile, int jitterFrames) {
     int seq = 0;
     while (std::min(mainTime, monTime) < 600 * 48000) {
         if (arrival <= std::min(mainTime, monTime)) {
+            // Hold the extra playout lead across a cold build. Both sinks
+            // must keep locking to their own clocks, including after commit.
+            if (switching && (seq == 600 || seq == 1300)) engine.reserveSwitch(seq == 600);
             engine.publish(packet.data(), packet.size());
             ++seq;
             arrival = seq * 9600.0 + (seq * 173 % (jitterFrames + 1));
@@ -513,6 +516,9 @@ void drift(vc::PlaybackPolicy::Profile profile, int jitterFrames) {
         CHECK(std::abs(ppm) <= 500);
         CHECK(std::abs(ppm - last) <= period * 50.0 / 48000 + 1e-8);
         last = ppm;
+        if (switching && time > 140 * 48000 && time < 250 * 48000) {
+            CHECK(std::abs(ppm - (monitor ? -160 : 220)) < 75);
+        }
         if (time >= 480 * 48000) {
             (monitor ? monSum : mainSum) += ppm;
             ++(monitor ? monCount : mainCount);
@@ -527,6 +533,97 @@ void drift(vc::PlaybackPolicy::Profile profile, int jitterFrames) {
     CHECK(!stats.mainUnderruns && !stats.monitorUnderruns);
     CHECK(!stats.mainDropped && !stats.monitorDropped);
     CHECK(!stats.mainTrimmed && !stats.monitorTrimmed);
+}
+
+void coldSwitchJitter() {
+    {
+        vc::StreamControl control;
+        AudioEngine engine(48000, false, false, control, 52800, {}, {vc::PlaybackPolicy::cpu});
+        Buffer out(480), voice(52817, .25f);
+        for (int i = 0; i < 16; ++i) engine.render(false, out.data(), out.size());
+        std::fill_n(voice.begin(), 17, 0.f);
+        engine.publish(voice.data(), voice.size());
+        engine.render(false, out.data(), out.size());
+        CHECK(engine.stats().mainDropped == 0);
+    }
+    for (const int ticks : {20, 40, 100}) {
+        const size_t frames = 480 * ticks;
+        vc::StreamControl control;
+        const bool split = ticks == 40;
+        AudioEngine engine(frames, true, false, control, frames + 4800, {},
+                           {split ? vc::PlaybackPolicy::standard : vc::PlaybackPolicy::cpu});
+        Buffer voice(frames, .25f), main(480), monitor(480);
+        int seq = 0;
+        // This is the first packet ready for inference. Capture continues
+        // while a slow reply is outstanding, then the worker catches up.
+        engine.capture(voice.data(), voice.size());
+        const bool longBlock = ticks == 100;
+        // On a split CPU + GPU route a 400 ms packet took 667 ms during
+        // warmup. Also exercise one-second blocks and the old ContentVec
+        // being released three packets after a 200 ms commit.
+        const int late = longBlock || split ? 14 : 21;
+        const int delay = split ? 27 : longBlock ? 29 : 21;
+        for (int tick = 0; tick < 44 * ticks; ++tick) {
+            while (tick >= seq*ticks + (seq == late ? delay : 0)) {
+                CHECK(engine.take(voice.data()));
+                if (seq == 4) engine.reserveSwitch(true, frames, true, split ? .97 : .5);
+                if (seq == 18) engine.reserveSwitch(false);
+                engine.publish(voice.data(), frames);
+                ++seq;
+            }
+            engine.capture(voice.data(), 480);
+            engine.render(false, main.data(), main.size());
+            engine.render(true, monitor.data(), monitor.size());
+            CHECK(main == monitor);
+            if (tick >= 10) CHECK(std::all_of(main.begin(), main.end(), [](float x) {return x == .25f;}));
+        }
+        const auto counters = engine.stats();
+        CHECK(!counters.mainUnderruns && !counters.monitorUnderruns);
+        CHECK(!counters.mainDropped && !counters.monitorDropped);
+        CHECK(!counters.inputDropped);
+        CHECK(counters.mainQueued < 7200);
+    }
+}
+
+void liveSwitchOnset() {
+    // Reproduce a 200 ms OpenVINO GPU stream. The command lands at the
+    // end of digital silence, just before four expensive onset packets.
+    vc::StreamControl gate;
+    AudioEngine engine(9600, true, false, gate, 28800);
+    Buffer blank(9600), speech(9600, .25f), main(480), monitor(480);
+    bool voiced = false;
+    int first = -1;
+    for (int tick=0; tick<240; ++tick) {
+        if (tick==0 || tick==4 || tick==14) engine.publish(blank.data(), blank.size());
+        if (tick==14) engine.reserveSwitch(true, 9600, true);
+        if (tick==60 || tick==85 || tick==110 || tick==133 ||
+            (tick>=150 && (tick-150)%20==0)) {
+            speech[0] = tick==60 ? .03125f : .25f;
+            engine.publish(speech.data(), speech.size());
+        }
+        if (tick==153) engine.reserveSwitch(false);
+        engine.render(false, main.data(), main.size());
+        engine.render(true, monitor.data(), monitor.size());
+        CHECK(main==monitor);
+        for (float sample : main) {
+            if (!voiced && sample>0.f) {
+                voiced=true;
+                first=tick;
+            }
+            if (voiced) CHECK(sample>0.f);
+        }
+    }
+    const auto stats=engine.stats();
+    CHECK(first>=60 && first<=82);
+    CHECK(!stats.mainDropped && !stats.monitorDropped);
+    CHECK(!stats.mainUnderruns && !stats.monitorUnderruns);
+    // Even one nonzero sample at the end of a breath rules out insertion.
+    AudioEngine edge(9600, true, false, gate, 28800);
+    blank.back()=1.f/32768;
+    edge.publish(blank.data(), blank.size());
+    edge.reserveSwitch(true,9600,true);
+    CHECK(edge.stats().mainQueued==blank.size());
+    CHECK(edge.stats().monitorQueued==blank.size());
 }
 
 void cpuJitterReserve() {
@@ -828,6 +925,79 @@ void threadedInput() {
     CHECK(ordered && !engine.stats().inputDropped);
 }
 
+void liveBlockLengths() {
+    vc::StreamControl gate;
+    vc::PlaybackPolicy policy;
+    policy.profile=vc::PlaybackPolicy::localCuda;
+    constexpr size_t callback=480;
+    for (bool skew:{false,true}) for (bool silent:{false,true}) {
+        AudioEngine e(1920,true,false,gate,14400,{},policy);
+        size_t active=1920, captured=0, processed=0;
+        Buffer src(callback), wet(48000), left(callback), right(callback);
+        float previous=0;
+        for (const size_t next:{1920,9600,3840,48000,1920,7680,1920}) {
+            size_t repeats=0;
+            const auto joining=next!=active;
+            if (joining) e.reserveSwitch(true,next);
+            for (size_t tick=0;tick<3100 && repeats<8;++tick) {
+                if (joining && tick>=320 && active!=next && e.resizeLive(next,std::max(size_t(14400),next+4800))) {
+                    active=next;
+                    e.reserveSwitch(false);
+                }
+                for (auto& x:src) {
+                    // Verify all captured samples reach inference exactly once.
+                    x=silent?0.f:.25f*std::sin(float(captured%240)*.026179939f);
+                    ++captured;
+                }
+                e.capture(src.data(),src.size());
+                // Long compilation stalls several 10 ms callbacks while
+                // capture keeps running. Drain every buffered block in order.
+                const bool stalled=next==48000 && tick>=267 && tick<280;
+                while (!stalled && e.take(wet.data())) {
+                    for (size_t i=0;i<active;++i) {
+                        CHECK(wet[i]==(silent?0.f:.25f*std::sin(float(processed%240)*.026179939f)));
+                        ++processed;
+                        wet[i]*=-1;
+                    }
+                    e.publish(wet.data(),active);
+                    if (active==next) ++repeats;
+                }
+                e.render(false,left.data(),left.size());
+                if (skew && next==48000 && tick==250) {
+                    // The shorter queue must survive the first long packet.
+                    e.render(true,right.data(),right.size());
+                    e.render(true,right.data(),right.size());
+                }
+                e.render(true,right.data(),right.size());
+                if (!skew) CHECK(left==right);
+                for (float x:left) {
+                    CHECK(std::isfinite(x) && std::abs(x-previous)<.03f);
+                    previous=x;
+                }
+                CHECK(processed+e.stats().inputQueued==captured);
+            }
+            const auto s=e.stats();
+            CHECK(repeats>=8);
+            if (s.inputDropped || s.mainDropped || s.monitorDropped)
+                std::cerr<<"Dropped resizing to "<<next<<": "<<s.inputDropped<<" / "<<s.mainDropped<<" / "<<s.monitorDropped<<"\n";
+            CHECK(!s.inputDropped && !s.mainDropped && !s.monitorDropped);
+            CHECK(!s.mainUnderruns && !s.monitorUnderruns && !gate.pending());
+        }
+        // Settle after the largest shrink; excess latency must not be permanent.
+        std::fill(src.begin(),src.end(),0.f);
+        for (int i=0;i<2200;++i) {
+            e.capture(src.data(),callback);
+            if (e.take(wet.data())) e.publish(wet.data(),active);
+            e.render(false,left.data(),callback);
+            e.render(true,right.data(),callback);
+        }
+        const auto settled=e.stats();
+        std::cout<<"Live resize ("<<(silent?"silence":"tone")<<(skew?", staggered":"")<<"), queued "<<settled.mainQueued
+                 <<" frames, underruns "<<settled.mainUnderruns<<"/"<<settled.monitorUnderruns<<"\n";
+        CHECK(!settled.mainUnderruns && !settled.monitorUnderruns && settled.mainQueued<active+4800);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -842,14 +1012,18 @@ int main() {
         monitorReconnect();
         pendingSharedSwitch();
         liveReset();
+        liveBlockLengths();
         threadedReset();
         liveBacklog();
         speechSafeReset();
         overload();
         drift(vc::PlaybackPolicy::standard, 8 * 48);
         drift(vc::PlaybackPolicy::localCuda, 18 * 48);
+        drift(vc::PlaybackPolicy::localCuda, 8 * 48, true);
         jitterAndLongBlocks();
         cpuJitterReserve();
+        liveSwitchOnset();
+        coldSwitchJitter();
         shortLocalLatency();
         shortPauseRecovery();
         wetLatency();

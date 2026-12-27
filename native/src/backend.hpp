@@ -4,6 +4,7 @@
 #include <array>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <optional>
@@ -25,24 +26,35 @@ inline bool validRuntime(const std::string& id) {
     return id=="auto" || id=="rtx" || id=="torch" || id=="ort" || id=="ov";
 }
 
+inline bool validWeights(const std::string& id) {
+    const auto split=id.find('.');
+    if (split==std::string::npos || id.size()>11) return false;
+    const auto vec=id.substr(0,split), pitch=id.substr(split+1);
+    return (vec=="full" || vec=="v384") && (pitch=="full" || pitch=="w256" || pitch=="core32");
+}
+
 struct ModelSlot;
 struct Inference {
     std::string profile, policy, defaultProfile;
     bool cuda=false;
-    std::vector<std::string> profiles, sharedProfiles, warmProfiles, qualityTiers;
+    std::vector<std::string> profiles, sharedProfiles, warmProfiles, qualityTiers, liveProfiles;
     std::array<std::vector<std::string>,3> stageOptions;
     std::map<int,std::string> cudaDevices;
     std::vector<int> rtxDevices;
     std::map<int,std::string> openvinoDevices;
     bool stageControls=false, beatrice=false;
     bool runtimeControls=false, autoQuality=false;
-    bool tensorRtx=false;
+    bool tensorRtx=false, liveWindow=false, liveWeights=false;
+    std::vector<int> liveSlots;
     std::string runtime, runtimePreference;
+    std::vector<std::string> contentWeights, pitchWeights;
+    std::string weights, defaultWeights, effectiveWeights;
+    bool offersWeights(const std::string& pair) const;
     std::vector<std::string> runtimes, sharedRuntimes, cudaRuntimes;
     std::string followProfile() const { return defaultProfile.empty()?profile:defaultProfile; }
     bool sameExecution(const Inference& other) const {
         return profile==other.profile && autoQuality==other.autoQuality &&
-            runtime==other.runtime && runtimePreference==other.runtimePreference;
+            runtime==other.runtime && runtimePreference==other.runtimePreference && weights==other.weights;
     }
     bool acceptsQuality(const Inference& next) const;
     enum class Block { None, Unknown, Policy, Cuda, Missing, Shared, Runtime };
@@ -210,6 +222,11 @@ struct ServerInfo {
     ServerLoad load;
     std::string serverVersion, engineVersion, engineId, vccProvider;
     bool remoteHost=false;
+    bool liveRoute(const std::string& target,int voice=-1) const;
+    bool canSwitchProfile(const std::string& target) const;
+    bool canSwitchLive(const std::string& target,const std::optional<Tuning>& window,
+                       int voice,const std::string& weights) const;
+    bool canSwitchWindow(const Tuning& desired) const;
 };
 
 // Negative measurements are unavailable. Queue and processing times are ms.
@@ -251,12 +268,14 @@ public:
     ServerInfo probe();
     Preparation preparation(const std::string& instance,int generation);
     ServerLoad serverLoad(const std::string& instance,int generation);
-    bool predict(const ServerInfo&,const std::string& profile,const std::string& runtime,const Tuning&);
+    bool predict(const ServerInfo&,const std::string& profile,const std::string& runtime,const Tuning&,
+                 const std::string& weights={});
     ServerInfo selectProfile(const ServerInfo& expected,const std::string& profile,const std::string& runtime={},
-                             const Tuning* window=nullptr);
+                             const Tuning* window=nullptr,const std::string& weights={});
     // A desktop preview pins the intended catalog entry across leases.
     ServerInfo acquireShared(std::optional<int> slot = {}, const ServerInfo* preview = nullptr,
-                             const std::string& profile = {},const std::string& runtime = {});
+                             const std::string& profile = {},const std::string& runtime = {},
+                             const std::string& weights = {});
     // Only explicit actions change Worker audio ownership. Re-probe on failure.
     ServerInfo startServerDevice(const ServerInfo& expected, const ServerDeviceInfo& desired);
     ServerInfo stopServerDevice(const ServerInfo& expected);
@@ -264,6 +283,13 @@ public:
     ServerInfo selectModel(const ServerInfo& expected, int slot, const std::string& engine = {},
                            const std::string& runtime = {}, const std::string& profile = {});
     ServerInfo confirmSharedSwitch(const ServerInfo& previous, const ServerInfo& candidate);
+    // An independent HTTP channel borrows the live lease. It cannot reset or
+    // release the audio stream. Only the audio worker adopts verified results.
+    std::future<ServerInfo> switchProfile(const std::string& target, std::function<bool()> stop,
+                                          std::function<void(Preparation)> progress,
+                                          std::optional<Tuning> window = {}, int voice=-1, std::string weights={});
+    ServerInfo confirmProfile(const std::string& target, const ServerInfo* result,
+                              const std::optional<Tuning>& window = {}, int voice=-1, const std::string& weights={});
     ServerInfo applySettings(const ServerInfo& expected, const Tuning& desired);
     ServerInfo importModel(const ServerInfo& expected, int slot, const std::filesystem::path& model,
         const std::filesystem::path& index = {}, const std::string& name = {},

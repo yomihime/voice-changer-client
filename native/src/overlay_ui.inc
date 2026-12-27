@@ -338,6 +338,8 @@ void modal(eui::Ui& ui,const eui::Screen& screen,float scale) {
     const bool embedding=overlay.panel==Panel::Embedder;
     const bool test=overlay.panel==Panel::Diagnostics, effects=overlay.panel==Panel::Effects;
     const float w=test||effects?610.f:inference?700.f:server?664.f:embedding?570.f:about?674.f:close?508.f:keys?646.f:550.f,h=test?485.f:effects?440.f:inference?inferenceHeight():server?576.f:embedding?405.f:about?562.f:close?380.f:keys?548.f:preferences?482.f:430.f;
+    if (inference && !overlay.weights.empty())
+        scale=std::min(scale,std::max(0.1f,float(screen.height-16.f)/h));
     const auto title=tr(test?"延迟分析":effects?"输出效果":overlay.guiding()?"第一次变声":inference?"推理设置":server?"服务器与音频设备":preferences?"客户端设置":embedding?"嵌入器覆盖":about?"关于与许可证":close?"关闭 Voice Changer":keys?"全局快捷键":"编辑模型资料");
     ui.stack("modal").stackingContext().focusScope().zIndex(50).size(screen.width,screen.height)
         .accessible(eui::AccessibleRole::Dialog,title).onDismiss([]{overlay.dismiss();}).content([&]{
