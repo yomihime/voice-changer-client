@@ -166,6 +166,12 @@ class Shared(Handler):
                         pipeline["inferenceFailureCount"] += 1
                     if host.mode == "reload":
                         pipeline["inferenceMetricsEpoch"] = "reloaded"
+            if getattr(host, "reshape_settings", None):
+                payload.update(host.reshape_settings)
+                payload["clientCapabilities"].update(hybridWindow=True, hybridContext=True,
+                    hybridLongContext=True, hybridWideWindows=True, hybridMultiBlockFade=True)
+                payload["hostRuntimeInfo"]["metricsEpoch"] = host.reshape_epoch
+                pipeline.update(inferenceMetricsEpoch=host.reshape_epoch, inferenceFailureCount=0)
         return super().reply(payload, status)
 
     def do_GET(self):
@@ -279,6 +285,17 @@ class Shared(Handler):
             key = form["key"][0]
             if host.mode == "plan-runtime-exclusive":
                 assert not state["resets"]
+                if getattr(host, "reshape_settings", None):
+                    host.reshape_writes.append((key, form["val"][0]))
+                    if key == "hybridWindow":
+                        host.reshape_epoch = "rebuilt"
+                        host.reshape_settings.update(serverReadChunkSize=60, extraConvertSize=240000)
+                    else:
+                        assert key == "tran"
+                        host.reshape_settings["tran"] = 16
+                        if host.reshape_drift:
+                            host.reshape_epoch = "unexpected"
+                    return self.edit(INFO, "hybrid_session")
                 expected = host.expected_form
                 assert body.decode() == (expected.pop(0) if isinstance(expected, list) else expected)
                 if key == "hybridProfile":
@@ -577,6 +594,21 @@ def main(cli, realtime):
                     assert final["inputFrames"] == final["outputFrames"] and not summary["dropped"]
             host.tier_result, host.window_case = None, 0
             host.mode, host.preference, host.base = "plan-runtime-exclusive", "auto", "cpu"
+            # Restoring a slot can resize both windows before applying pitch.
+            # Only the acknowledged resize is allowed to change the worker epoch.
+            for drift in (False, True):
+                host.reshape_epoch, host.reshape_drift, host.reshape_writes = "initial", drift, []
+                host.reshape_settings = dict(serverReadChunkSize=45, extraConvertSize=144000,
+                                             crossFadeOverlapSize=4080, tran=0)
+                result = run("tune", "--exclusive", "--chunk", "60", "--extra-ms", "5000",
+                             "--fade-ms", "85", "--pitch", "16", code=int(drift))
+                assert host.reshape_writes == [("hybridWindow", "auto::60:240000:4080"), ("tran", "16")]
+                assert not host.leases
+                if drift:
+                    assert "readback failed" in result["error"]
+                else:
+                    assert result["blockFrames"] == 7680 and result["pitch"] == 16
+            host.reshape_settings = None
             for number, (runtime, profile, expected) in enumerate((
                     ("torch", "cuda-all-e", "key=hybridProfile&val=torch:cuda-all-e"),
                     ("rtx", "", "key=hybridRuntime&val=rtx"),

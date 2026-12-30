@@ -6,7 +6,7 @@
 
 在 Windows 上用麦克风实时变声，可以边说边监听、录音，也可以拿一小段 WAV 试听。先在本机启动 [Voice Changer Server](https://github.com/yomihime/voice-changer)，或连接局域网里的服务器。
 
-[下载 Windows x64 版 · 1.0.0](https://github.com/yomihime/voice-changer/releases/tag/v1.0.0)
+[下载 Windows x64 版](https://github.com/yomihime/voice-changer-client/releases/latest)
 
 ![Client 实时变声界面，显示输入输出设备、推理耗时和缓冲曲线](docs/images/live-zh-CN.png)
 
@@ -20,7 +20,7 @@
 
 ## 想再换一种听听？
 
-使用 **Hybrid 1.19.0-rc.2** 和兼容的 RTX 时，在 Server 安装 TensorRT-RTX 和 PyTorch CUDA，在 Client「推理设置」选择「自动」。兼容的 48 kHz RVC v2 PTH 在 A、E、D、F、G 档优先使用 TensorRT-RTX。首次编译需要等待，之后会复用缓存。
+Client 和 Server 都升级至 **1.1.0** 后，搭配 Hybrid 1.20 可以边说边切换音色或档位，准备期间继续用原来的声音。兼容的 RTX 跑标准 RVC v2 PTH 可以只装 TensorRT-RTX。也装了 PyTorch CUDA 的话，在「推理设置」里就能切换。
 
 开着游戏聊天，先从 200 ms 开始。没断音，再试试 160 ms 和 120 ms。
 

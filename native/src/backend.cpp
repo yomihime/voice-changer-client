@@ -2509,14 +2509,14 @@ ServerInfo BackendClient::applySettings(const ServerInfo& expected, const Tuning
         current.tuning.extraFrames!=desired.extraFrames)
         current=selectProfile(current,{},current.inference.runtimePreference,&desired);
 
-    // Validate the whole edit before any write. Each readback is also the
-    // precondition for the next change. The Worker has no revision or rollback.
+    // A verified hybridWindow rebuild starts a new metrics epoch. Check the
+    // remaining preset writes against that instance, including during rollback.
     auto planned = current.tuning;
     const auto apply = [&](const char* key, auto member) {
         if (planned.*member == desired.*member) return;
         planned.*member = desired.*member;
         connection_->setting(key, planned.*member);
-        current = readback(*this, expected, expected.slot, &planned);
+        current = readback(*this, current, current.slot, &planned);
     };
     if (!validChunk(current.backend, planned.chunk, current.hybridWideWindows))
         apply("serverReadChunkSize",&Tuning::chunk);
