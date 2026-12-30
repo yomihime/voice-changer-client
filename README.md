@@ -8,7 +8,7 @@
 
 Windows でマイクの声を変えたり、WAV を変換して聴き比べたりできます。[Voice Changer Server](https://github.com/yomihime/voice-changer) は、手元の PC でも同じ LAN の別の PC でも大丈夫です。
 
-[Windows x64 版をダウンロード · 1.0.0](https://github.com/yomihime/voice-changer/releases/tag/v1.0.0)
+[Windows x64 版をダウンロード](https://github.com/yomihime/voice-changer-client/releases/latest)
 
 ![Client で音声機器、推論時間、バッファーの推移を確認](docs/images/live-ja.png)
 
@@ -22,7 +22,7 @@ Windows でマイクの声を変えたり、WAV を変換して聴き比べた�
 
 ## 声の仕上がりを選ぶ
 
-**Hybrid 1.19.0-rc.2** と対応する RTX なら、Server に TensorRT-RTX と PyTorch CUDA を導入し、Client の「推論設定」で「自動」を選びます。対応する 48 kHz の RVC v2 PTH では、A・E・D・F・G で TensorRT-RTX を優先します。初回はコンパイルに時間がかかります。次回からはキャッシュを再利用します。
+Client と Server を **1.1.0** にそろえると、Hybrid 1.20 で音色やプリセットを切り替えながら話せます。新しい声の準備中は、今の声が続きます。対応する RTX なら標準の RVC v2 PTH に TensorRT-RTX だけで始められます。PyTorch CUDA も入れたら「推論設定」で選んでみてください。
 
 ゲームをしながらなら 200 ms から。音が途切れなければ 160 ms、120 ms と短くしてみてね。
 
